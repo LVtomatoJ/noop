@@ -1,6 +1,7 @@
-// Builds the prompt for an agent, runs Claude Code / Codex headless, parses the structured result.
+// Builds the prompt for an agent, runs Claude Code / Codex / Antigravity (`agy`) headless, parses the structured result.
 import { FLAGS_PER_DAY } from "./briefing";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { AGY_DEFAULT_MODEL, AGY_FAST_MODEL, agyInitModel, agyMessages, agyResult, agySettingsJson, agyTextDelta, agyToolStep, agyUserMessage } from "./agy-output";
 import { codexMessage, codexTurnError } from "./codex-output";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +9,7 @@ import {
   type Cfg, HOME_DIR, L, P, ROOT, agentActivity, agentName, precedents, readAll, MEMORY_KEEP, readIf, readTail, recentJournal, signature,
   promptStdin,
 } from "./core";
-import { claudeDisallowed } from "./gates";
+import { agyDenied, claudeDisallowed } from "./gates";
 import { channelPrompt } from "./channels";
 import { claudeMcpConfig, codexMcpLaunch, mcpServers, usableMcp, withOAuth } from "../app/mcp-servers";
 import { accountEnv, claudeAuthArgs, onAccounts } from "./accounts";
@@ -166,7 +167,7 @@ export function sharedMcp(cfg: Cfg, env: Record<string, string | undefined> = pr
 }
 
 /** `mcpArgs`: the MCP flags of this run (see `mcpLaunch`); none when left out (status views, model lookups). */
-export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs: string[] = []): string[] {
+export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs: string[] = [], extraEnv: Record<string, string | undefined> = {}): string[] {
   const c = cfg.clis?.[cli] ?? {};
   if (Array.isArray(c.command)) return c.command;
   if (cli === "claude") {
@@ -188,15 +189,32 @@ export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs:
     cmd.push(...mcpArgs);
     return [...cmd, "-"];
   }
+  if (cli === "agy") {
+    // official headless stream-json protocol; session-only --settings enforces Noop's hard gates (Deny > Allow)
+    const cmd = ["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands"];
+    cmd.push("--model", c.model ?? AGY_DEFAULT_MODEL);
+    if (c.effort) cmd.push("--effort", String(c.effort));
+    if (c.mode) cmd.push("--mode", String(c.mode));
+    if (c.sandbox) cmd.push("--sandbox");
+    cmd.push("--settings", agySettingsJson(agyDenied(cfg, gateOverride), { apiKey: extraEnv.NOOP_AGY_AUTH === "api" }));
+    cmd.push(...mcpArgs);
+    return cmd;
+  }
   throw new Error(`unknown cli ${cli}`);
 }
 
-/** The model a CLI is started with: an explicit `--model`/`-m`, else Codex's own config default. */
+/** The model a CLI is started with: an explicit `--model`/`-m`, else Codex's or Agy's own config default. */
 export function startModel(cli: string, cmd: string[], codexHome?: string): string | undefined {
   codexHome ??= process.env.CODEX_HOME ?? join(homedir(), ".codex");
   const i = cmd.findIndex((c) => c === "--model" || c === "-m");
   if (i >= 0 && cmd[i + 1]) return cmd[i + 1];
   if (cli === "codex") return readIf(join(codexHome, "config.toml"), 100000).match(/^\s*model\s*=\s*"([^"]+)"/m)?.[1];
+  if (cli === "agy") {
+    try {
+      const m = JSON.parse(readIf(join(homedir(), ".gemini", "antigravity-cli", "settings.json"), 100000))?.model;
+      if (typeof m === "string" && m) return m;
+    } catch {}
+  }
   return undefined;
 }
 
@@ -216,7 +234,7 @@ export const agentProcs = new Map<string, { kill: (sig?: number | NodeJS.Signals
 /** One line saying what a tool call does ("gh pr checks 814 -R longbridge/nsh", "读 src/cli.ts"), for "最近在做". */
 function toolStep(name: string, input: any): string {
   const i = input ?? {};
-  const v = i.description || i.command || i.file_path || i.path || i.pattern || i.url || i.query || i.prompt || "";
+  const v = i.description || i.command || i.CommandLine || i.file_path || i.path || i.Path || i.TargetFile || i.pattern || i.Pattern || i.url || i.Url || i.query || i.Query || i.prompt || i.Prompt || "";
   return `${name}${v ? ` · ${String(v).split("\n")[0].slice(0, 120)}` : ""}`;
 }
 
@@ -255,6 +273,7 @@ export async function mcpLaunch(cli: string, cfg: Cfg, secrets?: Record<string, 
   const list = sharedMcp(cfg, env);
   if (!list.length) return { args: [], env: {} };
   if (cli === "codex") return codexMcpLaunch(list, env);
+  if (cli === "agy") return { args: [], env: {} }; // agy loads MCP from ~/.gemini/config/mcp_config.json (no --mcp-config flag)
   const dir = join(HOME_DIR, "run");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   // a file left by a daemon that died mid-run: older than any run can last
@@ -268,13 +287,14 @@ export async function mcpLaunch(cli: string, cfg: Cfg, secrets?: Record<string, 
 export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cfg, logFile: string, gateOverride = false,
   extraEnv: Record<string, string> = {}, retryEmpty = true): Promise<string> {
   const mcp = await mcpLaunch(cli, cfg).catch(() => ({ args: [] as string[], env: {} as Record<string, string>, file: undefined }));
-  const cmd = cliCommand(cli, cfg, gateOverride, [...mcp.args, ...(cli === "claude" ? claudeAuthArgs(extraEnv) : [])]);
+  const cmd = cliCommand(cli, cfg, gateOverride, [...mcp.args, ...(cli === "claude" ? claudeAuthArgs(extraEnv) : [])], extraEnv);
   const timeoutMs = (cfg.clis?.timeout_minutes ?? 60) * 60_000;
   const stallMs = (cfg.clis?.stall_minutes ?? 20) * 60_000;
   const dir = cwd.replace(/^~/, homedir());
   // before the spawn: a throw after it would leave the agent running with no timeout, stall watch or drained pipes
   mkdirSync(P("logs", "runs"), { recursive: true });
-  const input = promptStdin(prompt);
+  const agyJson = cli === "agy" && cmd.includes("stream-json");
+  const input = promptStdin(agyJson ? agyUserMessage(prompt) : prompt);
   const proc = Bun.spawn(cmd, {
     cwd: existsSync(dir) ? dir : ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe",
     // Claude -p stops background subagents 10 min after the last turn; our own run limit bounds the run instead
@@ -287,7 +307,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   if (tid) agentProcs.set(tid, proc);
   void proc.exited.then(() => { if (tid && agentProcs.get(tid) === proc) agentProcs.delete(tid); });
 
-  // what the agent is doing: every chunk of output is a sign of life; Claude's stream also names each step
+  // what the agent is doing: every chunk of output is a sign of life; Claude/Agy streams also name each step
   const codexJson = cli === "codex" && cmd.includes("--json");
   const json = cmd.includes("stream-json") || codexJson;
   const act = { at: Date.now(), step: undefined as string | undefined, steps: 0, model: startModel(cli, cmd, extraEnv.CODEX_HOME) };
@@ -308,6 +328,31 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
       // empty run can still be retried, but put them in the text classify reads.
       const failure = codexTurnError(e);
       if (failure && failure !== seenTurnError) { seenTurnError = failure; turnErrors += `ERROR: ${failure}\n`; }
+      return;
+    }
+    if (agyJson) {
+      const m = agyInitModel(e);
+      if (m) act.model = m;
+      const step = agyToolStep(e);
+      if (step) {
+        if (step.state === "ACTIVE") {
+          const first = !inFlight.has(step.id);
+          inFlight.set(step.id, step.isSubagent ? "Agent" : step.name);
+          act.step = toolStep(step.name, step.input);
+          if (first) act.steps++;
+        } else {
+          if (!inFlight.has(step.id) && step.state === "DONE") { act.step = toolStep(step.name, step.input); act.steps++; }
+          inFlight.delete(step.id);
+        }
+        return;
+      }
+      const delta = agyTextDelta(e);
+      if (delta !== undefined) { assistantText += delta; return; }
+      const res = agyResult(e);
+      if (res) {
+        if (res.response) resultText = resultText === undefined ? res.response : `${resultText}\n\n${res.response}`;
+        if (!res.ok && res.error && res.error !== seenTurnError) { seenTurnError = res.error; turnErrors += `ERROR: ${res.error}\n`; }
+      }
       return;
     }
     if (e.type === "system" && e.subtype === "init" && e.model) act.model = String(e.model);
@@ -459,23 +504,31 @@ function repairJson(json: string): string {
 
 /** The models that route each owner message, fastest first: a choice made within seconds, not a judgement.
  * `[router] cli/model` in config.toml puts one first; the others are fallbacks when its CLI is missing or fails. */
-const ROUTERS = [{ cli: "claude", model: "claude-haiku-5-5" }, { cli: "codex", model: "gpt-6-luna" }];
+const ROUTERS = [
+  { cli: "claude", model: "claude-haiku-5-5" },
+  { cli: "codex", model: "gpt-6-luna" },
+  { cli: "agy", model: AGY_FAST_MODEL },
+];
 
 /** One quick structured call for routing (the fastest model available); null when none answered. */
 export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
   const own = cfg.router?.cli ? [{ cli: String(cfg.router.cli), model: String(cfg.router.model ?? "") }] : [];
   for (const r of [...own, ...ROUTERS.filter((x) => x.cli !== own[0]?.cli)]) {
     if (!Bun.which(r.cli)) continue;
+    const isAgy = r.cli === "agy";
     const cmd = r.cli === "claude"
       ? ["claude", "-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", ...(r.model ? ["--model", r.model] : [])]
-      : ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", ...(r.model ? ["-m", r.model] : []), "-c", 'model_reasoning_effort="low"', "-"];
-    const input = promptStdin(prompt);
+      : isAgy
+        ? ["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands", "--model", r.model || AGY_FAST_MODEL, "--settings", agySettingsJson([], { readOnly: true })]
+        : ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", ...(r.model ? ["-m", r.model] : []), "-c", 'model_reasoning_effort="low"', "-"];
+    const input = promptStdin(isAgy ? agyUserMessage(prompt) : prompt);
     const proc = Bun.spawn(cmd, { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe" });
     input.done();
     const timer = setTimeout(() => proc.kill("SIGKILL"), (cfg.router?.timeout_seconds ?? 45) * 1000);
-    const out = await new Response(proc.stdout).text();
+    const raw = await new Response(proc.stdout).text();
     await proc.exited;
     clearTimeout(timer);
+    const out = isAgy ? agyMessages(raw) : raw;
     mkdirSync(P("logs", "runs"), { recursive: true });
     writeFileSync(logFile, `${r.cli} ${r.model}\n${out}`);
     const m = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop() ?? out.match(/(\{[\s\S]*\})/);
@@ -492,16 +545,20 @@ export async function ask(prompt: string, cfg: Cfg, logFile: string): Promise<an
   let log = "";
   const result = await onAccounts(cfg, cli, async (a) => {
     const env = accountEnv(a);
+    const isAgy = cli === "agy";
     const cmd = cli === "claude"
       ? ["claude", "-p", "--output-format", "text", "--model", cfg.judge?.model ?? "claude-opus-5-5", "--tools", "", ...claudeAuthArgs(env)]
-      : ["codex", "exec", "--skip-git-repo-check", "-"];
-    const input = promptStdin(prompt);
+      : isAgy
+        ? ["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands", "--model", cfg.judge?.model ?? AGY_DEFAULT_MODEL, "--settings", agySettingsJson([], { readOnly: true, apiKey: env.NOOP_AGY_AUTH === "api" })]
+        : ["codex", "exec", "--skip-git-repo-check", "-"];
+    const input = promptStdin(isAgy ? agyUserMessage(prompt) : prompt);
     const proc = Bun.spawn(cmd, { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
     input.done();
     const timer = setTimeout(() => proc.kill("SIGKILL"), (cfg.judge?.timeout_minutes ?? 10) * 60_000); // runs inside locked()
-    const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    const [raw, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
     await proc.exited;
     clearTimeout(timer);
+    const out = isAgy ? agyMessages(raw) : raw;
     log += `${cli}/${a.name}\n${out}${err ? `\n[stderr] ${err.slice(-1000)}` : ""}\n`;
     const m = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop() ?? out.match(/(\{[\s\S]*\})/);
     try { return { result: JSON.parse(m![1]), output: out }; } catch { return { result: null, output: `${out}\n${err}` }; }

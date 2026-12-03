@@ -29,12 +29,13 @@ import { githubStarved } from "./github";
 import { sharedSecrets } from "./secrets";
 import { doctor, visual } from "./visual";
 import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, handleOwnerMessage, mediaDays, wordsToAnsweredCard, pendingInbound, pruneMedia, recentChat, setApplyOp, setCancelTask, setUpdateFleet, onSettingsSaved, startServer, status as hubStatus } from "./server";
-import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, ClaudeModel, FallbackModel, systemPrompt, dataActs, localStore, logBrain, think } from "./brain";
+import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, createChatModel, systemPrompt, dataActs, localStore, logBrain, think } from "./brain";
 import { isWrite, runTool } from "../cloud/src/tools";
 import { cloudDeploy, startCloudBridge } from "./cloud";
 import { adoptCloudUrl, clockSkewMs, readHubToml } from "./sync";
 import { judgeAccuracy, level, needsApproval, noteStuckRoutine, proposeBatch, resolveProposals, retireUnrunnableCopy, retireUnrunnableProposed, routineParkedOnDecision, routineQueued, routinesAwaitingApproval, supersedeProposed } from "./autonomy";
-import { CODE, L, UPDATE_REQUEST, type UpdateState, setUpdateState, updateState, allowedClis, failoverAllowed, cliHintPatch, fleetClis, capOk, idTagFor, isPrimary, isCloudDeployHost, knownHostCaps, runningRev, setApprovalGate, setIdTag } from "./core";
+import { AGENT_CLIS, CODE, L, UPDATE_REQUEST, type UpdateState, setUpdateState, updateState, allowedClis, failoverAllowed, cliHintPatch, fleetClis, capOk, idTagFor, isAgentCli, isPrimary, isCloudDeployHost, knownHostCaps, runningRev, setApprovalGate, setIdTag } from "./core";
+import { AGY_DEFAULT_MODEL } from "./agy-output";
 import { accountEnv, accountsStatus, classify, failoverAccount, networkBlocked, pendingLoginIds, pickAccount, reportFailure, reportNetworkBlock, retryLogins, submitLoginCode } from "./accounts";
 import { channelPrompt, channels, resolveChannels, taskChannels, updateChannel } from "./channels";
 import { shellBash } from "./shell";
@@ -232,7 +233,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   const promptMeta = { ...meta, workspace: cwd };
   for (let hop = 0; ; hop++) { // quota / login trouble: switch account or CLI on this host instead of waiting it out
     cli = acct.cli;
-    const model = cfg.clis?.[cli]?.model ?? (cli === "claude" ? "claude-opus-5-5" : "default");
+    const model = cfg.clis?.[cli]?.model ?? (cli === "claude" ? "claude-opus-5-5" : cli === "agy" ? AGY_DEFAULT_MODEL : "default");
     meta.cli_used = cli; meta.model = model; meta.account = acct.name;
     await locked(async () => {
       if (existsSync(path)) writeDoc(path, meta, body); // the app shows which model runs it
@@ -946,7 +947,7 @@ export async function tick(cfg: Cfg, background = false) {
     const s = sample(cfg);
     const max = allowedParallel(s, cfg, running);
     if (running >= max) { stall = `${L("resources", "资源")}: ${running} running, ${max} allowed (mem free ${s.memFreePct}%, disk ${s.diskFreeGB}GB, load ${s.load1}/${s.cores})`; break; }
-    if (!pickAccount(cfg, ["claude", "codex"].filter((c) => Bun.which(c)))) { stall = L("no usable AI account", "没有可用的 AI 账户"); break; }
+    if (!pickAccount(cfg, [...AGENT_CLIS].filter((c) => Bun.which(c)))) { stall = L("no usable AI account", "没有可用的 AI 账户"); break; }
     if ((await githubStarved(cfg)).starved && list(P("tasks", "inbox"), /^T-.*\.md$/).every((p) => GH_HEAVY.has(readDoc(p).meta.agent))) { stall = L("GitHub quota too low for these agents", "GitHub 配额过低，跑不了这些 agent"); break; }
     const t = pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running));
     if (!t) { stall = L("no queued task this host can run now", "队列里没有本机现在能跑的任务"); break; }
@@ -1009,7 +1010,7 @@ For each task decide:
 - channels: zero to three slugs from the channel goals below, or {"name":"...","goal":"..."} for a new work topic.
 - requires: host capabilities it truly needs, comma-separated, from the hosts' caps below (e.g. "os:macos" for iOS/macOS builds,
   simulators or screenshots; "os:windows"; "" when any host will do). Only require what the work cannot be done without.
-- cli: "claude" for engineering, debugging, design, UI or judgement; "codex" for routine triage, monitoring, reports, first-pass reviews.
+- cli: "claude" or "agy" for engineering, debugging, design, UI or judgement; "codex" for routine triage, monitoring, reports, first-pass reviews.
   A suggestion only — never pick against an agent's fixed CLI below. Installed in this fleet: ${clis.join(", ") || "(unknown)"}; never suggest another.
 - difficulty: "hard" or "normal".
 ${fixed.size ? `\nAgent CLI (the owner's setting — not yours to change):\n${[...fixed].map(([a, c]) => `- ${a}: fixed to ${c.join(" → ")} (leave cli out)`).join("\n")}\n` : ""}
@@ -1033,7 +1034,7 @@ Reply with exactly one fenced json block: {"<task id>": {"requires": "", "cli": 
       const req = [...new Set([...(t.meta.requires ?? "").split(","), ...String(v.requires ?? "").split(",")].map((x) => x.trim()).filter(Boolean))].join(",");
       const pinned = t.meta.cli && t.meta.cli !== "auto";
       const per = fixed.get(t.meta.agent || "lead");
-      const hint = v.cli === "codex" || v.cli === "claude" ? v.cli : "";
+      const hint = isAgentCli(v.cli) ? v.cli : "";
       const channelSlugs = taskChannels(t.meta, v.channels);
       writeDoc(t.p, { ...readDoc(t.p).meta, channels: channelSlugs, requires: req,
         ...cliHintPatch(t.meta, per, v.cli, clis),
@@ -1184,14 +1185,11 @@ async function daemon(cfg: Cfg) {
     },
   });
   setApplyOp((op) => runTool(store, op?.tool, op));
-  // the chat model, then fallbacks (router.fallback: model names, default Sonnet): a stuck or out-of-quota model no longer
-  // turns the owner's message into a "chat assistant unavailable" note while another model would have answered
-  const routerCli = String(cfg.router?.cli ?? "claude"), routerTimeout = (cfg.router?.timeout_seconds ?? 45) * 1000;
-  const primaryModel = new ClaudeModel(String(cfg.router?.model ?? "claude-haiku-5-5"), routerCli, routerTimeout);
-  const fallbackNames: string[] = Array.isArray(cfg.router?.fallback) ? cfg.router.fallback.map(String) : ["claude-sonnet-5-5"];
-  const model = new FallbackModel([primaryModel, ...fallbackNames.map((n) => new ClaudeModel(n, routerCli, routerTimeout))],
-    (from, err) => console.error(`chat brain: model ${from === 0 ? String(cfg.router?.model ?? "claude-haiku-5-5") : fallbackNames[from - 1]} failed (${err}); trying the next one`));
-  if (isPrimary(cfg, host) && Bun.which(routerCli)) primaryModel.warm(systemPrompt());
+  // the chat model, then fallbacks (`[router]` cli/model/fallback): configurable across Claude and Agy, with cross-CLI
+  // fallback so a cooldown on one provider no longer drops the owner into "chat assistant unavailable"
+  const chatBrain = createChatModel(cfg);
+  const model = chatBrain.model;
+  if (isPrimary(cfg, host)) chatBrain.warm(systemPrompt());
   if (isPrimary(cfg, host)) startServer(cfg, async (text, { reply, answered, sentAt, thread, channel }) => {
     const got = Date.now();
     const room = channel ? channels().find((c) => c.slug === channel) : undefined;
@@ -1412,7 +1410,7 @@ const HELP = `Noop — your own AI team
 
   noop tasks                  the work queue, routines waiting for approval and open decisions
   noop tick                   one cycle: pull → routines → replies → judge → run tasks → push
-  noop add "title" [-b body] [-a agent] [-r os:linux (hard)] [--prefer os:macos (soft)] [-w heavy] [--host name] [--repo ~/work/x] [-p high] [--cli claude|codex]
+  noop add "title" [-b body] [-a agent] [-r os:linux (hard)] [--prefer os:macos (soft)] [-w heavy] [--host name] [--repo ~/work/x] [-p high] [--cli claude|codex|agy]
   noop decide D-0001 "A"      answer a decision from the terminal
   noop learn [--full] [--dry]  learn the CEO from local Claude/Codex sessions (digest stays local; principles go to memory)
   noop metrics [days]         per-agent success, judge vs owner decisions (feeds self-evolution)

@@ -18,7 +18,7 @@ import { basename, dirname, join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { type AccountInfo, type AuthMode, AUTH_FILE, accountsInfo, validMode } from "./accounts";
 import { cliCommand, startModel } from "./runner";
-import { type Cfg, DATA, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, hostName, hostPriority, locked, list, loadConfig, onlineHosts, readDoc, UPDATE_REQUEST } from "./core";
+import { type Cfg, DATA, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isAgentCli, isEnglish, allowedClis, hostName, hostPriority, locked, list, loadConfig, onlineHosts, readDoc, UPDATE_REQUEST } from "./core";
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "../cloud/src/uploads";
 import { timingSafeEqual } from "node:crypto";
 import { readable, validPath } from "../cloud/src/files";
@@ -251,7 +251,7 @@ export function status() {
 }
 
 // ---------------------------------------------------------------- settings (UI-adjustable, shared via data repo)
-const SETTABLE = ["clis", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet", "slack"]; // whitelisted (fleet: only host_priority; slack: only its rules, never a token) top-level keys
+const SETTABLE = ["clis", "router", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet", "slack"]; // whitelisted (fleet: only host_priority; slack: only its rules, never a token) top-level keys
 
 /** What an agent is for, from its profile's first line: "# Name (中文名) — what it does". */
 /** Chinese titles and one-liners for the built-in roles (a profile's own Chinese "(标题)" and text still win where present). */
@@ -335,7 +335,10 @@ export function settingsView() {
       slack: { ...slackStatus(), rules: slackRules(cfg.slack ?? {}, true), manifest: SLACK_MANIFEST },
       hosts: knownHosts().map((host) => ({ host, priority: hostPriority(cfg, host), primary: host === primaryHost(cfg) })),
     },
-    options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"]], autonomy: ["onboarding", "assisted", "autonomous"] },
+    options: {
+      clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"], ["agy"], ["claude", "agy"], ["agy", "claude"], ["claude", "codex", "agy"]],
+      autonomy: ["onboarding", "assisted", "autonomous"],
+    },
   };
 }
 
@@ -401,7 +404,7 @@ export async function updateFleet(): Promise<string> {
  *  reads before picking an account, so the switch reaches it with its next pull. */
 export async function setHostAuth(host: unknown, cli: unknown, mode: unknown): Promise<string> {
   if (typeof host !== "string" || !/^[\w.-]{1,64}$/.test(host)) return "host required";
-  if (cli !== "claude" && cli !== "codex") return "cli must be claude or codex";
+  if (!isAgentCli(cli)) return "cli must be claude, codex or agy";
   if (!validMode(mode)) return "mode must be auto, oauth, api or an account name";
   await locked(async () => {
     await _pull().catch(() => {});

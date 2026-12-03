@@ -6,6 +6,7 @@
 //   noop guest join <url> <code>   ·   noop guest run [--cli claude|codex] [--once]   ·   noop guest install | uninstall
 // Primary (machine key): noop guest invite <label> · noop guest list · noop guest assign <G-id> <T-id> [title] [-b body] [--repo url] · noop guest results · noop guest revoke <G-id>
 import { $ } from "bun";
+import { AGY_DEFAULT_MODEL, agyMessages, agyUserMessage } from "./agy-output";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
@@ -35,6 +36,13 @@ export function guestPrompt(t: { id: string; title: string; body: string; repo?:
  *  never load (they run shell commands), and the agent gets no shell or network so it can't reach other machines. */
 export function guestCommand(cli: string): string[] {
   if (cli === "codex") return ["codex", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=false", "-"];
+  if (cli === "agy") return ["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands", "--mode", "accept-edits",
+    "--model", AGY_DEFAULT_MODEL, "--settings", JSON.stringify({
+      toolPermission: "request-review",
+      allowNonWorkspaceAccess: false,
+      artifactReviewPolicy: "always-proceed",
+      permissions: { deny: ["command(*)", "read_url(*)", "execute_url(*)", "mcp(*)"] },
+    })];
   return ["claude", "-p", "--output-format", "text", "--permission-mode", "acceptEdits", "--setting-sources", "user", "--strict-mcp-config",
     "--disallowedTools", "Bash", "WebFetch", "WebSearch", "--"];
 }
@@ -59,8 +67,10 @@ async function runOne(c: GuestCfg, cli: string): Promise<boolean> {
       cwd = join(dir, "repo");
     }
     const cmd = guestCommand(cli);
-    const p = Bun.spawn(cmd, { cwd, stdin: new Blob([guestPrompt(t)]), stdout: "pipe", stderr: "pipe" });
-    const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+    const stdinText = cli === "agy" ? agyUserMessage(guestPrompt(t)) : guestPrompt(t);
+    const p = Bun.spawn(cmd, { cwd, stdin: new Blob([stdinText]), stdout: "pipe", stderr: "pipe" });
+    const [raw, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+    const out = cli === "agy" ? agyMessages(raw) : raw;
     ok = (await p.exited) === 0;
     text = (out || err).slice(-200_000);
     if (t.repo) patch = Bun.spawnSync(["git", "diff"], { cwd }).stdout.toString().slice(0, 50_000);
@@ -170,8 +180,8 @@ export async function guestCmd(rest: string[], loadCfg: () => any) {
   }
 }
 
-/** The guest runs tasks with this machine's own model login: claude when it is installed, else codex. */
-function defaultCli() { return Bun.which("claude") || !Bun.which("codex") ? "claude" : "codex"; }
+/** The guest runs tasks with this machine's own model login: claude, else codex, else agy. */
+function defaultCli() { return ["claude", "codex", "agy"].find((c) => Bun.which(c)) ?? "claude"; }
 
 // ------------------------------------------------------------------ guest service
 // Per OS account, like the guest home: each person's guest starts at their own login and never needs admin rights.

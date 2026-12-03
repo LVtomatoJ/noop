@@ -43,3 +43,23 @@ export function claudeDisallowed(cfg: Cfg, override = false): string[] {
   if (override) return [...ALWAYS_GATES, ...(cfg.gates?.extra ?? [])];
   return [...DEFAULT_GATES, ...(cfg.gates?.github_rest === false ? [] : GH_REST_GATES), ...(cfg.gates?.extra ?? [])];
 }
+
+const AGY_ACTION = /^(?:command|write_file|read_file|read_url|execute_url|download_url|mcp|unsandboxed)\(/;
+const escRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Translate a Claude Code gate pattern (`Bash(cmd:*)`) into an Antigravity (`agy`) permission deny rule.
+ *  Rules ending in `/` (e.g. `gh api repos/`, `rm -rf /`) use `regex:` so path arguments still match token-wise. */
+export function toAgyDenyRule(rule: string): string | null {
+  if (AGY_ACTION.test(rule)) return rule;
+  const m = rule.match(/^Bash\((.+?)(?::\*)?\)$/);
+  if (!m) return null;
+  const prefix = m[1].trim();
+  if (!prefix) return null;
+  if (prefix.endsWith("/")) return `command(regex:${escRegex(prefix)}.*)`;
+  return `command(${prefix})`;
+}
+
+/** Hard-gate deny list for Antigravity CLI (`--settings` `permissions.deny`). */
+export function agyDenied(cfg: Cfg, override = false): string[] {
+  return [...new Set(claudeDisallowed(cfg, override).map(toAgyDenyRule).filter((r): r is string => !!r))];
+}

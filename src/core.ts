@@ -189,10 +189,15 @@ export type TaskOpts = {
   extra?: Record<string, string>;
 };
 
+/** Agent CLIs Noop can run tasks on. */
+export const AGENT_CLIS = ["claude", "codex", "agy"] as const;
+export type AgentCli = (typeof AGENT_CLIS)[number];
+export const isAgentCli = (c: unknown): c is AgentCli => typeof c === "string" && (AGENT_CLIS as readonly string[]).includes(c);
+
 /** Capabilities of this machine: os:<linux|macos|windows>, host:<name>, plus config [host].caps (e.g. gpu, docker, home). */
 export function hostCaps(cfg: Cfg): string[] {
   const os = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
-  const clis = ["claude", "codex", "gh", "cargo", "bun", "node"].filter((c) => Bun.which(c)).map((c) => `cli:${c}`);
+  const clis = ["claude", "codex", "agy", "gh", "cargo", "bun", "node"].filter((c) => Bun.which(c)).map((c) => `cli:${c}`);
   return [`os:${os}`, `host:${hostName(cfg)}`, `arch:${process.arch}`, ...clis, ...(cfg.host?.caps ?? [])];
 }
 
@@ -257,8 +262,9 @@ export function allowedClis(meta: Record<string, string>, cfg: Cfg): string[] {
   if (meta.cli && meta.cli !== "auto") return [meta.cli];
   const per = cfg.clis?.agents?.[meta.agent || "lead"];
   if (Array.isArray(per) && per.length) return per;
-  if (meta.cli_hint === "claude" || meta.cli_hint === "codex") return [meta.cli_hint];
-  return ["claude", "codex"];
+  if (isAgentCli(meta.cli_hint)) return [meta.cli_hint];
+  const pref = Array.isArray(cfg.clis?.preference) ? cfg.clis.preference.filter(isAgentCli) : [];
+  return pref.length ? pref : [...AGENT_CLIS];
 }
 
 /** What the planner may write back about the CLI: only a `cli_hint`, and only when the task is not pinned and its
@@ -267,14 +273,14 @@ export function allowedClis(meta: Record<string, string>, cfg: Cfg): string[] {
  *  would narrow allowedClis to a CLI nobody can run, and the task would sit in the inbox forever. */
 export function cliHintPatch(meta: Record<string, string>, per: unknown, suggestion: unknown, available: string[]): Record<string, string> {
   const pinned = meta.cli && meta.cli !== "auto";
-  const hint = suggestion === "claude" || suggestion === "codex" ? suggestion : "";
+  const hint = isAgentCli(suggestion) ? suggestion : "";
   if (pinned || (Array.isArray(per) && per.length) || !hint || !available.includes(hint)) return {};
   return { cli_hint: hint };
 }
 
-/** The agent CLIs (claude, codex) installed on at least one of these hosts, read from their `cli:*` caps. */
+/** The agent CLIs (claude, codex, agy) installed on at least one of these hosts, read from their `cli:*` caps. */
 export function fleetClis(caps: string[][]): string[] {
-  return ["claude", "codex"].filter((c) => caps.some((cs) => cs.includes(`cli:${c}`)));
+  return [...AGENT_CLIS].filter((c) => caps.some((cs) => cs.includes(`cli:${c}`)));
 }
 
 /** May quota/login failover switch this task to `cli`? Not when the owner's per-member config (`clis.agents`) leaves

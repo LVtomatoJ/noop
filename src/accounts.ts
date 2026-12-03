@@ -5,7 +5,7 @@
 import { existsSync, statSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { type Cfg, L, P, hm, hostName, journal, setBeatAccounts, HOME_DIR } from "./core";
+import { AGENT_CLIS, type Cfg, L, P, hm, hostName, journal, setBeatAccounts, HOME_DIR } from "./core";
 import { notify } from "./notify";
 import { cachedSecrets } from "./secrets";
 
@@ -91,11 +91,30 @@ function baseAccounts(cfg: Cfg, cli: string): Account[] {
   if (list.length) return list;
   const primary: Account = { cli, name: "default", dir: "", default: true };
   // An explicitly parked key is a fallback, never the subscription's replacement.
-  const api = cli === "claude" ? claudeApiEnv() : {};
-  if (api.ANTHROPIC_API_KEY || api.ANTHROPIC_AUTH_TOKEN) return [
-    { ...primary, auth: "oauth" }, { ...primary, name: "api", auth: "api" },
-  ];
+  if (cli === "claude") {
+    const api = claudeApiEnv();
+    if (api.ANTHROPIC_API_KEY || api.ANTHROPIC_AUTH_TOKEN) return [
+      { ...primary, auth: "oauth" }, { ...primary, name: "api", auth: "api" },
+    ];
+  }
+  if (cli === "agy") {
+    const api = agyApiEnv();
+    if (api.GEMINI_API_KEY) return [
+      { ...primary, auth: "oauth" }, { ...primary, name: "api", auth: "api" },
+    ];
+  }
   return [primary];
+}
+
+/** Gemini API key credentials for `agy` fallback (Settings → Keys or local env). */
+export function agyApiEnv(shared: Record<string, string> = cachedSecrets(), env: Record<string, string | undefined> = process.env): Record<string, string> {
+  if (shared.GEMINI_API_KEY) {
+    return Object.fromEntries([["GEMINI_API_KEY", shared.GEMINI_API_KEY], ...(shared.GOOGLE_GEMINI_BASE_URL ? [["GOOGLE_GEMINI_BASE_URL", shared.GOOGLE_GEMINI_BASE_URL]] : [])]);
+  }
+  if (env.GEMINI_API_KEY) {
+    return Object.fromEntries([["GEMINI_API_KEY", env.GEMINI_API_KEY], ...(env.GOOGLE_GEMINI_BASE_URL ? [["GOOGLE_GEMINI_BASE_URL", env.GOOGLE_GEMINI_BASE_URL]] : [])]);
+  }
+  return {};
 }
 
 /** Claude API credentials, in order: the team's shared keys set once in Noop's Settings → Keys (every machine), then
@@ -158,8 +177,17 @@ export function codexGatewayAuth(dir: string): string | null {
   return base && !/^https?:\/\/api\.openai\.com(\/|$)/.test(base) ? "base-url" : null;
 }
 
+export function agyGatewayAuth(dir = join(homedir(), ".gemini", "antigravity-cli")): string | null {
+  try {
+    const conf = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
+    if (conf?.modelProvider === "gemini") return "api-key";
+  } catch {}
+  return null;
+}
+
 function usesGateway(a: Account): boolean {
   if (a.auth) return a.auth === "api";
+  if (a.cli === "agy") return !!agyGatewayAuth(a.default ? undefined : a.dir);
   const dir = a.default ? join(homedir(), a.cli === "claude" ? ".claude" : ".codex") : a.dir;
   if (a.cli === "claude") return !!gatewayAuth(dir);
   if (a.cli === "codex") return !!codexGatewayAuth(dir);
@@ -168,6 +196,14 @@ function usesGateway(a: Account): boolean {
 
 /** When the CLI's login was last written: a new login (another account) changes it. */
 function credStamp(a: Account): number {
+  if (a.cli === "agy") {
+    const dir = a.default ? join(homedir(), ".gemini", "antigravity-cli") : a.dir;
+    let best = 0;
+    for (const name of ["jetski_state.pbtxt", "settings.json"]) {
+      try { best = Math.max(best, statSync(join(dir, name)).mtimeMs); } catch {}
+    }
+    return best;
+  }
   const dir = a.default ? join(homedir(), a.cli === "claude" ? ".claude" : ".codex") : a.dir;
   const f = join(dir, a.cli === "claude" ? ".credentials.json" : "auth.json");
   try { return statSync(f).mtimeMs; } catch {}
@@ -194,6 +230,10 @@ export function parseKeychainMdat(out: string): number {
 /** Which Settings → Keys credential an account runs with (a fingerprint, never the secret); "" for a machine's own login.
  *  When it changes (the owner added or replaced a shared token or key), an old login flag or limit no longer applies. */
 export function sharedKeyId(a: Account, shared: Record<string, string> = cachedSecrets()): string {
+  if (a.cli === "agy") {
+    const v = a.auth === "api" ? shared.GEMINI_API_KEY : "";
+    return v ? Bun.hash(v).toString(36) : "";
+  }
   if (a.cli !== "claude") return "";
   const v = a.shared ? shared[`CLAUDE_ACCOUNT_${a.shared}_${a.auth === "api" ? "API_KEY" : "TOKEN"}`]
     : a.auth === "api" ? shared.ANTHROPIC_API_KEY : shared.CLAUDE_CODE_OAUTH_TOKEN;
@@ -232,15 +272,23 @@ export function pickAccount(cfg: Cfg, clis: string[]): Account | null {
   return null;
 }
 
-const OTHER_CLI: Record<string, string> = { claude: "codex", codex: "claude" };
+const OTHER_CLIS: Record<string, string[]> = {
+  claude: ["codex", "agy"],
+  codex: ["claude", "agy"],
+  agy: ["claude", "codex"],
+};
 
 /** After `failed` hit a quota/login wall (or nothing in `wanted` is usable when failed is null):
- *  another usable account of the same CLI first, else the other CLI (codex <-> claude) when `crossOk` allows it. */
+ *  another usable account of the same CLI first, else another installed CLI (honoring `clis.preference` when set) when `crossOk` allows it. */
 export function failoverAccount(cfg: Cfg, failed: Account | null, wanted: string[], installed: (cli: string) => boolean = (c) => !!Bun.which(c), crossOk: (cli: string) => boolean = () => true): Account | null {
   const same = failed ? [failed.cli] : wanted;
   const first = same.filter(installed);
   for (const cli of first) for (const a of accounts(cfg, cli)) if (usable(a) && !(failed && key(a) === key(failed))) return a;
-  const others = [...new Set(same.map((c) => OTHER_CLI[c]).filter((c) => c && !first.includes(c) && installed(c) && crossOk(c)))];
+  const pref: string[] | null = Array.isArray(cfg.clis?.preference) && cfg.clis.preference.length ? cfg.clis.preference.map(String) : null;
+  const candidates: string[] = pref
+    ? pref.filter((c) => !first.includes(c))
+    : [...new Set(same.flatMap((c) => OTHER_CLIS[c] ?? []).filter((c) => !first.includes(c)))];
+  const others = candidates.filter((c) => installed(c) && crossOk(c));
   return pickAccount(cfg, others);
 }
 
@@ -263,6 +311,11 @@ export async function onAccounts<T>(cfg: Cfg, cli: string, attempt: (a: Account)
 export function accountEnv(a: Account): Record<string, string> {
   if (a.shared) return namedEnv(a);
   const env: Record<string, string> = {};
+  if (a.cli === "agy") {
+    if (a.auth === "api") Object.assign(env, agyApiEnv(), { NOOP_AGY_AUTH: "api" });
+    else if (a.auth === "oauth") env.NOOP_AGY_AUTH = "oauth";
+    return env;
+  }
   if (a.auth === "oauth") Object.assign(env, { NOOP_CLAUDE_AUTH: "oauth", ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_BASE_URL: "" });
   if (a.auth === "api") Object.assign(env, claudeApiEnv(a.default ? undefined : a.dir), { NOOP_CLAUDE_AUTH: "api", CLAUDE_CODE_OAUTH_TOKEN: "" });
   // setup-token is saved in Noop's account state, including the default account.
@@ -283,10 +336,11 @@ export function accountEnv(a: Account): Record<string, string> {
 // "try again at/in <time>" is a quota reset hint. A vague "try again in a moment" is what a gateway 5xx says
 // ("a server-side issue, usually temporary"): counting it as quota put the account on a one-hour cooldown
 // and moved all its work to the other CLI over a blip.
-const QUOTA = /usage limit|rate[ -]?limit|limit reached|quota|credit balance is too low|no credits remaining|insufficient credits|purchase more credits|out of credits|\b402\b|add credits to continue|payment is past due|too many requests|\b429\b|overloaded|hit your .*limit|try again (at|in)(?! (?:a|a few|some) (?:moments?|bit|while|seconds?|minutes?)\b)/i;
+const QUOTA = /usage limit|rate[ -]?limit|limit reached|quota|resource[_ ]exhausted|credit balance is too low|no credits remaining|insufficient credits|purchase more credits|out of credits|\b402\b|add credits to continue|payment is past due|too many requests|\b429\b|overloaded|hit your .*limit|try again (at|in)(?! (?:a|a few|some) (?:moments?|bit|while|seconds?|minutes?)\b)/i;
 // "login reached its time limit" is Claude Code's wording for a subscription login that expired and cannot be renewed.
+// "authentication required" is Antigravity CLI's headless auth error when no cached keyring / ADC / API key session exists.
 // Unrecognised, it is not an auth failure: the account is never parked and chat never fails over to the next account.
-const AUTH = /not logged in|please run \/login|invalid api key|authentication[_ ]error|\b401\b|oauth (token|session) (has )?expired|login reached its time limit|login required|unauthorized|codex login/i;
+const AUTH = /not logged in|please run \/login|invalid api key|authentication[_ ]error|authentication required|unauthenticated|not authenticated|\b401\b|oauth (token|session) (has )?expired|login reached its time limit|login required|unauthorized|codex login/i;
 
 export type Failure = "quota" | "auth" | null;
 
@@ -338,6 +392,9 @@ export function quotaCooldownUntil(current: string | undefined, output: string):
   return current && Date.parse(current) > Date.now() ? current : resetTime(output).toISOString();
 }
 
+const cliTitle = (cli: string) => (cli === "claude" ? "Claude" : cli === "codex" ? "Codex" : cli === "agy" ? "Gemini (agy)" : cli);
+const cliLoginHint = (cli: string) => (cli === "claude" ? "claude /login" : cli === "codex" ? "codex login" : cli === "agy" ? "agy" : `${cli} login`);
+
 export async function reportFailure(a: Account, kind: Failure, output: string, cfg: Cfg) {
   if (!kind) return;
   const s = load();
@@ -349,17 +406,18 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
   const gateway = kind === "auth" && usesGateway(a);
   // A shared setup-token outranks anything a login on this machine saves: only replacing it in Settings → Keys helps.
   const sharedToken = kind === "auth" && !gateway && !!st.key;
+  const interactiveOnly = kind === "auth" && a.cli === "agy" && !gateway;
   if (kind === "quota") {
     st.cooldown_until = quotaCooldownUntil(st.cooldown_until, output);
     journal(host, `${key(a)} hit usage limit → cooldown until ${hm(st.cooldown_until)}`);
     if (st.told !== st.cooldown_until) {
       st.told = st.cooldown_until;
       const same = accounts(cfg, a.cli).filter((other) => key(other) !== key(a) && usable(other)).map((other) => `${other.cli}/${other.name}`);
-      const others = [...same, ...(cfg.clis?.preference ?? ["claude", "codex"]).filter((c: string) => c !== a.cli && Bun.which(c) && accounts(cfg, c).some(usable))];
+      const others = [...same, ...(cfg.clis?.preference ?? [...AGENT_CLIS]).filter((c: string) => c !== a.cli && Bun.which(c) && accounts(cfg, c).some(usable))];
       const at = new Date(st.cooldown_until).toLocaleTimeString(L("en-US", "zh-CN"), { hour: "2-digit", minute: "2-digit" });
-      void notify([L(`${a.cli === "claude" ? "Claude" : "Codex"} (${host}) is out of quota, back around ${at}.`, `${a.cli === "claude" ? "Claude" : "Codex"}（${host}）额度用完了，约 ${at} 恢复。`),
+      void notify([L(`${cliTitle(a.cli)} (${host}) is out of quota, back around ${at}.`, `${cliTitle(a.cli)}（${host}）额度用完了，约 ${at} 恢复。`),
         others.length ? L(`Until then tasks go to ${others.join(", ")}.`, `这期间任务先交给 ${others.join("、")} 做。`) : L("No AI is available until then, tasks will queue.", "这期间没有可用的 AI，任务会排队等着。"),
-        L(`To recover now: run ${a.cli === "claude" ? "claude /login" : "codex login"} on this machine to switch account; it is picked up automatically.`, `想马上恢复：在这台机器上运行 ${a.cli === "claude" ? "claude /login" : "codex login"} 换个账号，登录后会自动接着用，不用等。`)].join("\n"),
+        L(`To recover now: run ${cliLoginHint(a.cli)} on this machine to switch account; it is picked up automatically.`, `想马上恢复：在这台机器上运行 ${cliLoginHint(a.cli)} 换个账号，登录后会自动接着用，不用等。`)].join("\n"),
         cfg, { kind: "notice" });
     }
   } else if (gateway) {
@@ -372,10 +430,10 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
     if (st.told !== `gateway:${day}`) {
       st.told = `gateway:${day}`;
       journal(host, `${key(a)} gateway auth failed → cooldown 1h (no OAuth login for gateway accounts)`);
-      const other = a.cli === "claude" ? "Codex" : "Claude";
-      const where = a.cli === "claude" ? "~/.claude/settings.json (ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN)" : "~/.codex/config.toml ([model_providers.*]: experimental_bearer_token / env_key / base_url)";
-      void notify([L(`${a.cli === "claude" ? "Claude" : "Codex"} (${host}) authenticates through an API gateway and the gateway rejected the token. Tasks go to ${other} for now. No login link will be sent: replace the token in ${where}.`,
-        `${a.cli === "claude" ? "Claude" : "Codex"}（${host}）使用 API 网关鉴权，网关拒绝了令牌，任务暂时交给 ${other}。这里不适用 OAuth 登录，不会再发登录链接；请更换 ${where} 里的令牌。`)].join("\n"), cfg, { kind: "notice" });
+      const other = (OTHER_CLIS[a.cli] ?? []).map(cliTitle).join(" / ") || "another CLI";
+      const where = a.cli === "claude" ? "~/.claude/settings.json (ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN)" : a.cli === "agy" ? "GEMINI_API_KEY / ~/.gemini/antigravity-cli/settings.json" : "~/.codex/config.toml ([model_providers.*]: experimental_bearer_token / env_key / base_url)";
+      void notify([L(`${cliTitle(a.cli)} (${host}) authenticates through an API gateway and the gateway rejected the token. Tasks go to ${other} for now. No login link will be sent: replace the token in ${where}.`,
+        `${cliTitle(a.cli)}（${host}）使用 API 网关鉴权，网关拒绝了令牌，任务暂时交给 ${other}。这里不适用 OAuth 登录，不会再发登录链接；请更换 ${where} 里的令牌。`)].join("\n"), cfg, { kind: "notice" });
     }
   } else if (sharedToken) {
     st.needs_login = true;
@@ -386,12 +444,22 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
       void notify(L(`Claude (${host}) was refused with the subscription token shared in Settings → Keys. Tasks go to the other accounts for now. Replace the token in Settings → Keys (claude setup-token); every machine picks it up at once.`,
         `Claude（${host}）用「设置 → 密钥」里共享的订阅令牌被拒绝，任务暂时交给其他账户。请在「设置 → 密钥」换一个令牌（用 claude setup-token 生成），各机器会立刻改用新令牌。`), cfg, { kind: "notice" });
     }
+  } else if (interactiveOnly) {
+    // Antigravity CLI authenticates interactively via the OS keyring (or GEMINI_API_KEY / AGY_ADC_AUTH).
+    st.needs_login = true;
+    const day = new Date().toISOString().slice(0, 10);
+    if (st.told !== `interactive:${day}`) {
+      st.told = `interactive:${day}`;
+      journal(host, `🔑 ${key(a)} needs interactive login (run \`agy\` on ${host})`);
+      void notify(L(`Gemini / agy (${host}) requires sign-in. Run \`agy\` interactively on ${host} to refresh the keyring session (or set GEMINI_API_KEY / AGY_ADC_AUTH).`,
+        `Gemini / agy（${host}）需要重新登录。请在 ${host} 上交互运行 \`agy\` 完成登录（或配置 GEMINI_API_KEY / AGY_ADC_AUTH）。`), cfg, { kind: "notice" });
+    }
   } else {
     st.needs_login = true;
     journal(host, `🔑 ${key(a)} needs login`);
   }
   save(s);
-  if (kind === "auth" && !gateway && !sharedToken) await startLogin(a, cfg);
+  if (kind === "auth" && !gateway && !sharedToken && !interactiveOnly) await startLogin(a, cfg);
   await alertIfAllExhausted(cfg);
 }
 
@@ -410,7 +478,7 @@ export async function reportNetworkBlock(cfg: Cfg, host: string) {
 }
 
 async function alertIfAllExhausted(cfg: Cfg) {
-  const clis: string[] = cfg.clis?.preference ?? ["claude", "codex"];
+  const clis: string[] = cfg.clis?.preference ?? [...AGENT_CLIS];
   const installed = clis.filter((c) => Bun.which(c));
   if (pickAccount(cfg, installed)) return;
   const s = load();
@@ -582,6 +650,16 @@ export function accountIdentity(a: Account, shared: Record<string, string> = cac
       return claims?.email || undefined;
     } catch { return undefined; }
   }
+  if (a.cli === "agy") {
+    if (a.auth === "api" || usesGateway(a)) {
+      const env = agyApiEnv(shared);
+      const base = env.GOOGLE_GEMINI_BASE_URL;
+      const where = base ? (() => { try { return new URL(base).host; } catch { return base; } })() : "generativelanguage.googleapis.com";
+      return `${where}${shared.GEMINI_API_KEY ? " · shared key" : ""}`;
+    }
+    if (process.env.AGY_ADC_AUTH === "true") return "ADC (Google Cloud)";
+    return "Antigravity keyring";
+  }
   return undefined;
 }
 
@@ -593,7 +671,7 @@ export type AccountInfo = { cli: string; name: string; auth: "oauth" | "api"; mo
 export function accountsInfo(cfg: Cfg): AccountInfo[] {
   const s = load();
   const modes = authModes();
-  return ["claude", "codex"].filter((c) => Bun.which(c)).flatMap((c) => {
+  return [...AGENT_CLIS].filter((c) => Bun.which(c)).flatMap((c) => {
     const mode = authMode(cfg, c, modes);
     const using = accounts(cfg, c).find(usable);
     return allAccounts(cfg, c).map((a): AccountInfo => {
@@ -617,7 +695,7 @@ export function clearCooldown(cfg: Cfg, cli: string, mode: AuthMode) {
 
 export function accountsStatus(cfg: Cfg): string[] {
   const s = load();
-  return ["claude", "codex"].filter((c) => Bun.which(c)).flatMap((c) => accounts(cfg, c)).map((a) => {
+  return [...AGENT_CLIS].filter((c) => Bun.which(c)).flatMap((c) => accounts(cfg, c)).map((a) => {
     const st = s.accounts[key(a)] ?? {};
     const state = st.needs_login ? "needs login" : st.cooldown_until && Date.parse(st.cooldown_until) > Date.now()
       ? `cooldown → ${new Date(st.cooldown_until).toLocaleTimeString()}` : "ok";

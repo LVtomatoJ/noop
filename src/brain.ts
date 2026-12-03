@@ -9,10 +9,11 @@
 // reply goes back as a normal feed event.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { type Account, accountEnv, accounts, claudeAuthArgs, classify, reportFailure, usable } from "./accounts";
+import { AGY_FAST_FALLBACK_MODEL, AGY_FAST_MODEL, agyResult, agySettingsJson, agyUserMessage } from "./agy-output";
 import { channelPrompt } from "./channels";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
-import { DATA, HOME_DIR, L, P, loadConfig, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
+import { type Cfg, DATA, HOME_DIR, L, P, loadConfig, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
 import { type Ev, type FileRow, type ToolStore, type WriteOp, isWrite, listDecisions, parseDoc, listRoutines, listTasks, similarOpenTasks, editMemoryEntry, runTool, toolsFor, writeOp } from "../cloud/src/tools";
 
 // ---------------------------------------------------------------- the local tool store (the data repo on this machine)
@@ -211,6 +212,169 @@ export class ClaudeModel implements Model {
     if (!models.length) throw new Error("No Claude account available");
     return new FallbackModel(models, undefined, (err) => classify(String(err)) !== null).open(system);
   }
+}
+
+/** Warm `agy` process in stream-json mode for chat brain: embeds system prompt on turn 1 and keeps the session open
+ *  across tool-lookup rounds so subsequent turns pay only the model call. */
+class AgyProcessModel implements Model {
+  private next: ReturnType<typeof Bun.spawn> | null = null;
+  constructor(private model = AGY_FAST_MODEL, private cli = "agy", private timeoutMs = 45_000, private account?: Account) {}
+  private spawn() {
+    mkdirSync(BRAIN_DIR, { recursive: true });
+    const authEnv = this.account ? accountEnv(this.account) : {};
+    return Bun.spawn([this.cli, "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
+      "--model", this.model, "--settings", agySettingsJson([], { readOnly: true, apiKey: authEnv.NOOP_AGY_AUTH === "api" })],
+      { cwd: BRAIN_DIR, stdin: "pipe", stdout: "pipe", stderr: "ignore", env: { ...process.env, ...authEnv } });
+  }
+  warm() { if (!this.next || this.next.exitCode !== null) { this.next?.kill(); this.next = this.spawn(); } }
+  async open(system: string) {
+    this.warm();
+    const proc = this.next!;
+    this.next = null;
+    setTimeout(() => this.warm(), 0);
+    const stdin = proc.stdin as import("bun").FileSink;
+    const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    let first = true;
+    const nextResult = async (): Promise<string> => {
+      for (;;) {
+        const nl = buf.indexOf("\n");
+        if (nl >= 0) {
+          const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+          let m: any; try { m = JSON.parse(line); } catch { continue; }
+          const r = agyResult(m);
+          if (r) { if (!r.ok) throw new Error(r.error ?? r.status); return r.response; }
+          continue;
+        }
+        const { value, done } = await reader.read();
+        if (done) throw new Error("model process ended");
+        buf += dec.decode(value, { stream: true });
+      }
+    };
+    return {
+      send: async (text: string) => {
+        const content = first ? `${system}\n\n---\n\n${text}` : text;
+        first = false;
+        stdin.write(agyUserMessage(content));
+        stdin.flush();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          return await Promise.race([nextResult(), new Promise<string>((_, rej) => { timer = setTimeout(() => rej(new Error("model timeout")), this.timeoutMs); })]);
+        } finally { clearTimeout(timer); }
+      },
+      close: () => { try { stdin.end(); } catch {} proc.kill(); },
+    };
+  }
+}
+
+/** Chat brain backed by Antigravity CLI (`agy`), sharing the task runner's account state and cooldowns. */
+export class AgyModel implements Model {
+  private processes = new Map<string, AgyProcessModel>();
+  constructor(private model = AGY_FAST_MODEL, private cli = "agy", private timeoutMs = 45_000) {}
+  private candidates() {
+    return accounts(loadConfig(), "agy").filter(usable);
+  }
+  private process(a: Account) {
+    const key = `${a.name}:${a.auth ?? "default"}`;
+    let model = this.processes.get(key);
+    if (!model) {
+      model = new AgyProcessModel(this.model, this.cli, this.timeoutMs, a);
+      this.processes.set(key, model);
+    }
+    return model;
+  }
+  warm() { const a = this.candidates()[0]; if (a) this.process(a).warm(); }
+  async open(system: string) {
+    const cfg = loadConfig();
+    const models: Model[] = this.candidates().map((a) => ({ open: async (prompt: string) => {
+      const session = await this.process(a).open(prompt);
+      return {
+        close: () => session.close(),
+        send: async (text: string) => {
+          try { return await session.send(text); }
+          catch (error) {
+            const kind = classify(String(error));
+            if (kind) await reportFailure(a, kind, String(error), cfg);
+            throw error;
+          }
+        },
+      };
+    } }));
+    if (!models.length) throw new Error("No Agy account available");
+    return new FallbackModel(models, undefined, (err) => classify(String(err)) !== null).open(system);
+  }
+}
+
+export type RouterTarget = { cli: "claude" | "agy"; model: string };
+
+const defaultRouterModel = (cli: "claude" | "agy") => (cli === "agy" ? AGY_FAST_MODEL : "claude-haiku-5-5");
+
+function parseRouterTarget(entry: unknown, defaultCli: "claude" | "agy"): RouterTarget | null {
+  if (entry && typeof entry === "object") {
+    const e = entry as { cli?: unknown; model?: unknown };
+    const cli = e.cli === "agy" || e.cli === "claude" ? e.cli : defaultCli;
+    const model = typeof e.model === "string" && e.model.trim() ? e.model.trim() : defaultRouterModel(cli);
+    return { cli, model };
+  }
+  if (typeof entry !== "string" || !entry.trim()) return null;
+  const s = entry.trim();
+  if (s === "claude" || s === "agy") return { cli: s, model: defaultRouterModel(s) };
+  const colon = s.indexOf(":");
+  if (colon > 0) {
+    const prefix = s.slice(0, colon);
+    const rest = s.slice(colon + 1).trim();
+    if (prefix === "claude" || prefix === "agy") return { cli: prefix, model: rest || defaultRouterModel(prefix) };
+  }
+  return { cli: defaultCli, model: s };
+}
+
+/** Resolve `[router]` config into an ordered primary + fallback chain across Claude and Agy.
+ *  - `router.cli`: `"claude"` (default) or `"agy"`
+ *  - `router.model`: primary model (defaults to Haiku for claude, Carbon Low for agy)
+ *  - `router.fallback`: list of `"model"`, `"cli:model"`, `"cli"`, or `{ cli, model }`.
+ *    When omitted, falls back within the primary CLI and then to the other CLI if installed. */
+export function resolveRouterChain(cfg: Cfg, installed: (cli: string) => boolean = (c) => !!Bun.which(c)): RouterTarget[] {
+  const cli: "claude" | "agy" = cfg.router?.cli === "agy" ? "agy" : "claude";
+  const primary: RouterTarget = {
+    cli,
+    model: typeof cfg.router?.model === "string" && cfg.router.model.trim() ? cfg.router.model.trim() : defaultRouterModel(cli),
+  };
+  let fallbacks: RouterTarget[];
+  if (Array.isArray(cfg.router?.fallback)) {
+    fallbacks = (cfg.router.fallback as unknown[]).map((e) => parseRouterTarget(e, cli)).filter((x): x is RouterTarget => !!x);
+  } else {
+    fallbacks = cli === "agy"
+      ? [{ cli: "agy", model: AGY_FAST_FALLBACK_MODEL }, ...(installed("claude") ? [{ cli: "claude" as const, model: "claude-haiku-5-5" }] : [])]
+      : [{ cli: "claude", model: "claude-sonnet-5-5" }, ...(installed("agy") ? [{ cli: "agy" as const, model: AGY_FAST_MODEL }] : [])];
+  }
+  const seen = new Set<string>();
+  const all = [primary, ...fallbacks].filter((t) => {
+    const k = `${t.cli}:${t.model}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+  const runnable = all.filter((t) => installed(t.cli));
+  return runnable.length ? runnable : all;
+}
+
+/** Build the chat brain's FallbackModel from `[router]` config (supports Claude, Agy, or cross-CLI fallback). */
+export function createChatModel(cfg: Cfg, installed: (cli: string) => boolean = (c) => !!Bun.which(c)): { model: FallbackModel; warm: (system: string) => void; chain: RouterTarget[] } {
+  const timeoutMs = (cfg.router?.timeout_seconds ?? 45) * 1000;
+  const chain = resolveRouterChain(cfg, installed);
+  const instances = chain.map((t) => (t.cli === "agy" ? new AgyModel(t.model, "agy", timeoutMs) : new ClaudeModel(t.model, "claude", timeoutMs)));
+  const model = new FallbackModel(instances, (from, err) => {
+    const t = chain[from];
+    console.error(`chat brain: model ${t ? `${t.cli}:${t.model}` : from} failed (${err}); trying the next one`);
+  });
+  const warm = (system: string) => {
+    const first = instances[0];
+    if (!first || !chain[0] || !installed(chain[0].cli)) return;
+    if (first instanceof ClaudeModel) first.warm(system);
+    else if (first instanceof AgyModel) first.warm();
+  };
+  return { model, warm, chain };
 }
 
 /** Tries each model in turn: when one fails mid-conversation (timeout, quota, logged out, process died), the next one

@@ -23,8 +23,8 @@ test("without a member config the planner's hint decides", () => {
   expect(allowedClis({ agent: "lead", cli: "auto", cli_hint: "codex" }, cfg())).toEqual(["codex"]);
 });
 
-test("neither config nor hint: either CLI, Claude first", () => {
-  expect(allowedClis({ agent: "lead", cli: "auto" }, cfg())).toEqual(["claude", "codex"]);
+test("neither config nor hint: any agent CLI, Claude first", () => {
+  expect(allowedClis({ agent: "lead", cli: "auto" }, cfg())).toEqual(["claude", "codex", "agy"]);
 });
 
 test("a member without its own config is unaffected by another member's", () => {
@@ -39,8 +39,8 @@ test("a malformed (non-array) member config is ignored instead of crashing", () 
   expect(allowedClis({ agent: "lead", cli: "auto", cli_hint: "codex" }, cfg({ lead: "codex" }))).toEqual(["codex"]);
 });
 
-test("a hint outside {claude, codex} is ignored rather than pinned", () => {
-  expect(allowedClis({ agent: "lead", cli: "auto", cli_hint: "gpt" }, cfg())).toEqual(["claude", "codex"]);
+test("a hint outside {claude, codex, agy} is ignored rather than pinned", () => {
+  expect(allowedClis({ agent: "lead", cli: "auto", cli_hint: "gpt" }, cfg())).toEqual(["claude", "codex", "agy"]);
 });
 
 test("a member's configured order is kept", () => {
@@ -76,7 +76,7 @@ test("a hint for a CLI no online host has is not stored", () => {
 
 test("a task planned on a claude-only fleet stays runnable by claude", () => {
   const meta = { agent: "reporter", cli: "auto", ...cliHintPatch({ agent: "reporter", cli: "auto" }, undefined, "codex", ["claude"]) };
-  expect(allowedClis(meta, cfg())).toEqual(["claude", "codex"]);
+  expect(allowedClis(meta, cfg())).toEqual(["claude", "codex", "agy"]);
   if (Bun.which("claude") && !Bun.which("codex")) expect(chooseCli(meta, cfg())).toBe("claude");
 });
 

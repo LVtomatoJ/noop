@@ -332,14 +332,16 @@ export type SettingsView = {
   options: { clis: string[][]; autonomy: string[] };
 };
 
+const CLI_NAME: Record<string, string> = { claude: "Claude", codex: "Codex", agy: "Gemini" };
 const CLI_LABELS = (): Record<string, string> => ({
   claude: L("Claude only", "仅 Claude"),
   "codex,claude": "Codex → Claude",
   "claude,codex": "Claude → Codex",
   codex: L("Codex only", "仅 Codex"),
+  agy: L("Gemini only", "仅 Gemini"),
 });
 export const cliKey = (clis: string[]) => clis.join(",");
-export const cliLabel = (clis: string[]) => CLI_LABELS()[cliKey(clis)] ?? clis.join(" → ");
+export const cliLabel = (clis: string[]) => CLI_LABELS()[cliKey(clis)] ?? clis.map((c) => CLI_NAME[c] ?? c).join(" → ");
 const AUTONOMY_LABELS = (): Record<string, string> => ({ onboarding: L("Onboarding", "学习期"), assisted: L("Assisted", "协助"), autonomous: L("Autonomous", "自主") });
 export const autonomyLabel = (a: string) => AUTONOMY_LABELS()[a] ?? a;
 export const INTERVALS = ["15m", "30m", "1h", "2h", "6h", "1d"];
