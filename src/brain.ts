@@ -8,8 +8,9 @@
 // owner messages reach this daemon over the existing owner→fleet inbox (long-polled, so within milliseconds), and the
 // reply goes back as a normal feed event.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { type Account, accountEnv, accounts, claudeAuthArgs, classify, reportFailure, usable } from "./accounts";
+import { type Account, accountEnv, accounts, claudeAuthArgs, classify, reportFailure, sharedKeyId, usable } from "./accounts";
 import { AGY_FAST_FALLBACK_MODEL, AGY_FAST_MODEL, agyResult, agySettingsJson, agyUserMessage } from "./agy-output";
+import { sharedSecrets } from "./secrets";
 import { channelPrompt } from "./channels";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
@@ -184,7 +185,8 @@ export class ClaudeModel implements Model {
     return accounts(loadConfig(), "claude").filter(usable);
   }
   private process(a: Account) {
-    const key = `${a.name}:${a.auth ?? "default"}`;
+    // The shared token is part of the key: a process spawned with an old (or no) token keeps that env for good.
+    const key = `${a.name}:${a.auth ?? "default"}:${sharedKeyId(a)}`;
     let model = this.processes.get(key);
     if (!model) {
       model = new ClaudeProcessModel(this.model, this.cli, this.timeoutMs, a);
@@ -192,9 +194,14 @@ export class ClaudeModel implements Model {
     }
     return model;
   }
-  warm(system: string) { const a = this.candidates()[0]; if (a) this.process(a).warm(system); }
+  // Shared keys (Settings → Keys) come from the Worker: a process spawned before they arrive runs without the
+  // setup-token, fails "Not logged in", and parks the subscription as if the shared token were rejected.
+  warm(system: string) {
+    void sharedSecrets(loadConfig()).catch(() => {}).then(() => { const a = this.candidates()[0]; if (a) this.process(a).warm(system); });
+  }
   async open(system: string) {
     const cfg = loadConfig();
+    await sharedSecrets(cfg).catch(() => {});
     const models: Model[] = this.candidates().map((a) => ({ open: async (prompt: string) => {
       const session = await this.process(a).open(prompt);
       return {

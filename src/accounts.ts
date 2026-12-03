@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { AGENT_CLIS, type Cfg, L, P, hm, hostName, journal, setBeatAccounts, HOME_DIR } from "./core";
 import { notify } from "./notify";
-import { cachedSecrets } from "./secrets";
+import { cachedSecrets, sharedSecrets } from "./secrets";
 
 const HOME = join(HOME_DIR, "accounts");
 const STATE = join(HOME, "state.json");
@@ -296,6 +296,7 @@ export function failoverAccount(cfg: Cfg, failed: Account | null, wanted: string
  *  hit a quota or login wall parks that account (as a task's would) and the next one is tried; any other miss stops,
  *  since another account would fail the same way. Used by one-shot calls (the judge) that have no task to requeue. */
 export async function onAccounts<T>(cfg: Cfg, cli: string, attempt: (a: Account) => Promise<{ result: T | null; output: string }>): Promise<T | null> {
+  await sharedSecrets(cfg).catch(() => {}); // the shared setup-token decides the env; without it claude says "Not logged in"
   const list = accounts(cfg, cli);
   const tries = list.filter(usable);
   for (const a of tries.length ? tries : list.slice(0, 1)) {
