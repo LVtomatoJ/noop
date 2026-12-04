@@ -118,11 +118,14 @@ export function unrunnableReason(reqs: string[], hostCapsList: string[][]): stri
 
 function runRoutines(cfg: Cfg, host: string, primary: boolean) {
   const state: Record<string, string> = existsSync(STATE) ? JSON.parse(readFileSync(STATE, "utf8")) : {};
-  maybeProposeNext(cfg, host, state);
+  if (primary) maybeProposeNext(cfg, host, state);
+  const workerDisabled = typeof cfg.host?.max_parallel === "number" && cfg.host.max_parallel <= 0;
   for (const r of cfg.routine ?? []) {
     if (r.enabled === false) continue;
     const owner = r.scheduler ?? (r.kind === "learn" ? "each" : "primary"); // which host generates the task
     if (owner === "primary" ? !primary : owner !== "each" && owner !== host) continue;
+    // A coordinator-only host (max_parallel <= 0) never claims tasks, so skip per-host routines pinned to itself.
+    if (owner === "each" && workerDisabled) continue;
     if (!validEvery(r.every)) { // never due; say so once per bad value instead of staying silent
       const key = `${r.name}#invalid`;
       if (state[key] !== r.every) {
@@ -908,8 +911,10 @@ export async function tick(cfg: Cfg, background = false) {
     try { writeRules(); } catch (e) { console.error(`rules.md: ${e}`); }
     heartbeat(cfg, running, sample(cfg));
     warnClockSkew(host);
+    // Every host runs its own per-host routines (scheduler = "each", e.g. learn-ceo and security-check);
+    // primary-only routines and idle menus stay gated inside runRoutines.
+    runRoutines(cfg, host, primary);
     if (primary) {
-      runRoutines(cfg, host, primary);
       try { const id = maybeCompactMemory(host); if (id) journal(host, `🗜 memory over budget → ${id} compaction`); } catch (e) { journal(host, `💥 memory compaction: ${e}`); }
       reapStale(cfg, host);
       wakeParents(host, ready);
@@ -941,9 +946,10 @@ export async function tick(cfg: Cfg, background = false) {
   const jobs: Promise<void>[] = [];
   const tried = new Set<string>();
   const queued = list(P("tasks", "inbox"), /^T-.*\.md$/).length;
+  const workerDisabled = typeof cfg.host?.max_parallel === "number" && cfg.host.max_parallel <= 0;
   let stall = ""; // why this tick started nothing, for the journal below
   for (;;) {
-    if (draining) break; // stopping: finish what runs, start nothing new
+    if (draining || workerDisabled) break; // stopping or coordinator-only host: start nothing new
     const s = sample(cfg);
     const max = allowedParallel(s, cfg, running);
     if (running >= max) { stall = `${L("resources", "资源")}: ${running} running, ${max} allowed (mem free ${s.memFreePct}%, disk ${s.diskFreeGB}GB, load ${s.load1}/${s.cores})`; break; }
