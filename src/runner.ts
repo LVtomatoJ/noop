@@ -461,51 +461,68 @@ function repairJson(json: string): string {
  * `[router] cli/model` in config.toml puts one first; the others are fallbacks when its CLI is missing or fails. */
 const ROUTERS = [{ cli: "claude", model: "claude-haiku-5-5" }, { cli: "codex", model: "gpt-6-luna" }];
 
-/** One quick structured call for routing (the fastest model available); null when none answered. */
+/** One quick structured call for routing (the fastest model available); null when none answered.
+ * Uses `onAccounts` so shared keys (Settings → Claude) and account failover apply here just as in chat and judge. */
 export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
   const own = cfg.router?.cli ? [{ cli: String(cfg.router.cli), model: String(cfg.router.model ?? "") }] : [];
+  let log = "";
+  let result: any = null;
   for (const r of [...own, ...ROUTERS.filter((x) => x.cli !== own[0]?.cli)]) {
     if (!Bun.which(r.cli)) continue;
-    const cmd = r.cli === "claude"
-      ? ["claude", "-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", ...(r.model ? ["--model", r.model] : [])]
-      : ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", ...(r.model ? ["-m", r.model] : []), "-c", 'model_reasoning_effort="low"', "-"];
-    const input = promptStdin(prompt);
-    const proc = Bun.spawn(unshim(cmd), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe" });
-    input.done();
-    const timer = setTimeout(() => proc.kill("SIGKILL"), (cfg.router?.timeout_seconds ?? 45) * 1000);
-    const out = await new Response(proc.stdout).text();
-    await proc.exited;
-    clearTimeout(timer);
-    mkdirSync(P("logs", "runs"), { recursive: true });
-    writeFileSync(logFile, `${r.cli} ${r.model}\n${out}`);
-    const m = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop() ?? out.match(/(\{[\s\S]*\})/);
-    try { return JSON.parse(m![1]); } catch {}
+    const model = r.model || (r.cli === "claude" ? "claude-haiku-5-5" : "gpt-6-luna");
+    result = await onAccounts(cfg, r.cli, async (a) => {
+      const env = accountEnv(a);
+      const cmd = r.cli === "claude"
+        ? ["claude", "-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", ...(model ? ["--model", model] : []), ...claudeAuthArgs(env)]
+        : ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", ...(model ? ["-m", model] : []), "-c", 'model_reasoning_effort="low"', "-"];
+      const input = promptStdin(prompt);
+      const proc = Bun.spawn(unshim(cmd), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
+      input.done();
+      const timer = setTimeout(() => proc.kill("SIGKILL"), (cfg.router?.timeout_seconds ?? 45) * 1000);
+      const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      await proc.exited;
+      clearTimeout(timer);
+      log += `${r.cli}/${a.name} ${model}\n${out}${err ? `\n[stderr] ${err.slice(-1000)}` : ""}\n`;
+      const m = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop() ?? out.match(/(\{[\s\S]*\})/);
+      try { return { result: JSON.parse(m![1]), output: out }; } catch { return { result: null, output: `${out}\n${err}` }; }
+    });
+    if (result) break;
   }
-  return null;
+  mkdirSync(P("logs", "runs"), { recursive: true });
+  writeFileSync(logFile, log);
+  return result;
 }
 
 /** One-shot structured call (used by the judge). It runs on the CLI's usable accounts in order, like a task: the bare
  * default login stayed on a cooldown that tasks failed over from (claude/default → claude/api), so every judge call
- * returned nothing and each card reached the owner as a judge "error" (D-J0079 onward, 2026-11-27). */
+ * returned nothing and each card reached the owner as a judge "error" (D-J0079 onward, 2026-11-27). When every account
+ * of the configured CLI fails or hits quota, it falls back to another installed CLI rather than dropping the ruling. */
 export async function ask(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
-  const cli = cfg.judge?.cli ?? "claude";
+  const primary = cfg.judge?.cli ?? "claude";
+  const fallbacks = ["claude", "codex"].filter((c) => c !== primary && Bun.which(c));
+  const clis = Bun.which(primary) || !fallbacks.length ? [primary, ...fallbacks] : fallbacks;
   let log = "";
-  const result = await onAccounts(cfg, cli, async (a) => {
-    const env = accountEnv(a);
-    const cmd = cli === "claude"
-      ? ["claude", "-p", "--output-format", "text", "--model", cfg.judge?.model ?? "claude-opus-5-5", "--tools", "", ...claudeAuthArgs(env)]
-      : ["codex", "exec", "--skip-git-repo-check", "-"];
-    const input = promptStdin(prompt);
-    const proc = Bun.spawn(unshim(cmd), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
-    input.done();
-    const timer = setTimeout(() => proc.kill("SIGKILL"), (cfg.judge?.timeout_minutes ?? 10) * 60_000); // runs inside locked()
-    const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-    await proc.exited;
-    clearTimeout(timer);
-    log += `${cli}/${a.name}\n${out}${err ? `\n[stderr] ${err.slice(-1000)}` : ""}\n`;
-    const m = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop() ?? out.match(/(\{[\s\S]*\})/);
-    try { return { result: JSON.parse(m![1]), output: out }; } catch { return { result: null, output: `${out}\n${err}` }; }
-  });
+  let result: any = null;
+  for (const cli of clis) {
+    result = await onAccounts(cfg, cli, async (a) => {
+      const env = accountEnv(a);
+      const model = cli === primary && cfg.judge?.model ? cfg.judge.model : "claude-opus-5-5";
+      const cmd = cli === "claude"
+        ? ["claude", "-p", "--output-format", "text", "--model", model, "--tools", "", ...claudeAuthArgs(env)]
+        : ["codex", "exec", "--skip-git-repo-check", "-"];
+      const input = promptStdin(prompt);
+      const proc = Bun.spawn(unshim(cmd), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
+      input.done();
+      const timer = setTimeout(() => proc.kill("SIGKILL"), (cfg.judge?.timeout_minutes ?? 10) * 60_000); // runs inside locked()
+      const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      await proc.exited;
+      clearTimeout(timer);
+      log += `${cli}/${a.name}\n${out}${err ? `\n[stderr] ${err.slice(-1000)}` : ""}\n`;
+      const m = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop() ?? out.match(/(\{[\s\S]*\})/);
+      try { return { result: JSON.parse(m![1]), output: out }; } catch { return { result: null, output: `${out}\n${err}` }; }
+    });
+    if (result) break;
+  }
   mkdirSync(P("logs", "runs"), { recursive: true });
   writeFileSync(logFile, log);
   return result;
