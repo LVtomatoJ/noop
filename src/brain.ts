@@ -283,7 +283,7 @@ export class AgyModel implements Model {
     return accounts(loadConfig(), "agy").filter(usable);
   }
   private process(a: Account) {
-    const key = `${a.name}:${a.auth ?? "default"}`;
+    const key = `${a.name}:${a.auth ?? "default"}:${sharedKeyId(a)}`;
     let model = this.processes.get(key);
     if (!model) {
       model = new AgyProcessModel(this.model, this.cli, this.timeoutMs, a);
@@ -291,9 +291,12 @@ export class AgyModel implements Model {
     }
     return model;
   }
-  warm() { const a = this.candidates()[0]; if (a) this.process(a).warm(); }
+  warm() {
+    void sharedSecrets(loadConfig()).catch(() => {}).then(() => { const a = this.candidates()[0]; if (a) this.process(a).warm(); });
+  }
   async open(system: string) {
     const cfg = loadConfig();
+    await sharedSecrets(cfg).catch(() => {});
     const models: Model[] = this.candidates().map((a) => ({ open: async (prompt: string) => {
       const session = await this.process(a).open(prompt);
       return {
