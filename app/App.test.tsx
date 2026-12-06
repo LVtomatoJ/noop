@@ -2754,6 +2754,8 @@ describe("commands", () => {
     await app.press("id:account-huacnlee_apply");
     await app.waitFor("id:account-label");
     expect(app.value("id:account-token")).toBe(""); // the stored token is never shown; empty keeps it
+    // ...but the dialog says it is saved, so it does not look lost
+    expect(app.count("text:Stored encrypted and never shown again; leave empty to keep it.")).toBe(1);
     // the current name and priority are filled in, not only shown as placeholders
     expect(app.value("id:account-label")).toBe("huacnlee_apply");
     expect(app.value("id:account-priority")).toBe("0");

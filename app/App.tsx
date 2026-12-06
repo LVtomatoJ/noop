@@ -4526,6 +4526,12 @@ function AccountRows(props: { settings: Settings }) {
   /** Secret names of a Claude row's credentials. */
   const names = (r: AccountRow) => r.prefix ? { token: r.prefix + "TOKEN", key: r.prefix + "API_KEY", base: r.prefix + "BASE_URL" }
     : { token: "CLAUDE_CODE_OAUTH_TOKEN", key: "ANTHROPIC_API_KEY", base: "ANTHROPIC_BASE_URL" };
+  /** "Saved on <date>" for a stored credential: its value never comes back to the app, so say it is there. */
+  const stored = (n: string) => {
+    const at = (st.secrets() ?? []).find((k) => k.name === n)?.updated?.slice(0, 10);
+    return at ? L(`Saved ${at} · type to replace`, `已配置（${at} 保存）· 输入新值可替换`) : L("Saved · type to replace", "已配置 · 输入新值可替换");
+  };
+  const storedHint = () => L("Stored encrypted and never shown again; leave empty to keep it.", "已加密保存，出于安全不再显示；留空则保持不变。");
   const submit = async () => {
     const r = cur();
     if (r) {
@@ -4596,10 +4602,12 @@ function AccountRows(props: { settings: Settings }) {
         </If>
         <If when={(editing() ? cur()?.kind : kind()) === "oauth"}>
           <Field label={L("Token", "令牌")} value={token()} onChange={token.set} masked testID="account-token"
-            hint={editing() ? L("Leave empty to keep the current token", "留空则保留现有令牌") : L("Run `claude setup-token` and paste what it prints", "运行 `claude setup-token`，粘贴输出的令牌")} />
+            placeholder={cur() ? stored(names(cur()!).token) : undefined}
+            hint={editing() ? storedHint() : L("Run `claude setup-token` and paste what it prints", "运行 `claude setup-token`，粘贴输出的令牌")} />
         </If>
         <If when={(editing() ? cur()?.kind : kind()) === "api"}>
-          <Field label="API Key" value={key()} onChange={key.set} masked testID="account-key" hint={editing() ? L("Leave empty to keep the current key", "留空则保留现有 Key") : undefined} />
+          <Field label="API Key" value={key()} onChange={key.set} masked testID="account-key"
+            placeholder={cur() ? stored(names(cur()!).key) : undefined} hint={editing() ? storedHint() : undefined} />
           <Field label="Host" value={base()} onChange={base.set} placeholder="https://api.anthropic.com" testID="account-base" hint={L("Optional, for a gateway or proxy", "可选，用于网关或代理")} />
         </If>
         <If when={cur()?.cli === "codex"}>
