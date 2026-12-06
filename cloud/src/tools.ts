@@ -15,6 +15,7 @@ export type WriteOp =
   | { tool: "create_task"; title: string; details?: string; repo?: string; agent?: string; follows?: string; channels?: unknown[]; new_work?: boolean }
   | { tool: "amend_task"; id: string; text: string }
   | { tool: "cancel_task"; id: string }
+  | { tool: "rename_task"; id: string; title: string }
   | { tool: "set_priority"; id: string; priority: Priority }
   | { tool: "reassign_task"; id: string; agent: string }
   | { tool: "remember"; text: string; file: string }
@@ -36,6 +37,8 @@ export interface ToolStore {
 }
 
 export const TASK_STATES = ["inbox", "active", "waiting", "blocked", "failed", "done"] as const;
+/** Every folder a task file can be in, open or closed. */
+export const TASK_DIRS = ["proposed", "inbox", "active", "waiting", "blocked", "done", "failed", "rejected"];
 export const TASK_ID = /^T-[\w-]*\d{4}$/, DECISION_ID = /^[DP]-[\w]*\d{4}$/;
 export const PRIORITIES = ["urgent", "high", "normal", "low"] as const;
 type Priority = (typeof PRIORITIES)[number];
@@ -294,6 +297,9 @@ export const TOOLS: Tool[] = [
   { name: "cancel_task", title: "Cancel a task", annotations: DESTRUCTIVE, write: true,
     inputSchema: obj({ id: str("Task id, e.g. T-0184") }, ["id"]),
     description: "Cancel a task (queued, waiting, blocked or running; its sub-tasks too). Only when the owner clearly asks to stop or drop it." },
+  { name: "rename_task", title: "Rename a task", annotations: RW_IDEM, write: true,
+    inputSchema: obj({ id: str("Task id, open or finished, e.g. T-0184"), title: str("The new title: short, one line") }, ["id", "title"]),
+    description: "Change a task's title (open or finished), when the owner asks to rename it or to drop a word from it. Only the title changes; the work and its request stay as they are." },
   { name: "set_priority", title: "Reprioritise a task", annotations: RW_IDEM, write: true,
     inputSchema: obj({ id: str("Task id"), priority: str("New priority", { enum: [...PRIORITIES] }) }, ["id", "priority"]),
     description: "Change an open task's priority (urgent, high, normal, low); the scheduler picks higher priority first." },
@@ -345,6 +351,12 @@ export function writeOp(name: string, a: any, st: ToolStore): WriteOp | string {
       if (!TASK_ID.test(id)) return "id (T-…) required";
       if (!open(id, ["inbox", "active", "waiting", "blocked", "proposed"])) return `${id} is not open`;
       return { tool: name, id };
+    }
+    case "rename_task": {
+      const id = s(a.id), title = s(a.title).replace(/\s+/g, " ").slice(0, 120);
+      if (!TASK_ID.test(id) || !title) return "id (T-…) and title required";
+      if (!open(id, TASK_DIRS)) return `task ${id} not found`;
+      return { tool: name, id, title };
     }
     case "set_priority": {
       const id = s(a.id), priority = s(a.priority) as Priority;

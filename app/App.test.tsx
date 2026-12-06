@@ -1042,6 +1042,34 @@ describe("channel", () => {
     expect(app.shows("id:finish-task")).toBe(true);
   });
 
+  test("a task's title is renamed in place on its page", async () => {
+    const renames: unknown[] = [];
+    const task = { id: "T-0098", title: "整理设置页的布局草稿", agent: "lead", state: "nohost", needs: "os:windows", created: ts(40), updated: ts(40) };
+    const app = await open("./App.tsx", {
+      storage: STORAGE, width: 1200, height: 800, platform: "macos",
+      network: { ...hub([]), [`GET ${URL}/api/status`]: { body: { ...status, recent: [task, ...status.recent] } },
+        [`POST ${URL}/api/tasks/rename`]: (r: { body?: string | null }) => { renames.push(JSON.parse(r.body!)); return { body: { ok: true } }; } },
+    });
+    await app.waitFor("id:side-queued");
+    await app.press("label:T-0098 · Waiting for a machine");
+    await app.waitFor("id:task-title");
+    await app.press("id:rename-task");
+    await app.waitFor("id:task-title-input");
+    expect(app.value("id:task-title-input")).toBe("整理设置页的布局草稿");
+    await app.clear("id:task-title-input");
+    await app.type("id:task-title-input", "整理设置页布局");
+    await app.press("id:task-title-save");
+    await app.waitUntil(() => renames.length === 1);
+    expect(renames[0]).toEqual({ id: "T-0098", title: "整理设置页布局" });
+    await app.waitUntil(() => !app.shows("id:task-title-input"));
+    // Esc leaves the editor, not the page
+    await app.press("id:rename-task");
+    await app.waitFor("id:task-title-input");
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => !app.shows("id:task-title-input"));
+    expect(app.shows("id:task-title")).toBe(true);
+  });
+
   test("a routine run waiting on something slow stays in the list, and can be cancelled", async () => {
     const parked = { id: "T-0236", title: "macos-check · 2026-11-04 10:00", agent: "rust-maintainer", state: "parked", started: ts(40), updated: ts(40) };
     const app = await open("./App.tsx", {

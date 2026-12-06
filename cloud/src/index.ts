@@ -19,7 +19,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { b64dec, b64enc, handleFiles, handleReadFiles, initFilesSchema } from "./files";
 import { FREE, LEAN, SHED, TARGET, latestOnly } from "./budget";
-import { CHANNEL_SLUG, channelDigest, channelsView, taskHistory, taskInfo } from "./tools";
+import { CHANNEL_SLUG, channelDigest, channelsView, TASK_ID, taskHistory, taskInfo } from "./tools";
 import { CODE_RE, newCode, normCode } from "./authcode";
 import { newSecret, otpauthUri, totpMatch } from "./totp";
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "./uploads";
@@ -993,6 +993,18 @@ export class Hub extends DurableObject<Env> {
       if (!id || !/^T-[\w]*\d{4}$/.test(id)) return json({ error: "id required" }, 400);
       this.toInbox({ type: "cancel", id, done: done === true });
       return json({ ok: true });
+    }
+    if (p === "/api/tasks/rename" && m === "POST") { // owner: a task's new title; the primary writes the task file
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const { id, title: raw } = (await req.json().catch(() => ({}))) as { id?: unknown; title?: unknown };
+      const title = typeof raw === "string" ? raw.trim().replace(/\s+/g, " ").slice(0, 120) : "";
+      if (typeof id !== "string" || !TASK_ID.test(id) || !title) return json({ error: "id and title required" }, 400);
+      this.toInbox({ type: "op", op: { tool: "rename_task", id, title } });
+      // the stored dashboard shows it at once; the primary's next push carries the same title
+      const st = this.get("status") as { active?: { id: string; title: string }[]; recent?: { id: string; title: string }[] } | null;
+      const hit = [...(st?.active ?? []), ...(st?.recent ?? [])].filter((t) => t.id === id);
+      if (st && hit.length) { for (const t of hit) t.title = title; this.set("status", st); this.pushStatus(); }
+      return json({ ok: true, id, title });
     }
     if (p === "/api/channels" && m === "GET") return json(channelsView(this.mcp.store()));
     if (p === "/api/channels/feed" && m === "GET") { // the channel's digest, however far back the app's feed doesn't reach

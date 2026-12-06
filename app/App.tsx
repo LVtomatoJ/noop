@@ -2467,6 +2467,30 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
     try { await props.hub.api("POST", "/api/tasks/cancel", { id: props.id, done: true }); }
     catch { cancelling.set(false); }
   }
+  // the owner renames it in place: the title is what the sidebar, the history and the team's messages show
+  const renaming = signal(false);
+  const newTitle = signal("");
+  const renameNote = signal("");
+  const savingTitle = signal(false);
+  // Esc while editing cancels the edit, never pops the page under it (the page-level Escape closes the top of dialogStack)
+  effect(() => {
+    if (!renaming()) return;
+    const close = () => renaming.set(false);
+    dialogStack.push(close);
+    cleanup(() => { const i = dialogStack.indexOf(close); if (i >= 0) dialogStack.splice(i, 1); });
+  });
+  async function rename() {
+    const v = untracked(newTitle).trim().replace(/\s+/g, " ");
+    if (!v || v === t()?.title) { renaming.set(false); return; }
+    savingTitle.set(true);
+    try {
+      const r = await props.hub.api("POST", "/api/tasks/rename", { id: props.id, title: v });
+      if (!r.ok) throw new Error(String((r.data as { error?: string } | undefined)?.error ?? L("Couldn’t rename it.", "没改成。")));
+      older.update((o) => (o ? { ...o, title: v } : o)); // a task the dashboard no longer carries
+      renaming.set(false);
+    } catch (e) { renameNote.set(String((e as Error)?.message ?? e)); }
+    savingTitle.set(false);
+  }
   // the task is its own conversation: what the owner and the team said about it, and a box to keep talking
   const saying = signal<HubEvent[]>([]);
   const talk = computed(() => {
@@ -2542,7 +2566,21 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
       <View selectable style={{ width: "100%", maxWidth: size.column, alignSelf: "center", paddingHorizontal: props.wide ? 32 : 16, paddingTop: 24, paddingBottom: composerHeight() + 24 }}>
         <If when={t()} else={<Text style={{ fontSize: 15, color: colors.muted }}>{missing() ? L(`Can’t find ${props.id}.`, `找不到 ${props.id}。`) : L("Loading…", "读取中…")}</Text>}>
           <PageHeader testID="task-head">
-            <Text style={{ userSelect: "text", fontSize: 20, fontWeight: "600", color: colors.text }}>{t()!.title}</Text>
+            <If when={renaming()} else={
+              <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
+                <Text testID="task-title" style={{ flexShrink: 1, minWidth: 0, userSelect: "text", fontSize: 20, fontWeight: "600", color: colors.text }}>{t()!.title}</Text>
+                <IconButton testID="rename-task" size="sm" icon="pencil" label={L("Rename", "改标题")} onPress={() => { newTitle.set(t()!.title); renameNote.set(""); renaming.set(true); }} />
+              </View>
+            }>
+              <View style={{ gap: 8 }}>
+                <TextField testID="task-title-input" autoFocus value={newTitle()} onChange={(v) => { newTitle.set(v); renameNote.set(""); }} onSubmit={() => void rename()} placeholder={L("Task title", "任务标题")} />
+                <If when={renameNote()}><Text testID="task-title-note" style={{ fontSize: 13, color: colors.danger }}>{renameNote()}</Text></If>
+                <View style={{ flexDirection: "row", gap: 8 }}>
+                  <Button testID="task-title-save" variant="primary" label={L("Save", "保存")} disabled={savingTitle() || !newTitle().trim()} onPress={() => void rename()} />
+                  <Button testID="task-title-cancel" variant="ghost" label={L("Cancel", "取消")} onPress={() => renaming.set(false)} />
+                </View>
+              </View>
+            </If>
             <View style={{ flexDirection: "row", alignItems: "baseline", gap: 4 }}>
             <Text testID="task-state" style={{ flexShrink: 0, fontSize: 14, color: stateTint() }}>{stateLabel()}</Text>
             <Text style={{ flexShrink: 1, minWidth: 0, fontSize: 14, color: colors.muted }}>

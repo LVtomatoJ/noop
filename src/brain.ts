@@ -14,7 +14,7 @@ import { channelPrompt } from "./channels";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
 import { DATA, HOME_DIR, L, P, loadConfig, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
-import { type Ev, type FileRow, type ToolStore, type WriteOp, isWrite, listDecisions, parseDoc, listRoutines, listTasks, similarOpenTasks, editMemoryEntry, runTool, toolsFor, writeOp } from "../cloud/src/tools";
+import { type Ev, type FileRow, type ToolStore, type WriteOp, isWrite, listDecisions, parseDoc, listRoutines, listTasks, similarOpenTasks, editMemoryEntry, TASK_DIRS, runTool, toolsFor, writeOp } from "../cloud/src/tools";
 
 // ---------------------------------------------------------------- the local tool store (the data repo on this machine)
 
@@ -78,6 +78,17 @@ export function dataActs(host: string, io = { pull: _pull, push: _commitPush }):
       journal(host, `↕️ ${op.id} priority → ${op.priority} (owner chat)`);
       await push(`[${host}] priority ${op.id} ${op.priority}`);
       return { ok: true, id: op.id, priority: op.priority };
+    }),
+    rename_task: (op) => locked(async () => {
+      await pull();
+      const f = findTask(op.id, TASK_DIRS);
+      if (!f) return { ok: false, error: `task ${op.id} not found` };
+      const { meta, body } = readDoc(f);
+      if (meta.title === op.title) return { ok: true, id: op.id, title: op.title };
+      writeDoc(f, { ...meta, title: op.title }, body);
+      journal(host, `✏️ ${op.id} renamed: ${op.title}`);
+      await push(`[${host}] rename ${op.id}`);
+      return { ok: true, id: op.id, title: op.title };
     }),
     reassign_task: (op) => locked(async () => {
       await pull();
@@ -280,7 +291,7 @@ How to decide:
 - A memory is wrong, outdated or should go (${L(`"delete that one", "that is wrong"`, `"删掉那条", "记错了"`)}): find it with read_memory (query), then edit_memory; only when the
   owner asks. Without text it deletes the entry.
 - Answering or changing the answer to a decision card: answer_decision. Stop/drop a task only when clearly asked: cancel_task.
-  Priority / who does it: set_priority / reassign_task.
+  Priority / who does it: set_priority / reassign_task. A task's title (${L(`"rename it", "drop X from the title"`, `"改个标题", "标题不要有 X"`)}): rename_task.
 - Merging, releases, deploys, settings, money, messages to people: you cannot; create_task and the agent asks the owner
   with a decision card.
 

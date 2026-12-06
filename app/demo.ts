@@ -313,6 +313,14 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
         later(600, () => { say({ from: "hub", kind: "notice", ref: t.id, text: b.done ? L(`Marked ${t.id} as done.`, `已把 ${t.id} 标为完成。`) : L(`Cancelled ${t.id}.`, `已取消 ${t.id}。`) }); pushStatus(); });
         return ok();
       }
+      case "POST /api/tasks/rename": {
+        const t = tasks.find((x) => x.id === b.id);
+        const title = typeof b.title === "string" ? b.title.trim().replace(/\s+/g, " ").slice(0, 120) : "";
+        if (!t || !title) return { status: 400, data: { error: "id and title required" } };
+        t.title = title;
+        pushStatus();
+        return ok({ id: t.id, title });
+      }
       case "GET /api/channels": return ok(channelsView());
       case "GET /api/channels/feed": {
         const c = channelsView().channels.find((x) => x.slug === q("slug"));

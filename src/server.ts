@@ -660,6 +660,12 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         if (!id || !/^T-[\w]*\d{4}$/.test(id)) return json({ error: "id required" }, 400);
         return json({ ok: true, result: await cancelTask(id, done === true) });
       }
+      if (url.pathname === "/api/tasks/rename" && req.method === "POST") {
+        const { id, title } = (await req.json().catch(() => ({}))) as { id?: unknown; title?: unknown };
+        const r = (await applyOp({ tool: "rename_task", id, title })) as { ok: boolean; data?: unknown; error?: string } | null;
+        const d = (r?.ok ? r.data : null) as { ok?: boolean; error?: string } | null;
+        return d && d.ok !== false ? json({ ...d, ok: true }) : json({ error: d?.error ?? r?.error ?? "not available" }, 400);
+      }
       if (url.pathname === "/api/channels" && req.method === "GET") return json(channelsView(taskStore()));
       if (url.pathname === "/api/channels/feed" && req.method === "GET") {
         const c = channelsView(taskStore()).channels.find((c) => c.slug === url.searchParams.get("slug"));
