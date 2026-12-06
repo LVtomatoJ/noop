@@ -1,4 +1,5 @@
 // Builds the prompt for an agent, runs Claude Code / Codex / Antigravity (`agy`) headless, parses the structured result.
+import { stallCheck } from "./stall";
 import { FLAGS_PER_DAY } from "./briefing";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { AGY_DEFAULT_MODEL, AGY_FAST_MODEL, agyInitModel, agyMessages, agyResult, agySettingsJson, agyTextDelta, agyToolStep, agyUserMessage } from "./agy-output";
@@ -6,10 +7,11 @@ import { codexMessage, codexTurnError } from "./codex-output";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
-  type Cfg, HOME_DIR, L, P, ROOT, agentActivity, agentName, precedents, readAll, MEMORY_KEEP, readIf, readTail, recentJournal, signature,
+  type Cfg, HOME_DIR, L, P, ROOT, agentActivity, agentName, precedents, readAll, MEMORY_KEEP, readIf, unshim, readTail, recentJournal, signature,
   promptStdin,
 } from "./core";
 import { agyDenied, claudeDisallowed } from "./gates";
+import { mergePrompt } from "./merge";
 import { channelPrompt } from "./channels";
 import { claudeMcpConfig, codexMcpLaunch, mcpServers, usableMcp, withOAuth } from "../app/mcp-servers";
 import { accountEnv, claudeAuthArgs, onAccounts } from "./accounts";
@@ -79,11 +81,13 @@ const RESULT_SPEC = () => `Finish the work, then end your final reply with EXACT
   "attachments": ["/abs/path/screenshot.png", "/abs/path/recording.mp4", "/abs/path/report.md"],   // optional: shown to the owner with the message; a long report goes as a .md file the owner opens in the chat, never as "see file"
   "attention": {"reason": "risk" | "milestone" | "blocker", "why": "one sentence"},   // optional, rare: see # Briefing below
   "channels": ["existing-slug", {"name": "New topic", "goal": "what it is for"}],   // see # Channels; [] when none fits
-  "followups": [{"title": "...", "body": "...", "agent": "<agent id>", "priority": "normal", "difficulty": "hard if it needs deep engineering/design work", "requires": "os:macos when it needs macOS/iOS/Xcode (os:windows for Windows); omit otherwise"}]
+  "followups": [{"title": "...", "body": "...", "agent": "<agent id>", "priority": "normal", "difficulty": "hard if it needs deep engineering/design work", "requires": "a capability tag only when it cannot run elsewhere: os:macos (macOS), ios (iOS simulator), android (Android emulator), os:windows|windows-vm (Windows), bench (benchmarks); omit otherwise"}]
 }
 Write summary, question, options in the owner's language (${L("English", "Simplified Chinese")} unless the owner writes otherwise), plain text, no emoji; keep identifiers, links and code as they are.
 Only use needs_decision after doing all preparation that does not depend on the answer.
-Never sit idle waiting on something slow (GitHub Actions/CI, a release, a review, a deploy): if the next step needs it, return "waiting" with waiting_on, wait_minutes and wait_check. If the PR's workflow runs are held for "Approve and run" (gh run list shows status waiting / action_required, gh pr checks shows nothing), CI will never start by itself: return wait_kind "human" and say in waiting_on that the owner must approve the run, with the PR link. Once the PR this task exists for is merged, never return waiting for extra verification (screenshots, local renders, device checks): record it as a verification gap in the summary and return done.
+A verification gap another machine can close (macOS real window, iOS/Android emulator, Windows) is not something to report to the owner: add that check as a followup with its \`requires\` tag and a definition of done. For an owner request the daemon then holds your result and wakes you to report once, verified. Name a gap in the summary only when no machine in the fleet can close it.
+If this task is a followup of a task that is still open (source followup:<id>) and you find a code change is needed, do not open a parallel PR for the same change: check gh pr list --author @me for the parent's open PR, push to that branch or report the needed change in your summary; the parent may already be fixing it (T-13646: Noop #567 and #568 were the same commit from parent and followup).
+Never sit idle waiting on something slow (GitHub Actions/CI, a release, a review, a deploy): if the next step needs it, return "waiting" with waiting_on, wait_minutes and wait_check. If the PR's workflow runs are held for "Approve and run" (gh run list shows status waiting / action_required, gh pr checks shows nothing), CI will never start by itself: return wait_kind "human" and say in waiting_on that the owner must approve the run, with the PR link. Once the PR this task exists for is merged, never return waiting for extra verification (screenshots, local renders, device checks): add the device check as a followup (see above) or, when no machine can run it, record it as a verification gap in the summary, and return done.
 Before returning "waiting", do every part of the task that does not depend on the condition (other platforms, docs, tests, screenshots, the next PR): implement and let CI verify rather than wait for a host. Waiting on another PR to merge is not a reason to stop: build on its branch or merge it locally, and note the dependency.
 The machine then runs other work and wakes you later with your notes; check the condition first, then continue from where you left off.
 
@@ -124,7 +128,7 @@ ${signature(agent, host, cfg)}
 Git commits you create must carry the trailer:  Agent: ${agent}
 Outside the hub you are Noop: never use your agent name (${agentName(agent)}) or any other agent's name in GitHub text, commits or messages.
 
-# Resource budget
+${mergePrompt(cfg)}# Resource budget
 ${resourceNote}
 
 # Run deadline
@@ -147,7 +151,8 @@ function rosterLine(): string {
       const prof = readIf(P("agents", d.name, "profile.md"), 100000);
       const first = prof.split("\n").find((l) => l.startsWith("# ")) ?? d.name;
       return `- \`${d.name}\` ${agentName(d.name)}: ${first.replace(/^# /, "")}`;
-    }).join("\n");
+    }).join("\n")
+    + "\n- `medic` Qianli 千里眼 (system role, not routable): host self-repair — wakes when install, self-update or the daemon breaks, fixes it and opens a framework PR (src/medic.ts)";
 }
 
 /** workspace-write only covers the cwd and /tmp; agents also need project checkouts, scratch, the hub, its feed
@@ -257,7 +262,7 @@ export function stripImages(line: string): string {
 }
 
 /** A run that died before reaching the provider — no tokens spent, no tool ran, so it is safe to spawn again. */
-const UNREACHABLE = /Can't reach the API server|connection_failed|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|getaddrinfo/i;
+const UNREACHABLE = /Can't reach the API server|workspace routing discovery failed|connection_failed|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|getaddrinfo/i;
 
 /** Marker for a quiet process that should use the bounded stall-retry path. */
 export const STALLED = "\n[stalled]";
@@ -295,7 +300,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   mkdirSync(P("logs", "runs"), { recursive: true });
   const agyJson = cli === "agy" && cmd.includes("stream-json");
   const input = promptStdin(agyJson ? agyUserMessage(prompt) : prompt);
-  const proc = Bun.spawn(cmd, {
+  const proc = Bun.spawn(unshim(cmd), {
     cwd: existsSync(dir) ? dir : ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe",
     // Claude -p stops background subagents 10 min after the last turn; our own run limit bounds the run instead
     // NOOP_MODEL: the run's model, for signatures the agent's commands add (`noop slack reply`)
@@ -400,9 +405,13 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   // A work deadline is a checkpoint signal, not a quiet-process stall: the caller gets the reserved recovery window.
   const timer = setTimeout(() => { timedOut = true; proc.kill(); }, timeoutMs);
   // a run that has gone quiet: no output at all, and nothing slow in flight (a sub-agent may work quietly for long)
+  const sleepState = { lastActivity: act.at, lastTick: Date.now() };
   const watch = setInterval(() => {
     const slow = [...inFlight.values()].some((n) => /^(Task|Agent)$/.test(n));
-    if (!slow && Date.now() - act.at > stallMs) { stalled = true; proc.kill(); }
+    if (act.at > sleepState.lastActivity) sleepState.lastActivity = act.at;
+    const quiet = stallCheck(sleepState, Date.now(), 30_000, stallMs);
+    act.at = sleepState.lastActivity;
+    if (!slow && quiet) { stalled = true; proc.kill(); }
   }, 30_000);
   const [raw, err] = await Promise.all([read(proc.stdout, json, true), read(proc.stderr, false)]);
   const code = await proc.exited;
@@ -528,7 +537,7 @@ export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promi
           ? ["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands", "--model", model, "--settings", agySettingsJson([], { readOnly: true, apiKey: env.NOOP_AGY_AUTH === "api" })]
           : ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", ...(model ? ["-m", model] : []), "-c", 'model_reasoning_effort="low"', "-"];
       const input = promptStdin(isAgy ? agyUserMessage(prompt) : prompt);
-      const proc = Bun.spawn(cmd, { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
+      const proc = Bun.spawn(unshim(cmd), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
       input.done();
       const timer = setTimeout(() => proc.kill("SIGKILL"), (cfg.router?.timeout_seconds ?? 45) * 1000);
       const [raw, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
@@ -567,7 +576,7 @@ export async function ask(prompt: string, cfg: Cfg, logFile: string): Promise<an
           ? ["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands", "--model", model, "--settings", agySettingsJson([], { readOnly: true, apiKey: env.NOOP_AGY_AUTH === "api" })]
           : ["codex", "exec", "--skip-git-repo-check", "-"];
       const input = promptStdin(isAgy ? agyUserMessage(prompt) : prompt);
-      const proc = Bun.spawn(cmd, { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
+      const proc = Bun.spawn(unshim(cmd), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
       input.done();
       const timer = setTimeout(() => proc.kill("SIGKILL"), (cfg.judge?.timeout_minutes ?? 10) * 60_000); // runs inside locked()
       const [raw, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);

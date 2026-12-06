@@ -182,7 +182,7 @@ describe("login", () => {
       },
     });
     await app.press("id:user-menu");
-    expect(app.shows("text:****")).toBe(true);
+    expect(app.shows("text:****")).toBe(false); // the account menu shows only the user name
     expect(app.shows("example")).toBe(false);
     await app.press("id:settings");
     await app.press("id:settings-tab-account");
@@ -236,6 +236,15 @@ describe("login", () => {
     expect(app.shows("Language")).toBe(true);
     await app.press("id:settings");
     await app.waitUntil(() => !app.shows("id:user-sheet"));
+  });
+  test("the iOS account sheet opens memory and closes", async () => {
+    const app = await open("./App.tsx", { storage: STORAGE, network: hub([]), width: 390, height: 844, platform: "ios" });
+    await app.press("label:Menu");
+    await app.press("id:user-menu");
+    await app.waitFor("id:user-sheet");
+    await app.press("id:menu-memory");
+    await app.waitUntil(() => !app.shows("id:user-sheet"));
+    await app.waitFor("id:rules");
   });
   for (const platform of ["android"] as const) {
     test(`the mobile account menu on ${platform} switches appearance and language`, async () => {
@@ -309,7 +318,7 @@ describe("channel", () => {
     await app.waitFor("text:/Jump message 499/", { timeout: 2000 });
     await app.waitUntil(() => !app.shows("label:Back to bottom"), { timeout: 2000 });
   });
-  test("sending while reading history keeps the place and shows a floating send status", async () => {
+  test("sending while reading history keeps the place and shows a floating sent status", async () => {
     const posts: { text: string; reply_to?: string }[] = [];
     const many = Array.from({ length: 120 }, (_, i) => ({ id: `read-${i}`, ts: ts(10 + i / 100), from: "agent", kind: "notice", text: `Read message ${i}` }));
     const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: hub(posts, many) });
@@ -321,7 +330,8 @@ describe("channel", () => {
     const before = onScreen();
     await app.type("id:composer", "顺带一句");
     await app.keyboard.press("mod+enter");
-    await app.waitFor("id:send-status >> text:Sending…");
+    await app.wait(300);
+    expect(app.shows("id:send-status")).toBe(false); // the hold for Undo is not shown as "Sending…"
     await app.waitUntil(() => posts.length === 1, { timeout: 10000 });
     await app.waitFor("id:send-status >> text:Sent", { timeout: 8000 });
     expect(app.shows("label:Back to bottom")).toBe(true); // still reading where it was
@@ -838,6 +848,63 @@ describe("channel", () => {
     await app.waitFor("早就做完了");
   });
 
+  test("insights: unchecked work by machine with its oldest tasks, ignore what is finished, one verify message per group, due experiments only", async () => {
+    const posts: { text: string }[] = [];
+    const dismissed: string[][] = [];
+    const app = await open("./App.tsx", {
+      storage: STORAGE, width: 1200, height: 800, platform: "macos",
+      network: {
+        ...hub(posts),
+        [`GET ${URL}/api/insights`]: { body: {
+          generated: ts(1),
+          verify: [
+            { key: "macos", ids: ["T-2002", "T-2003", "T-2004", "T-2005"], oldestDays: 9, oldest: [
+              { id: "T-2002", title: "修复登录页", days: 9 }, { id: "T-2003", title: "调整侧栏", days: 4 }, { id: "T-2004", title: "改按钮", days: 2 }], tasks: [
+              { id: "T-2002", title: "修复登录页", days: 9 }, { id: "T-2003", title: "调整侧栏", days: 4 }, { id: "T-2004", title: "改按钮", days: 2 }, { id: "T-2005", title: "换图标", days: 1 }] },
+            { key: "other", ids: ["T-2009"], oldestDays: 3 }, // from a main machine on the old version: not shown
+          ],
+          experiments: [
+            { name: "Nightly sweep", link: "", metric: "5 issues a week", kill: "2026-12-07", state: "running", current: "3 this week", daysLeft: 2 },
+            { name: "Later one", link: "", metric: "x", kill: "2026-12-30", state: "running", daysLeft: 20 },
+          ],
+        } },
+        [`GET ${URL}/api/tasks/get?*`]: { body: { id: "T-2002", title: "修复登录页", agent: "lead", state: "done", created: ts(1), runs: [] } },
+        [`POST ${URL}/api/insights/dismiss`]: (r: { body?: string | null }) => { dismissed.push(JSON.parse(r.body!).ids); return { body: { ok: true } }; },
+      },
+    });
+    await app.waitFor("Channel");
+    await app.press("label:Insights");
+    await app.waitFor("修复登录页");
+    expect(app.shows("4 · oldest 9 days")).toBe(true);
+    expect(app.shows("换图标")).toBe(false);
+    await app.press("id:insight-verify-macos-more");
+    await app.waitFor("换图标");
+    await app.press("id:insight-task-T-2005-ignore");
+    await app.waitFor("3 · oldest 9 days");
+    expect(dismissed).toEqual([["T-2005"]]);
+    expect(app.shows("换图标")).toBe(false);
+    expect(app.shows("Other")).toBe(false);
+    expect(app.shows("2d left")).toBe(true);
+    expect(app.shows("Now：3 this week")).toBe(true);
+    expect(app.shows("Later one")).toBe(false);
+    await app.press("id:insight-verify-macos-send");
+    await app.waitFor("Sent");
+    expect(posts.at(-1)!.text).toContain("T-2002, T-2003, T-2004");
+    expect(posts.at(-1)!.text).not.toContain("T-2005");
+    await app.press("id:insight-task-T-2002");
+    await app.waitFor("Task T-2002");
+  });
+
+  test("insights: nothing to act on reads as one left-aligned line", async () => {
+    const app = await open("./App.tsx", {
+      storage: STORAGE, width: 1200, height: 800, platform: "macos",
+      network: { ...hub([]), [`GET ${URL}/api/insights`]: { body: { generated: ts(1), verify: [], experiments: [] } } },
+    });
+    await app.waitFor("Channel");
+    await app.press("label:Insights");
+    await app.waitFor("Nothing needs you");
+  });
+
   test("all tasks: Return searches, the result line names the query, and clearing brings every task back", async () => {
     const row = (i: number) => ({ id: `T-${1000 + i}`, title: `旧任务 ${i}`, agent: "lead", state: "done", updated: ts(1) });
     const app = await open("./App.tsx", {
@@ -1191,6 +1258,20 @@ describe("images", () => {
     expect(app.openedUrls()[1]).toBe(`${secure}/media/1794484440777-report.md?token=tok`);
   });
 
+  test("images page in one row and each file gets its own line below it", async () => {
+    const mixed = {
+      id: "f2", ts: ts(8), from: "lead@mac", kind: "notice", text: "图表",
+      attachments: ["/media/1-a.png", "/media/2-b.png", "/media/3-report.md", "/media/4-verify.log"],
+    };
+    const app = await open("./App.tsx", { ...desk, network: hub([], [mixed]) });
+    await app.waitFor("id:doc-attachment");
+    expect(app.count("id:media-row")).toBe(1);
+    expect(app.count("id:file-attachment")).toBe(1);
+    // the row pages only the two images; the report and the log are cards outside it
+    expect(app.count("id:media-row >> id:doc-attachment")).toBe(0);
+    expect(app.count("id:media-row >> id:file-attachment")).toBe(0);
+  });
+
   test("a zoomed image pages through its message's images in a loop", async () => {
     const shots = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png", "/media/2-b.png"] };
     const app = await open("./App.tsx", { ...desk, network: { ...hub([], [shots]) } });
@@ -1201,6 +1282,74 @@ describe("images", () => {
     await app.waitFor("text:2 / 2");
     await app.press("id:image-next");
     await app.waitFor("text:1 / 2");
+  });
+
+  test("on a phone the zoomed images page by swipe, without side arrows", async () => {
+    const shots = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png", "/media/2-b.png"] };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 390, height: 844, platform: "ios", network: { ...hub([], [shots]) } });
+    await app.waitFor("label:View full size");
+    await app.press("label:View full size >> nth=0");
+    await app.waitFor("text:1 / 2");
+    expect(app.shows("id:image-prev")).toBe(false);
+    expect(app.shows("id:image-next")).toBe(false);
+    await app.drag("label:Close image >> nth=0", { x: -300, y: 0 });
+    await app.waitFor("text:2 / 2");
+  });
+
+  test("desktops get zoom buttons over an image that fills the page; at full view a press still closes it", async () => {
+    // (a headless run does not zoom: the zoom itself was checked in a macOS window, PR #548)
+    const shot = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png"] };
+    const app = await open("./App.tsx", { ...desk, network: { ...hub([], [shot]) } });
+    await app.waitFor("label:View full size");
+    await app.press("label:View full size");
+    await app.waitFor("id:image-zoom-in");
+    expect(app.shows("id:image-zoom-out")).toBe(true);
+    const page = app.layout("id:image-zoom-0")!;
+    const img = app.layout("label:Close image")!;
+    expect(Math.abs(img.width - page.width)).toBeLessThan(1);
+    expect(Math.abs(img.height - page.height)).toBeLessThan(1);
+    await app.press("label:Close image");
+    await app.waitFor("id:image-viewer", { state: "gone" });
+  });
+
+  test("phones have no zoom buttons: images zoom by pinch", async () => {
+    const shot = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png"] };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 390, height: 844, platform: "ios", network: { ...hub([], [shot]) } });
+    await app.waitFor("label:View full size");
+    await app.press("label:View full size >> nth=0");
+    await app.waitFor("id:image-zoom-0");
+    expect(app.shows("id:image-zoom-in")).toBe(false);
+  });
+
+  test("a zoomed image fills the window, centered", async () => {
+    const shot = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png"] };
+    const app = await open("./App.tsx", { ...desk, network: { ...hub([], [shot]) } });
+    await app.waitFor("label:View full size");
+    await app.press("label:View full size");
+    await app.waitFor("id:image-viewer");
+    const v = app.layout("id:image-viewer")!;
+    const root = { x: 0, width: 1200 };
+    console.log("viewer", JSON.stringify(v), "root", JSON.stringify(root));
+    // equal margins left and right: the viewer is not pushed to one side
+    expect(Math.abs(v.x - root.x - (root.x + root.width - v.x - v.width))).toBeLessThan(1);
+  });
+
+  test("a video is a still with a play badge that plays full size in the viewer, paged with its message's images", async () => {
+    const clip = { id: "v1", ts: ts(8), from: "lead@mac", kind: "notice", text: "录屏", attachments: ["/media/1-shot.png", "/media/2-clip.mp4"] };
+    const app = await open("./App.tsx", { ...desk, network: { ...hub([], [clip]) } });
+    await app.waitFor("id:video-thumb");
+    // nothing plays at thumbnail size: the player lives only in the zoomed viewer
+    expect(app.shows("id:video-player")).toBe(false);
+    await app.press("id:video-thumb");
+    await app.waitFor("id:image-viewer");
+    await app.waitFor("text:2 / 2");
+    expect(app.shows("id:video-player")).toBe(true);
+    // paging away stops the video: its player leaves with the page
+    await app.press("id:image-next");
+    await app.waitFor("text:1 / 2");
+    await app.waitUntil(() => !app.shows("id:video-player"));
+    await app.press("id:media-close");
+    await app.waitUntil(() => !app.shows("id:image-viewer"));
   });
 
   test("a report in the reader pane zooms, closes and reopens; entering the chat leaves it closed", async () => {
@@ -1259,6 +1408,12 @@ describe("images", () => {
     expect(app.shows("text:alpha.md")).toBe(false);
     await app.press("id:doc-list-item >> nth=1");
     await app.waitUntil(() => app.shows("text:Alpha body"));
+    // the list folds away for a wider text, and the title switches reports meanwhile
+    await app.press("id:doc-list-toggle");
+    await app.waitUntil(() => !app.shows("id:doc-list"));
+    await app.waitFor("id:doc-switch");
+    await app.press("id:doc-list-toggle");
+    await app.waitFor("id:doc-list");
     await app.keyboard.press("Shift+Escape");
     await app.waitFor("label:Restore reader");
     await app.keyboard.press("Shift+Escape");
@@ -1718,6 +1873,29 @@ describe("team settings", () => {
     expect(puts).toEqual([{ fleet: { host_priority: { mini: 2 } } }]);
   });
 
+  test("edits a machine's tags", async () => {
+    const puts: unknown[] = [];
+    let view = { current: {} as Record<string, unknown>, effective: { agents: [], autonomy: "onboarding", routines: [], max_parallel: 2, hosts: [{ host: "mini", priority: 0, primary: true, tags: [], caps: ["os:macos", "host:mini", "cli:gh", "ios", "android"] }, { host: "box", priority: 0, tags: ["bench"], caps: ["os:linux", "bench"] }] }, options: { clis: [], autonomy: [] } };
+    const app = await open("./App.tsx", {
+      storage: STORAGE, width: 1200, height: 800, platform: "macos",
+      network: {
+        ...hub([]),
+        [`GET ${URL}/api/settings`]: () => ({ body: view }),
+        [`PUT ${URL}/api/settings`]: (r: { body?: string | null }) => { puts.push(JSON.parse(r.body!)); return { body: view }; },
+      },
+    });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-parallel");
+    await app.waitFor("text:Machine tags");
+    await app.waitFor("id:tags-row-mini");
+    await app.type("id:tags-mini", "Android, windows-vm");
+    expect(puts).toEqual([]); // typing stays a draft
+    await app.press("id:tags-save");
+    await app.waitUntil(() => puts.length === 1);
+    expect(puts).toEqual([{ fleet: { host_tags: { mini: ["android", "windows-vm"] } } }]);
+  });
+
   test("picks how long images are kept", async () => {
     const puts: unknown[] = [];
     let view = { current: {} as Record<string, unknown>, effective: { agents: [], autonomy: "onboarding", routines: [], max_parallel: 2 }, options: { clis: [], autonomy: [] } };
@@ -2149,7 +2327,7 @@ describe("phones", () => {
       await app.waitFor("id:composer");
       await app.press("id:settings-top");
       await app.waitFor("id:phone-settings");
-      for (const t of ["Notifications", "Members", "Routines", "Parallelism", "Commands", "MCP", "Claude", "Storage", "Version", "Rules & memory"]) expect(app.shows(`id:phone-settings >> text:${t}`)).toBe(true);
+      for (const t of ["Notifications", "Members", "Routines", "Parallelism", "Commands", "MCP", "AI accounts", "Storage", "Version", "Rules & memory"]) expect(app.shows(`id:phone-settings >> text:${t}`)).toBe(true);
       // The connection opens the index as a card: the server and its status.
       expect(app.shows("id:phone-settings >> id:settings-section-account >> text:****")).toBe(true);
       // The index lists sections only; their rows live on the pages they push.
@@ -2288,11 +2466,12 @@ describe("rules and memory", () => {
     return routes;
   }
 
-  test("desktop: the sidebar opens the grouped list; an item renders its markdown", async () => {
+  test("desktop: the account menu opens the grouped list; an item renders its markdown", async () => {
     const reads: string[] = [];
     const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: rulesServer(reads) });
     await app.waitFor("id:composer");
-    await app.press("label:Memory");
+    await app.press("id:user-menu");
+    await app.press("id:menu-memory");
     await app.waitFor("id:rules-policies");
     for (const t of ["Rules", "My preferences", "Agents", "Precedents", "fleet", "projects/app", "owner", "dev · Profile", "dev · Memory", "Nothing yet"]) expect(app.shows(`id:rules >> text:${t}`)).toBe(true);
     expect(app.shows("text:notes")).toBe(false);
@@ -2311,7 +2490,8 @@ describe("rules and memory", () => {
       network: { ...rulesServer([]), [`GET ${URL}/api/files/list?prefix=${enc("decisions/closed/")}`]: { body: { files: precedentList } } },
     });
     await app.waitFor("id:composer");
-    await app.press("label:Memory");
+    await app.press("id:user-menu");
+    await app.press("id:menu-memory");
     await app.waitFor("id:rules-decisions");
     expect(app.shows("id:rule-memory/owner.md")).toBe(true);
     expect(app.shows("id:rule-memory/archive/taste-2026-11-27.md")).toBe(false);
@@ -2542,23 +2722,63 @@ describe("commands", () => {
     await app.press("id:secret-delete");
     await app.waitUntil(() => sent.length === 2);
     expect(sent[1]).toEqual({ name: "GITHUB_TOKEN", value: null });
-    // Claude credentials live in their own tab, not under MCP
-    expect(app.count("id:claude-key-set-ANTHROPIC_API_KEY")).toBe(0);
+    // AI accounts live in their own tab, not under MCP
     await app.press("id:settings-tab-claude");
     expect(app.count("id:secret-row-GITHUB_TOKEN")).toBe(0);
-    // an unset Claude credential: its Set button opens the editor under the variable's name, with nothing to delete yet
-    await app.press("id:claude-key-set-ANTHROPIC_API_KEY");
-    await app.waitFor("id:secret-editor");
-    await app.waitFor("text:Set API Key");
-    expect(app.count("id:secret-delete")).toBe(0);
-    await app.type("id:secret-value", "sk-ant-live");
-    await app.press("id:secret-save");
-    await app.waitUntil(() => sent.length === 3);
-    expect(sent[2]).toEqual({ name: "ANTHROPIC_API_KEY", value: "sk-ant-live" });
-    await app.waitUntil(() => app.count("id:claude-key-set-ANTHROPIC_API_KEY") === 0);
-    // once set, pressing anywhere on its row replaces it
-    await app.press("id:claude-key-ANTHROPIC_API_KEY");
-    await app.waitFor("text:Replace API Key");
+    // no fixed Claude login / API Key / Base URL rows: an account is added like any other, Codex sits beside it
+    expect(app.count("id:account-api")).toBe(0);
+    await app.waitFor("id:account-codex.default");
+    await app.press("id:account-new");
+    await app.waitFor("id:account-editor");
+    await app.type("id:account-name", "gateway");
+    await app.press("text:Claude API Key");
+    await app.type("id:account-key", "sk-ant-live");
+    await app.type("id:account-base", "https://gw.example.com");
+    await app.press("id:account-save");
+    await app.waitUntil(() => sent.length === 4);
+    expect(sent.slice(2)).toEqual([{ name: "CLAUDE_ACCOUNT_GATEWAY_API_KEY", value: "sk-ant-live" }, { name: "CLAUDE_ACCOUNT_GATEWAY_BASE_URL", value: "https://gw.example.com" }]);
+    await app.waitFor("id:account-gateway");
+    expect(app.count("id:secret-row-CLAUDE_ACCOUNT_GATEWAY_API_KEY")).toBe(0);
+  });
+
+  test("settings renames a Claude account and sets its priority", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    const keys = [{ name: "CLAUDE_ACCOUNT_HUACNLEE_APPLY_TOKEN", updated: "2026-12-05T00:00:00Z" }];
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
+    } });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-claude");
+    await app.press("id:account-huacnlee_apply");
+    await app.waitFor("id:account-label");
+    expect(app.value("id:account-token")).toBe(""); // the stored token is never shown; empty keeps it
+    // ...but the dialog says it is saved, so it does not look lost
+    expect(app.count("text:Stored encrypted and never shown again; leave empty to keep it.")).toBe(1);
+    // the current name and priority are filled in, not only shown as placeholders
+    expect(app.value("id:account-label")).toBe("huacnlee_apply");
+    expect(app.value("id:account-priority")).toBe("0");
+    // Escape closes the dialog and stays on the settings page
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => app.count("id:account-label") === 0);
+    expect(app.count("id:account-huacnlee_apply")).toBe(1);
+    await app.press("id:account-huacnlee_apply");
+    await app.waitFor("id:account-label");
+    await app.clear("id:account-label");
+    await app.type("id:account-label", "Longbridge");
+    await app.clear("id:account-priority");
+    await app.type("id:account-priority", "5");
+    await app.press("id:account-save");
+    await app.waitUntil(() => puts.some((p) => p.claude_accounts));
+    expect(puts.find((p) => p.claude_accounts).claude_accounts).toEqual({ huacnlee_apply: { label: "Longbridge", priority: 5 } });
+    // Codex is configured the same way
+    await app.press("id:account-codex.default");
+    await app.clear("id:account-priority");
+    await app.type("id:account-priority", "-1");
+    await app.press("id:account-save");
+    await app.waitUntil(() => puts.some((p) => p.claude_accounts?.["codex.default"]));
+    expect(puts.find((p) => p.claude_accounts?.["codex.default"]).claude_accounts).toEqual({ "codex.default": { label: "", priority: -1 } });
   });
 
   test("settings connects Slack: turn it on, paste the two tokens, and set what Noop may answer", async () => {

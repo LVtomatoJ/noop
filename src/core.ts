@@ -185,7 +185,7 @@ export function idTagFor(cfg: Cfg, host: string): string {
 
 // ------------------------------------------------------------------ tasks
 export type TaskOpts = {
-  agent?: string; cli?: string; host?: string; requires?: string; prefer?: string; weight?: string; repo?: string; priority?: string; source?: string;
+  agent?: string; cli?: string; host?: string; requires?: string; soft_pins?: string; prefer?: string; weight?: string; repo?: string; priority?: string; source?: string;
   extra?: Record<string, string>;
 };
 
@@ -194,11 +194,65 @@ export const AGENT_CLIS = ["claude", "codex", "agy"] as const;
 export type AgentCli = (typeof AGENT_CLIS)[number];
 export const isAgentCli = (c: unknown): c is AgentCli => typeof c === "string" && (AGENT_CLIS as readonly string[]).includes(c);
 
-/** Capabilities of this machine: os:<linux|macos|windows>, host:<name>, plus config [host].caps (e.g. gpu, docker, home). */
+/** Plain-word capability tags every host and planner shares. Detected ones are found on the machine; the rest only the owner
+ *  sets (Settings → Machines, `fleet.host_tags`). Tasks name them in `requires`, e.g. "android" or "os:windows|windows-vm". */
+export const TAG_GLOSSARY: Record<string, string> = {
+  android: "Android emulator (adb + an AVD) for running and screenshotting Android builds",
+  ios: "Xcode with iOS simulators for iOS builds, runs and screenshots",
+  xcode: "Xcode installed (macOS/iOS builds, signing)",
+  docker: "Docker available",
+  "windows-vm": "a Windows guest on this machine for Windows builds and tests",
+  bench: "quiet machine reserved for performance benchmarks",
+  gpu: "real GPU and display for rendering / frame-rate measurement",
+  appstore: "signed in to upload to App Store Connect",
+};
+/** Common spellings a model or person invents for a tag, so a task asking for "os:android" still finds the Android host. */
+const TAG_ALIASES: Record<string, string> = {
+  "os:android": "android", "android-emulator": "android", emulator: "android",
+  "os:ios": "ios", "ios-simulator": "ios", simulator: "ios", "cli:xcodebuild": "xcode",
+  "windows": "os:windows|windows-vm", "os:windows": "os:windows|windows-vm",
+};
+/** Rewrites each requirement through the alias table ("os:android" → "android"); unknown words stay as written. */
+export function normalizeRequires(req?: string): string {
+  return [...new Set((req ?? "").split(",").map((r) => r.trim()).filter(Boolean)
+    .map((r) => [...new Set(r.split("|").flatMap((x) => {
+      const w = x.trim(), low = w.toLowerCase();
+      return (TAG_ALIASES[low] ?? (w.startsWith("host:") ? w : low)).split("|"); // tags are lowercase; host names keep their case
+    }))].join("|")))].join(",");
+}
+const tagWord = (t: unknown) => String(t ?? "").trim().toLowerCase().replace(/[^a-z0-9:._|-]/g, "").slice(0, 32);
+/** The owner's tags for one machine (`fleet.host_tags`, settable from the app). A leading "-" hides a detected tag. */
+export const ownerTags = (cfg: Cfg, host: string): string[] => {
+  const v = cfg.fleet?.host_tags?.[host];
+  return (Array.isArray(v) ? v : typeof v === "string" ? v.split(/[\s,]+/) : []).map(tagWord).filter(Boolean);
+};
+let detected: { at: number; tags: string[] } | null = null;
+/** Tags found on this machine, re-checked every 10 minutes (installing Xcode or an emulator shows up without a restart). */
+export function detectedTags(): string[] {
+  if (detected && Date.now() - detected.at < 600_000) return detected.tags;
+  const tags: string[] = [];
+  try {
+    const home = homedir();
+    if (process.platform === "darwin" && Bun.which("xcodebuild") && existsSync("/Applications/Xcode.app")) tags.push("xcode", "ios");
+    const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT
+      || [join(home, "Library/Android/sdk"), join(home, "Android/Sdk"), join(home, "AppData/Local/Android/Sdk")].find(existsSync);
+    const avd = process.env.ANDROID_AVD_HOME || join(home, ".android", "avd");
+    if ((Bun.which("emulator") || (sdk && existsSync(join(sdk, "emulator")))) && existsSync(avd) && readdirSync(avd).some((f) => f.endsWith(".avd"))) tags.push("android");
+    if (Bun.which("docker")) tags.push("docker");
+  } catch {}
+  detected = { at: Date.now(), tags };
+  return tags;
+}
+
+/** Capabilities of this machine: os:<linux|macos|windows>, host:<name>, detected tags (android, ios…), config [host].caps,
+ *  and the owner's tags for it; "-tag" in the owner's list removes a detected one that is wrong. */
 export function hostCaps(cfg: Cfg): string[] {
   const os = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
   const clis = ["claude", "codex", "agy", "gh", "cargo", "bun", "node"].filter((c) => Bun.which(c)).map((c) => `cli:${c}`);
-  return [`os:${os}`, `host:${hostName(cfg)}`, `arch:${process.arch}`, ...clis, ...(cfg.host?.caps ?? [])];
+  const owner = ownerTags(cfg, hostName(cfg));
+  const hidden = owner.filter((t) => t.startsWith("-")).map((t) => t.slice(1));
+  const extra = [...detectedTags(), ...(cfg.host?.caps ?? []), ...owner.filter((t) => !t.startsWith("-"))].filter((t) => !hidden.includes(t));
+  return [...new Set([`os:${os}`, `host:${hostName(cfg)}`, `arch:${process.arch}`, ...clis, ...extra])];
 }
 
 /** One requirement; "a|b" means either cap will do (e.g. cli:bun|cli:node). */
@@ -235,7 +289,7 @@ export function newTask(title: string, body = "", o: TaskOpts = {}): string {
   title = asText(title);
   body = asText(body);
   // followups are model-written JSON, so any of these can arrive as a list or a number instead of a string
-  const requires = optText(o.requires), repo = optText(o.repo);
+  const requires = normalizeRequires(optText(o.requires)), repo = optText(o.repo);
   const id = nextId("T", P("tasks"));
   // work the owner asked for (directly or via a delegated parent) never needs re-approval
   const folder = o.extra?.origin !== "owner" && approvalGate(o.source ?? "owner") ? "proposed" : "inbox";
@@ -249,6 +303,22 @@ export function newTask(title: string, body = "", o: TaskOpts = {}): string {
 }
 
 export const which = (bin: string) => Bun.which(bin) !== null;
+
+/** The argv to spawn for `cmd`. On Windows an npm-installed CLI (`codex`) is a `.cmd` shim, and Bun refuses to pass an
+ *  argument holding `"` (the TOML strings of `-c approval_policy="never"` or an MCP server) through cmd.exe, so every
+ *  Codex run crashed before it started. Run the shim's Node entry point directly instead; anything else is unchanged. */
+export function unshim(cmd: string[], platform: string = process.platform, find: (bin: string) => string | null = Bun.which): string[] {
+  if (platform !== "win32" || !cmd.length) return cmd;
+  const bin = find(cmd[0]!);
+  if (!bin || !/\.(cmd|bat)$/i.test(bin)) return cmd;
+  let text = "";
+  try { text = readFileSync(bin, "utf8"); } catch { return cmd; }
+  const entry = text.match(/"%(?:dp0%|~dp0)\\?([^"%]+\.[cm]?js)"/i)?.[1];
+  if (!entry) return cmd;
+  const dir = dirname(bin);
+  const node = existsSync(join(dir, "node.exe")) ? join(dir, "node.exe") : find("node") ?? "node";
+  return [node, join(dir, entry), ...cmd.slice(1)];
+}
 
 /** Which CLI runs a task, strongest first:
  *  1. a CLI pinned on the task itself (`noop add --cli …`, a routine's `cli`): the owner naming one for this task;
@@ -446,7 +516,22 @@ function yieldHeavy(meta: Record<string, string>, cfg: Cfg, myLoad: number, heav
     && heartPressure(h.stats) + 0.2 < myLoad && h.busy === 0);
 }
 
-export function pickTask(cfg: Cfg, myLoad = 0, heavyOk = true): string | null {
+/** `weight: exclusive` is for benchmarks that must run undisturbed. It starts only on a host with 0 running tasks, and
+ *  while it runs the host starts nothing else (see `exclusiveRunning`). Anti-starvation is kept simple and priority-based:
+ *  when the best candidate this host could run is exclusive and the host is busy, the host starts nothing and drains;
+ *  a lower-ranked exclusive task never holds the queue, it waits behind the others like any task. */
+export const isExclusive = (meta: Record<string, string>): boolean => meta.weight === "exclusive";
+
+/** The exclusive task currently running on this host, if any (the tick loop starts nothing else while it runs). */
+export function exclusiveRunning(host: string, ids?: Set<string>): string | null {
+  for (const p of list(P("tasks", "active"), /^T-.*\.md$/)) {
+    const m = readDoc(p).meta;
+    if (m.claimed_by === host && isExclusive(m) && (!ids || ids.has(m.id))) return m.id;
+  }
+  return null;
+}
+
+export function pickTask(cfg: Cfg, myLoad = 0, heavyOk = true, running = 0): string | null {
   const caps = hostCaps(cfg);
   const rank: Record<string, number> = { urgent: 0, high: 1, normal: 2, low: 3 };
   const cands = list(P("tasks", "inbox"), /^T-.*\.md$/)
@@ -454,7 +539,10 @@ export function pickTask(cfg: Cfg, myLoad = 0, heavyOk = true): string | null {
     // the planner decides where a task runs first; unplanned tasks wait for it (at most plan_wait_minutes)
     .filter(({ m }) => (m.planned || Date.now() - Date.parse(m.created ?? "") > (cfg.fleet?.plan_wait_minutes ?? 3) * 60_000) && matches(m, caps) && chooseCli(m, cfg) && !yieldToPreferred(m, caps, cfg) && !yieldToPriority(m, cfg) && !yieldHeavy(m, cfg, myLoad, heavyOk))
     .sort((a, b) => (rank[a.m.priority] ?? 2) - (rank[b.m.priority] ?? 2) || a.p.localeCompare(b.p));
-  return cands[0]?.p ?? null;
+  const top = cands[0];
+  if (!top) return null;
+  if (running > 0 && isExclusive(top.m)) return null; // drain this host for the waiting exclusive task
+  return (running > 0 ? cands.find(({ m }) => !isExclusive(m)) : top)?.p ?? null;
 }
 
 /** Move inbox → active and push. The Worker's compare-and-swap commit is the distributed lock between machines. */

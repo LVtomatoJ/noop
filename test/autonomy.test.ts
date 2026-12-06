@@ -397,3 +397,62 @@ test("a read-only or auto routine is never reported as waiting for approval", ()
   const auto = { autonomy: { level: "onboarding", auto_routines: ["uptime-watch"] }, routine: cfg.routine };
   expect(A.routinesAwaitingApproval(auto)).toEqual([]);
 });
+
+// 1119 uptime-watch copies parked on D-0001: answering it would start 1119 runs of the same pass. Only the newest wakes.
+const parked = (id: string, extra: Record<string, string>) =>
+  writeDoc(P("tasks", "waiting", `${id}.md`), { id, title: `t ${id}`, agent: "ops-watcher", source: "routine:uptime-watch",
+    host: "mac", waiting_on: "D-0001", wait_kind: "decision", created: ago(60), ...extra }, "body");
+
+test("of several copies of one routine parked on the same wait, only the newest is not superseded", () => {
+  parked("T-0501", { created: ago(300) });
+  parked("T-0502", { created: ago(200) });
+  parked("T-0503", { created: ago(100) });
+  const newest = A.newestParkedCopies();
+  const meta = (id: string) => readDoc(P("tasks", "waiting", `${id}.md`)).meta;
+  expect(A.newerParkedCopy(meta("T-0501"), newest)).toBe("T-0503");
+  expect(A.newerParkedCopy(meta("T-0502"), newest)).toBe("T-0503");
+  expect(A.newerParkedCopy(meta("T-0503"), newest)).toBe("");
+  expect(A.newerParkedCopy(meta("T-0501"))).toBe("T-0503"); // default reads the index itself
+});
+
+test("a parked copy waiting on something else, for another host or routine, or not a routine is not superseded", () => {
+  parked("T-0511", { created: ago(300) });
+  parked("T-0512", { created: ago(100), waiting_on: "D-0002" }); // different wait
+  parked("T-0513", { created: ago(100), host: "linux" }); // different host
+  parked("T-0514", { created: ago(100), source: "routine:pr-review" }); // different routine
+  const newest = A.newestParkedCopies();
+  expect(A.newerParkedCopy(readDoc(P("tasks", "waiting", "T-0511.md")).meta, newest)).toBe("");
+
+  // non-routine sources and empty waits are never grouped, even with a newer identical copy
+  parked("T-0521", { created: ago(300), source: "followup:T-0001" });
+  parked("T-0522", { created: ago(100), source: "followup:T-0001" });
+  parked("T-0523", { created: ago(300), source: "routine:macos-check", waiting_on: "" });
+  parked("T-0524", { created: ago(100), source: "routine:macos-check", waiting_on: "" });
+  const again = A.newestParkedCopies();
+  expect(A.newerParkedCopy(readDoc(P("tasks", "waiting", "T-0521.md")).meta, again)).toBe("");
+  expect(A.newerParkedCopy(readDoc(P("tasks", "waiting", "T-0523.md")).meta, again)).toBe("");
+});
+
+test("an approved routine copy counts as the same routine as an unapproved one", () => {
+  parked("T-0531", { created: ago(300), source: "approved:routine:uptime-watch" });
+  parked("T-0532", { created: ago(100) });
+  expect(A.newerParkedCopy(readDoc(P("tasks", "waiting", "T-0531.md")).meta)).toBe("T-0532");
+  // and the other way round: a newer approved copy supersedes an older plain one
+  parked("T-0533", { created: ago(50), source: "approved:routine:uptime-watch" });
+  expect(A.newerParkedCopy(readDoc(P("tasks", "waiting", "T-0532.md")).meta)).toBe("T-0533");
+});
+
+test("a retired parked copy moves to tasks/rejected as superseded and metrics count it as system_superseded", async () => {
+  parked("T-0541", { created: ago(300), wake_at: ago(1), status: "waiting" });
+  parked("T-0542", { created: ago(100) });
+  A.retireParkedCopy(P("tasks", "waiting", "T-0541.md"), "T-0542");
+  expect(files("tasks", "waiting")).toEqual(["T-0542.md"]);
+  const { meta, body } = readDoc(P("tasks", "rejected", "T-0541.md"));
+  expect(meta.approval).toBe("superseded:T-0542");
+  expect(meta.wake_at).toBeUndefined();
+  expect(meta.status).toBeUndefined();
+  expect(meta.source).toBe("routine:uptime-watch");
+  expect(body).toContain("superseded by T-0542");
+  const M = await import("../src/metrics");
+  expect(M.computeMetrics(7).rejected_task_reasons.system_superseded).toBe(1);
+});

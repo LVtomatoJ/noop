@@ -73,14 +73,33 @@ export type TaskInfo = {
   steps?: { day?: string; time?: string; host?: string; kind?: string; text: string }[];
 };
 
+const ATTACHED = /\n*Attached images from the owner \(absolute paths[^\n]*\n((?:- [^\n]*(?:\n|$))+)/;
+
+/**
+ * A task request made from a chat message lists the owner's images as host paths for the agent (server `withAttachments`).
+ * The app cannot open those: it drops the list from the text and shows the images from the server's media instead, which
+ * keeps the same file names.
+ */
+export function requestAttachments(request: string): { text: string; attachments: string[] } {
+  const m = request.match(ATTACHED);
+  if (!m) return { text: request, attachments: [] };
+  const attachments = m[1].split("\n").map((l) => l.replace(/^- /, "").trim())
+    .filter((l) => l.startsWith("/") && !l.startsWith("("))
+    .map((l) => `/media/${l.slice(l.lastIndexOf("/") + 1)}`);
+  return { text: request.replace(m[0], m.index! + m[0].length < request.length ? "\n\n" : "").trim(), attachments };
+}
+
 /** A task is one chronological conversation, including results missing from the live feed. */
 export function taskConversation(task: TaskInfo, events: HubEvent[]): HubEvent[] {
   const all = [...events];
   const same = (text: string) => all.some((e) => e.text.trim() === text.trim());
-  if (task.request && !same(task.request)) all.push({
-    id: `request:${task.id}`, ts: task.created ?? task.started ?? events[0]?.ts ?? "1970-01-01T00:00:00Z",
-    from: "owner", kind: "owner", ref: task.id, text: task.request,
-  });
+  if (task.request && !same(task.request)) {
+    const { text, attachments } = requestAttachments(task.request);
+    all.push({
+      id: `request:${task.id}`, ts: task.created ?? task.started ?? events[0]?.ts ?? "1970-01-01T00:00:00Z",
+      from: "owner", kind: "owner", ref: task.id, text, ...(attachments.length ? { attachments } : {}),
+    });
+  }
   for (const [i, run] of (task.runs ?? []).entries()) {
     if (!run.summary || same(run.summary)) continue;
     all.push({ id: `run:${task.id}:${i}:${run.ts}`, ts: run.ts, from: `${task.agent}@${run.host}`,
@@ -158,6 +177,13 @@ export const timeOf = (iso: string) => {
   const d = new Date(iso);
   return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 };
+/** A moment with its date, e.g. "Dec 5 16:02" / "12 月 5 日 16:02"; the year only when it is not this year. */
+export function dateTimeOf(iso: string, now = new Date()): string {
+  const d = new Date(iso);
+  const mon = MONTHS[d.getMonth()], m = d.getMonth() + 1, day = d.getDate(), y = d.getFullYear();
+  const date = y === now.getFullYear() ? L(`${mon} ${day}`, `${m} 月 ${day} 日`) : L(`${mon} ${day}, ${y}`, `${y} 年 ${m} 月 ${day} 日`);
+  return `${date} ${timeOf(iso)}`;
+}
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 export function dayLabel(key: string, now = new Date()): string {
   if (key === dayKey(now.toISOString())) return L("Today", "今天");
@@ -325,7 +351,7 @@ export type SettingsView = {
     max_parallel: number | null;
     media_days?: number;
     /** Machines and their task priority (higher takes tasks first; 0 by default). */
-    hosts?: { host: string; priority: number; primary?: boolean }[];
+    hosts?: { host: string; priority: number; primary?: boolean; tags?: string[]; caps?: string[] }[];
     /** The primary's Slack connection and rules (src/slack.ts); absent on an older primary. */
     slack?: SlackView;
   };

@@ -164,6 +164,36 @@ export function cardFor(cause: string, items: { id: string; title: string; reaso
   };
 }
 
+/** How many parked tasks a stall card lists by id before it summarizes the rest. */
+const CARD_TASK_LINES = 12;
+
+const taskNum = (id: string) => Number(id.match(/^T-(\d+)/)?.[1] ?? 0);
+
+/** A stall card's face is written once, when it is created: folding other cards in or parking new stalls on it only
+ * updated the `tasks` metadata, so D-0197 still asked "what to do with 5 task(s)?" while 473 tasks were parked behind
+ * it (2026-12-03). Rebuild the count in the question and the task list in the Context section whenever the card's task
+ * set grows. Pure: unit-tested. */
+export function refreshCardFace(card: Meta, tasks: { id: string; title?: string }[], body: string): { question?: string; body: string } {
+  const n = tasks.length;
+  const question = card.question === undefined ? undefined : card.question
+    .replace(/\b\d+ task\(s\)\?/, `${n} task(s)?`)
+    .replace(/\d+ 个任务怎么办/, `${n} 个任务怎么办`)
+    .slice(0, 60);
+  const head = "## Context\n";
+  const start = body.indexOf(head);
+  const end = body.indexOf("\n\n## Options");
+  if (start < 0 || end < start) return { question, body }; // not the generated shape: leave the body alone
+  const shown = [...tasks].sort((a, b) => taskNum(b.id) - taskNum(a.id)).slice(0, CARD_TASK_LINES);
+  const more = n - shown.length;
+  const lines = shown.map((t) => `- ${t.id}${t.title ? ` ${t.title}` : ""}`).join("\n");
+  const summary = L(
+    `${CAUSE_LABEL(card.supervisor_cause ?? "")}: ${n} task(s) are stuck on this cause (rerouting, rerunning and the parts not needing it were tried first). The ${shown.length} most recent are listed${more > 0 ? `; the other ${more} stay parked behind this card` : ""}:\n${lines}`,
+    `${CAUSE_LABEL(card.supervisor_cause ?? "")}，共 ${n} 个任务卡住（已先尝试改派、重跑、补做不依赖该条件的部分）。下面列出最近 ${shown.length} 个${more > 0 ? `，其余 ${more} 个同样挂在这张卡后面` : ""}：\n${lines}`,
+  );
+  const tail = L(`\nMerge, release and external-message gates are not affected by this card.`, `\n合并、发布、对外消息的闸门不受这张卡影响。`);
+  return { question, body: `${body.slice(0, start + head.length)}${summary}${tail}${body.slice(end)}` };
+}
+
 /** PRs a waiting task exists to land: full PR URLs in its spec (body before the first run log) or waiting_on, plus
     "<Repo> #N" in its title when the task has a repo. Pure: unit-tested. */
 export function trackedPrs(m: Meta, body = ""): string[] {
@@ -319,11 +349,25 @@ export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = 
       unlinkSync(cp);
     }
     const kp = P("decisions", "open", `${m.keep.id}.md`);
-    writeDoc(kp, { ...m.keep, tasks: m.tasks.join(",") }, readDoc(kp).body ?? "");
+    const kbody = readDoc(kp).body ?? "";
+    const face = refreshCardFace(m.keep, m.tasks.map((id) => ({ id, title: byId.get(id)?.meta.title })), kbody);
+    writeDoc(kp, { ...m.keep, tasks: m.tasks.join(","), question: face.question }, face.body);
     journal(host, L(`🧭 supervisor: merged ${m.drop.length + 1} ${CAUSE_LABEL(m.keep.supervisor_cause ?? "")} cards into ${m.keep.id} (${m.tasks.length} tasks)`, `🧭 supervisor: ${CAUSE_LABEL(m.keep.supervisor_cause ?? "")} 的 ${m.drop.length + 1} 张卡合并进 ${m.keep.id}（${m.tasks.length} 个任务）`));
   }
   const openByCause = new Map<string, Meta>();
-  for (const p of list(P("decisions", "open"), /^D-.*\.md$/)) { const mm = readDoc(p).meta; if (mm.supervisor_cause && mm.answer === undefined) openByCause.set(mm.supervisor_cause, mm); }
+  for (const p of list(P("decisions", "open"), /^D-.*\.md$/)) {
+    const { meta, body } = readDoc(p);
+    if (!meta.supervisor_cause || meta.answer !== undefined) continue;
+    // heal a card created before refreshCardFace existed (or edited elsewhere): it would otherwise keep showing its
+    // creation count until another task joins it
+    const tasks = (meta.tasks ?? meta.task ?? "").split(",").filter(Boolean).map((id) => ({ id, title: byId.get(id)?.meta.title }));
+    const face = refreshCardFace(meta, tasks, body ?? "");
+    if (face.question !== meta.question || face.body !== (body ?? "")) {
+      writeDoc(p, { ...meta, ...(face.question !== undefined ? { question: face.question } : {}) }, face.body);
+      meta.question = face.question ?? meta.question;
+    }
+    openByCause.set(meta.supervisor_cause, meta);
+  }
   for (const [cause, vs] of groupByCause(verdicts)) {
     const fresh = alreadyAsked(cause, vs.map((x) => x.id), cards);
     if (!fresh.length) continue;
@@ -348,7 +392,9 @@ export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = 
         if (x.folder === "waiting") unlinkSync(x.path);
       }
       const cp = P("decisions", "open", `${openCard.id}.md`);
-      writeDoc(cp, { ...openCard, tasks: all.join(",") }, readDoc(cp).body ?? "");
+      const cbody = readDoc(cp).body ?? "";
+      const face = refreshCardFace(openCard, all.map((id) => ({ id, title: byId.get(id)?.meta.title })), cbody);
+      writeDoc(cp, { ...openCard, tasks: all.join(","), question: face.question }, face.body);
       openCard.tasks = all.join(",");
       journal(host, L(`🧭 supervisor: ${CAUSE_LABEL(cause)} → ${openCard.id} (+${fresh.join(", ")}, card already open)`, `🧭 supervisor: ${CAUSE_LABEL(cause)} → ${openCard.id}（新增 ${fresh.join("、")}，沿用未答的卡）`));
       continue;

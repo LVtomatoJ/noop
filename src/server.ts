@@ -18,10 +18,11 @@ import { basename, dirname, join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { type AccountInfo, type AuthMode, AUTH_FILE, accountsInfo, validMode } from "./accounts";
 import { cliCommand, startModel } from "./runner";
-import { type Cfg, DATA, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isAgentCli, isEnglish, allowedClis, hostName, hostPriority, locked, list, loadConfig, onlineHosts, readDoc, UPDATE_REQUEST } from "./core";
+import { type Cfg, DATA, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isAgentCli, isEnglish, allowedClis, hostName, hostPriority, ownerTags, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc, UPDATE_REQUEST } from "./core";
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "../cloud/src/uploads";
 import { timingSafeEqual } from "node:crypto";
 import { readable, validPath } from "../cloud/src/files";
+import { dismissVerify, insights } from "./insights";
 import { channelDigest, channelsView, parseTaskBody, taskHistory, taskInfo } from "../cloud/src/tools";
 import { channels, updateChannel } from "./channels";
 import { localStore } from "./brain";
@@ -251,7 +252,7 @@ export function status() {
 }
 
 // ---------------------------------------------------------------- settings (UI-adjustable, shared via data repo)
-const SETTABLE = ["clis", "router", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet", "slack"]; // whitelisted (fleet: only host_priority; slack: only its rules, never a token) top-level keys
+const SETTABLE = ["clis", "router", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet", "slack", "claude_accounts"]; // claude_accounts: { <account>: { label, priority } }; whitelisted (fleet: only host_priority and host_tags; slack: only its rules, never a token) top-level keys
 
 /** What an agent is for, from its profile's first line: "# Name (中文名) — what it does". */
 /** Chinese titles and one-liners for the built-in roles (a profile's own Chinese "(标题)" and text still win where present). */
@@ -333,7 +334,8 @@ export function settingsView() {
       max_parallel: cfg.host?.max_parallel ?? null,
       media_days: mediaDays(cfg),
       slack: { ...slackStatus(), rules: slackRules(cfg.slack ?? {}, true), manifest: SLACK_MANIFEST },
-      hosts: knownHosts().map((host) => ({ host, priority: hostPriority(cfg, host), primary: host === primaryHost(cfg) })),
+      hosts: knownHosts().map((host) => ({ host, priority: hostPriority(cfg, host), primary: host === primaryHost(cfg), tags: ownerTags(cfg, host), caps: beatCaps(host) })),
+      tag_glossary: TAG_GLOSSARY,
     },
     options: {
       clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"], ["agy"], ["claude", "agy"], ["agy", "claude"], ["claude", "codex", "agy"]],
@@ -345,8 +347,25 @@ export function settingsView() {
 let settingsHook: ((summary: string) => Promise<void>) | null = null;
 export const onSettingsSaved = (fn: (summary: string) => Promise<void>) => { settingsHook = fn; };
 
+/** The caps a machine last reported in its heartbeat (detected and owner tags included). */
+const beatCaps = (host: string): string[] => { try { return JSON.parse(readFileSync(P("fleet", "hosts", `${host}.json`), "utf8")).caps ?? []; } catch { return []; } };
 /** Every machine that has ever sent a heartbeat (fleet/hosts/<host>.json), online or not. */
 const knownHosts = () => (existsSync(P("fleet", "hosts")) ? readdirSync(P("fleet", "hosts")).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5)).sort() : []);
+
+/** Only a short label and a bounded integer priority per account name; null clears that field (or the whole entry). */
+export function accountPrefsPatch(v: unknown): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [n, p] of Object.entries(v && typeof v === "object" && !Array.isArray(v) ? v : {})) {
+    if (!/^[a-z0-9_.-]{1,40}$/.test(n)) continue;
+    const e: Record<string, unknown> = {};
+    const x = (p ?? {}) as Record<string, unknown>;
+    if (typeof x.label === "string") e.label = x.label.trim().slice(0, 40);
+    if (x.priority === null) e.priority = 0;
+    else if (x.priority !== undefined && Number.isFinite(Number(x.priority))) e.priority = Math.max(-99, Math.min(99, Math.round(Number(x.priority))));
+    out[n] = e;
+  }
+  return out;
+}
 
 export async function saveSettings(patch: Record<string, unknown>) {
   const cur = existsSync(P("settings.json")) ? JSON.parse(readFileSync(P("settings.json"), "utf8")) : {};
@@ -357,13 +376,19 @@ export async function saveSettings(patch: Record<string, unknown>) {
   };
   const clean = Object.fromEntries(Object.entries(patch).filter(([k]) => SETTABLE.includes(k)));
   if ("fleet" in clean) {
-    // only the machine priority is set from the app; other [fleet] keys (primary, …) stay in config.toml
-    const table = (clean.fleet as any)?.host_priority;
-    const prio: Record<string, number> = {};
+    // only the machine priority and tags are set from the app; other [fleet] keys (primary, …) stay in config.toml
+    const table = (clean.fleet as any)?.host_priority, tagTable = (clean.fleet as any)?.host_tags;
+    const prio: Record<string, number> = {}, tags: Record<string, string[]> = {};
     for (const [h, v] of Object.entries(table && typeof table === "object" ? table : {})) if (/^[\w.-]+$/.test(h) && Number.isFinite(Number(v))) prio[h] = Math.max(-99, Math.min(99, Math.round(Number(v))));
-    if (Object.keys(prio).length) clean.fleet = { host_priority: prio }; else delete clean.fleet;
+    // a tag list replaces that machine's list; host:/os:/arch:/cli: are facts, not tags
+    for (const [h, v] of Object.entries(tagTable && typeof tagTable === "object" ? tagTable : {})) if (/^[\w.-]+$/.test(h)) tags[h] = ownerTags({ fleet: { host_tags: { [h]: v } } }, h).filter((t) => !/^-?(host|os|arch|cli):/.test(t)).slice(0, 20);
+    const fleet: Record<string, unknown> = {};
+    if (Object.keys(prio).length) fleet.host_priority = prio;
+    if (Object.keys(tags).length) fleet.host_tags = tags;
+    if (Object.keys(fleet).length) clean.fleet = fleet; else delete clean.fleet;
   }
   if ("slack" in clean) clean.slack = slackRules(clean.slack);
+  if ("claude_accounts" in clean) clean.claude_accounts = accountPrefsPatch(clean.claude_accounts);
   if ("mcp_servers" in clean) {
     // the whole list replaces the saved one. The app checks each entry first; here an entry that still fails
     // (a literal secret above all: the data repo syncs through the cloud) is left out rather than failing the save,
@@ -589,6 +614,13 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
       }
       if (url.pathname === "/api/feed") return json({ events: feed(url.searchParams.get("since") ?? undefined) });
       if (url.pathname === "/api/status") return json(status());
+      if (url.pathname === "/api/insights" && req.method === "GET") return json(insights());
+      if (url.pathname === "/api/insights/dismiss" && req.method === "POST") { // owner: "finished, no check needed"
+        const { ids } = (await req.json().catch(() => ({}))) as { ids?: unknown };
+        if (!Array.isArray(ids) || !ids.length) return json({ error: "ids required" }, 400);
+        const done = await locked(async () => { const d = dismissVerify(ids.map(String)); if (d.length) await _commitPush(`verified by owner ${d.join(" ")}`); return d; });
+        return json({ ok: true, ids: done });
+      }
       if (url.pathname === "/api/files/list" && req.method === "GET") {
         const files = listDataFiles(url.searchParams.get("prefix") ?? "");
         return files ? json({ files }) : json({ error: "prefix not readable" }, 403);

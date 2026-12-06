@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Cfg } from "../src/core";
-import { batchBody, checkReply, checkSlack, concernsOwner, explain, fromSocket, isOurs, MARK, modelLabel, nameChannels, replyBlocks, signature, SLACK_MANIFEST, slackOn, slackTokens, type SlackEvent, type SlackState, socketOnce } from "../src/slack";
+import { answered, batchBody, who, named, checkReply, checkSlack, concernsOwner, explain, fromSocket, isOurs, MARK, ownerSpoke, modelLabel, nameChannels, replyBlocks, signature, SLACK_MANIFEST, slackOn, slackTokens, type SlackEvent, type SlackState, socketOnce } from "../src/slack";
 
 const ev = (o: Record<string, unknown> = {}) => fromSocket({ type: "message", channel: "C1", channel_type: "channel", ts: "2.2", thread_ts: "1.1", user: "U2", text: "fyi", ...o }, "U1") as SlackEvent;
 
@@ -62,6 +62,11 @@ test("automatic replies: facts and precedents with evidence, in an allowed place
     expect(checkReply({ ...ok, text: t }, s, cfg, today)).toContain("commits the owner");
   expect(checkReply(ok, st({ "C1:1.1": { replied: "2.0" } }), cfg, today)).toContain("one reply per thread");
   expect(checkReply(ok, st({ "C1:1.1": { owner: true } }), cfg, today)).toContain("owner already replied");
+  // an old owner reply above a newer question does not block; one after it does (T-12986)
+  const said = (ts: string, asked?: string) => ({ ...st({ "C1:1.1": { owner: true, asked } }), said: { "C1:1.1": ts } });
+  expect(checkReply(ok, said("1.5", "2.0"), cfg, today)).toBeNull();
+  expect(checkReply(ok, said("2.5", "2.0"), cfg, today)).toContain("owner already replied");
+  expect(checkReply(ok, said("1.5"), cfg, today)).toContain("owner already replied");
   expect(checkReply(ok, st({ "C1:1.1": {} }, { [today]: 2 }), cfg, today)).toContain("daily limit");
 });
 
@@ -183,4 +188,29 @@ test("checkSlack: both tokens, every manifest scope from x-oauth-scopes, and eac
     expect(by["channel:COUT1"]).toEqual({ id: "channel:COUT1", status: "warn", detail: "random", code: "not_in_channel" });
     expect(by["channel:CGONE1"]).toEqual({ id: "channel:CGONE1", status: "fail", code: "channel_not_found" });
   } finally { globalThis.fetch = real; delete process.env.NOOP_SLACK_APP_TOKEN; delete process.env.NOOP_SLACK_USER_TOKEN; }
+});
+
+test("messages the owner answered after they arrived are not handed to the agent", () => {
+  const s = st();
+  const e = ev(); // C1 thread 1.1, ts 2.2
+  expect(answered(e, s)).toBe(false);
+  ownerSpoke({ ...e, ts: "1.5", self: true }, s); // owner spoke before the message: still pending
+  expect(answered(e, s)).toBe(false);
+  ownerSpoke({ ...e, ts: "3.3", self: true }, s);
+  expect(answered(e, s)).toBe(true);
+  expect(s.threads["C1:1.1"].owner).toBe(true);
+  expect(answered({ ...e, thread: "9.9" }, s)).toBe(false); // other threads untouched
+  // a DM answered by a later top-level message in the same conversation
+  const dm = ev({ channel: "D1", channel_type: "im", ts: "4.4", thread_ts: undefined });
+  ownerSpoke({ ...dm, ts: "5.5", thread: "5.5", self: true }, s);
+  expect(answered(dm, s)).toBe(true);
+  expect(answered({ ...dm, ts: "6.6", thread: "6.6" }, s)).toBe(false);
+});
+
+test("reports name Slack people and mentions once their names are known", () => {
+  const s = { people: { U1: "Alice" } };
+  expect(who("U1", s)).toBe("Alice (U1)");
+  expect(who("U2", s)).toBe("U2");
+  expect(named("hi <@U1> and <@U2>", s)).toBe("hi @Alice and <@U2>");
+  expect(SLACK_MANIFEST.oauth_config.scopes.user).toContain("users:read");
 });

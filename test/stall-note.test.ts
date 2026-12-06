@@ -14,6 +14,7 @@ test("a tick that holds queued tasks but starts none journals why, once per hour
     mkdirSync(core.P("tasks", "inbox"), { recursive: true });
     writeFileSync(core.P("tasks", "inbox", "T-0001.md"), "---\\nid: T-0001\\nagent: lead\\n---\\nwork");
     let allow = 0;
+    let samples = 0; // the resource line carries live figures: make them move between ticks, like a real host
     mock.module("./src/core", () => ({ ...core, hostName: () => "worker", heartbeat: () => {}, pickTask: () => null }));
     mock.module("./src/accounts", () => ({
       ...accounts,
@@ -23,7 +24,7 @@ test("a tick that holds queued tasks but starts none journals why, once per hour
     }));
     mock.module("./src/resources", () => ({
       ...resources,
-      sample: () => ({ load1: 16, cores: 16, loadRatio: 1, cpuBusyPct: 27, memFreePct: 4, diskFreeGB: 15, diskFreePct: 2 }),
+      sample: () => ({ load1: 16 + samples++, cores: 16, loadRatio: 1, cpuBusyPct: 27, memFreePct: 4, diskFreeGB: 15, diskFreePct: 2 }),
       allowedParallel: () => allow,
       canRunHeavy: () => false,
       ensureDisk: async () => {},

@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 // hub — CLI + daemon for the agent fleet.
+import { plannerPins, relaxablePins } from "./pins";
 import { usageHeartbeat } from "./telemetry";
 import { guestCmd } from "./guest";
 import { $ } from "bun";
@@ -7,14 +8,14 @@ import { existsSync, readFileSync, unlinkSync, writeFileSync, mkdirSync } from "
 import { parseArgs } from "node:util";
 import {
   type Cfg, type HostBeat, P, ROOT, _commitPush, _pull, agentName, asText, chooseCli, claim, commitPush, guardMemory, heartbeat, hostCaps, hostName, journal,
-  list, loadConfig, locked, newTask, now, onlineHosts, pickTask, pull, readDoc, remember, writeDoc,
+  list, loadConfig, locked, newTask, now, onlineHosts, pickTask, exclusiveRunning, pull, readDoc, remember, writeDoc,
 } from "./core";
 import { amendDecision, closeDecision, IGNORE, ignoreDecision, openDecision, overrideJudge, ownerPickedMenu, recentJudgeIds, routeDecision } from "./decisions";
 import { notify, openDecisionIds, pollReplies } from "./notify";
 import { type Brief, briefFor } from "./briefing";
 import { RUN_LIMIT, STALLED, type Result, agentProcs, ask, buildPrompt, parseResult, quickAsk, runAgent, runLimits } from "./runner";
 import { maybeCompactMemory, writeRules } from "./rules";
-import { backoffMinutes, CHECKED_FALLBACK_MIN, isNoChangeRoutine, MAX_WAKES, sameWaitAgain, tooManyWakes, waitMeta } from "./waits";
+import { backoffMinutes, CHECKED_FALLBACK_MIN, HOLD_MAX_HOURS, holdForVerification, isNoChangeRoutine, MAX_WAKES, sameWaitAgain, tooManyWakes, waitMeta } from "./waits";
 import { allowedParallel, budget, canRunHeavy, ensureDisk, pressureOf, sample } from "./resources";
 import { homedir } from "node:os";
 import { basename, resolve } from "node:path";
@@ -26,6 +27,7 @@ import { checkUnrunnable, supervise } from "./supervisor";
 import { collect, LEARN_PROMPT } from "./sessions";
 import { medic } from "./medic";
 import { githubStarved } from "./github";
+import { prMergeCmd } from "./merge";
 import { sharedSecrets } from "./secrets";
 import { doctor, visual } from "./visual";
 import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, handleOwnerMessage, mediaDays, wordsToAnsweredCard, pendingInbound, pruneMedia, recentChat, setApplyOp, setCancelTask, setUpdateFleet, onSettingsSaved, startServer, status as hubStatus } from "./server";
@@ -33,8 +35,8 @@ import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, creat
 import { isWrite, runTool } from "../cloud/src/tools";
 import { cloudDeploy, startCloudBridge } from "./cloud";
 import { adoptCloudUrl, clockSkewMs, readHubToml } from "./sync";
-import { judgeAccuracy, level, needsApproval, noteStuckRoutine, proposeBatch, resolveProposals, retireUnrunnableCopy, retireUnrunnableProposed, routineParkedOnDecision, routineQueued, routinesAwaitingApproval, supersedeProposed } from "./autonomy";
-import { AGENT_CLIS, CODE, L, UPDATE_REQUEST, type UpdateState, setUpdateState, updateState, allowedClis, failoverAllowed, cliHintPatch, fleetClis, capOk, idTagFor, isAgentCli, isPrimary, isCloudDeployHost, knownHostCaps, runningRev, setApprovalGate, setIdTag } from "./core";
+import { judgeAccuracy, level, needsApproval, newerParkedCopy, newestParkedCopies, noteStuckRoutine, proposeBatch, resolveProposals, retireParkedCopy, retireUnrunnableCopy, retireUnrunnableProposed, routineParkedOnDecision, routineQueued, routinesAwaitingApproval, supersedeProposed } from "./autonomy";
+import { AGENT_CLIS, CODE, L, UPDATE_REQUEST, type UpdateState, setUpdateState, updateState, allowedClis, failoverAllowed, cliHintPatch, fleetClis, capOk, idTagFor, isAgentCli, isPrimary, isCloudDeployHost, knownHostCaps, runningRev, setApprovalGate, setIdTag, normalizeRequires, TAG_GLOSSARY } from "./core";
 import { AGY_DEFAULT_MODEL } from "./agy-output";
 import { accountEnv, accountsStatus, classify, failoverAccount, networkBlocked, pendingLoginIds, pickAccount, reportFailure, reportNetworkBlock, retryLogins, submitLoginCode } from "./accounts";
 import { channelPrompt, channels, resolveChannels, taskChannels, updateChannel } from "./channels";
@@ -346,12 +348,26 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   const depth = Number(meta.depth ?? 0) + 1;
   const maxDepth = cfg.fleet?.max_followup_depth ?? 4;
   const ownerWork = meta.origin === "owner" || /^owner/.test(meta.source ?? "") || ownerPickedMenu(meta);
-  const delegated = res.status === "delegated" && (res.followups?.length ?? 0) > 0;
+  // the owner added to the request while it ran: run again with the additions instead of reporting a stale result
+  const latest = existsSync(path) ? readDoc(path).body : body;
+  const added = latest.length > body.length && latest.startsWith(body) ? latest.slice(body.length) : "";
+  // a done owner request that spawned its own device check waits for it, then reports once, verified
+  const held = !added.includes(FOLLOW_UP) && depth <= maxDepth && holdForVerification(meta, res, followupsOf(res, 8), ownerWork);
+  const delegated = (res.status === "delegated" || held) && (res.followups?.length ?? 0) > 0;
   const children: string[] = [];
   // followups are real work topics, so they still get the result's picks even when the task itself takes none
   const chans = taskChannels(meta, res.channels) || undefined;
   const followChans = chans ?? (resolveChannels(res.channels).join(",") || undefined);
+  // a rerun of the same task (woken from waiting, requeued) re-emits the followup it already spawned: reuse the open one
+  const openKids = openFollowups(meta.id);
   for (const f of followupsOf(res, depth > maxDepth ? 0 : 8)) {
+    const twin = sameFollowup(openKids, f.agent ?? agent, asText(f.requires));
+    if (twin) {
+      writeFileSync(twin.path, readFileSync(twin.path, "utf8") + `\n\n## Re-requested by ${meta.id} (${now()})\n${f.title}\n${f.body ?? ""}\n`);
+      children.push(twin.id);
+      journal(host, `  ↳ ${twin.id} (already open, not duplicated): ${f.title}`);
+      continue;
+    }
     const id = newTask(f.title, f.body ?? "", { agent: f.agent ?? agent, priority: f.priority ?? meta.priority, repo: f.repo, requires: f.requires, host: f.host,
       source: `followup:${meta.id}`, extra: { depth: String(depth), ...((f as any).difficulty === "hard" ? { difficulty: "hard" } : {}), ...(ownerWork ? { origin: "owner" } : {}), ...(delegated ? { parent: meta.id } : {}), ...(meta.origin_channel ? { origin_channel: meta.origin_channel } : {}), ...(followChans ? { channels: resolveChannels(followChans.split(",")).join(",") } : {}) } });
     children.push(id);
@@ -359,9 +375,6 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   }
   const done = { ...meta, channels: chans, cli_used: cli, finished: now(), status: res.status, gate_override: undefined, requeue_note: undefined, stalls: undefined };
   const runNote = `\n\n## Run ${now()} · ${host} · ${cli}\n**${res.status}** — ${res.summary}\n`;
-  // the owner added to the request while it ran: run again with the additions instead of reporting a stale result
-  const latest = existsSync(path) ? readDoc(path).body : body;
-  const added = latest.length > body.length && latest.startsWith(body) ? latest.slice(body.length) : "";
   if (existsSync(path)) unlinkSync(path);
   if (added.includes(FOLLOW_UP) && !delegated) {
     writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, claimed_by: undefined }, body + runNote + added +
@@ -372,8 +385,10 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   }
 
   if (delegated && children.length) { // wait for children, then wake up to consolidate
-    writeDoc(P("tasks", "waiting", `${meta.id}.md`), { ...done, children: children.join(",") }, body + runNote);
+    writeDoc(P("tasks", "waiting", `${meta.id}.md`), { ...done, children: children.join(","), held: held ? "yes" : undefined }, body + runNote);
     journal(host, `🧩 ${meta.id} delegated to ${children.join(", ")}`);
+    // the unverified result stays visible in the channel, without a push; the verified one comes after consolidation
+    if (held) void notify(`${meta.title}\n${res.summary}\n${L("Verifying on", "验证中")}: ${children.join(", ")}`, cfg, { kind: "system", ref: meta.id, attachments: res.attachments, from: `${agentName(agent)}@${host}`, quiet: true });
   } else if (res.status === "waiting") { // parked: the slot is free until the wait is over
     const w = waitMeta(res);
     const wakes = Number(meta.wakes ?? 0);
@@ -441,6 +456,24 @@ export function recordRunLimit(meta: Record<string, string>): number {
   meta.run_limits = String(hits);
   return hits;
 }
+
+/** Followups of `parent` that are still open (spawned by an earlier run of the same task). */
+export function openFollowups(parent: string): { id: string; path: string; agent: string; requires: string }[] {
+  return ["proposed", "inbox", "active", "waiting", "blocked"].flatMap((d) => list(P("tasks", d))).flatMap((path) => {
+    const m = readDoc(path).meta;
+    return m.source === `followup:${parent}` ? [{ id: m.id ?? basename(path, ".md"), path, agent: m.agent ?? "", requires: m.requires ?? "" }] : [];
+  });
+}
+
+/** An open followup for the same agent and the same machine requirement is the same job asked again
+ * (T-13646: T-H0135/T-H0139 were one iOS check spawned by two runs of T-13564 under different titles). */
+export const sameFollowup = <T extends { agent: string; requires: string }>(open: T[], agent: string, requires: string): T | undefined => {
+  // compare the machine part as newTask stores it: aliases normalised, the repo's cli:* tags it appends ignored
+  const norm = (r: string) => normalizeRequires(r).split(",").map((c) => c.trim()).filter((c) => c && !c.startsWith("cli:")).sort().join(",");
+  // only device/host checks: two different code followups for the same agent with no requirement are not the same job
+  if (!norm(requires)) return undefined;
+  return open.find((o) => o.agent === agent && norm(o.requires) === norm(requires));
+};
 
 /** The followups this run may spawn: the array the result spec asks for, minus entries with no usable title.
  *  The model writes this JSON, so an entry can be a bare string, `null`, or a body with no title at all — spawning it
@@ -536,21 +569,21 @@ export function reapStale(cfg: Cfg, host: string, ownOnly = false) {
 }
 
 /** Tasks whose hard requirements no online host satisfies: note once, never block the queue.
- *  A pin to one machine (host:X) is a preference once X has been offline for a while: if an online host meets
- *  every other requirement (os, cli…), the pin becomes `prefer` so the task moves to another machine. */
+ *  A pin the planner added (host:X, listed in `soft_pins`) is a preference once X has been offline for a while: if an
+ *  online host meets every other requirement, it becomes `prefer`. A pin the task was created with stays (src/pins.ts). */
 function noteUnservable(cfg: Cfg, host: string) {
   const hosts = onlineHosts(cfg);
   const graceMs = (cfg.fleet?.host_pin_wait_minutes ?? 20) * 60_000;
   for (const p of list(P("tasks", "inbox"), /^T-.*\.md$/)) {
     const { meta, body } = readDoc(p);
     const reqs = (meta.requires ?? "").split(",").map((x) => x.trim()).filter(Boolean);
-    const pins = reqs.filter((r) => r.startsWith("host:"));
+    const pins = relaxablePins(meta);
     if (!pins.length || hosts.some((h) => reqs.every((r) => capOk(r, h.caps)))) continue;
-    const rest = reqs.filter((r) => !r.startsWith("host:"));
+    const rest = reqs.filter((r) => !pins.includes(r));
     const since = Date.parse(meta.parked ?? meta.created ?? "") || Date.now();
     if (Date.now() - since < graceMs || !hosts.some((h) => rest.every((r) => capOk(r, h.caps)))) continue;
     const prefer = [...new Set([...(meta.prefer ?? "").split(","), ...pins].map((x) => x.trim()).filter(Boolean))].join(",");
-    writeDoc(p, { ...meta, requires: rest.join(",") || undefined, prefer, parked: undefined }, body);
+    writeDoc(p, { ...meta, requires: rest.join(",") || undefined, prefer, soft_pins: undefined, parked: undefined }, body);
     journal(host, L(`🔀 ${meta.id} ${pins.join("+")} offline for over ${Math.round(graceMs / 60_000)} minutes, moved to another online machine`, `🔀 ${meta.id} ${pins.join("+")} 离线超过 ${Math.round(graceMs / 60_000)} 分钟，改由其他在线机器执行`));
   }
   for (const p of list(P("tasks", "inbox"), /^T-.*\.md$/)) {
@@ -684,6 +717,7 @@ const GH_HEAVY = new Set(["dispatcher", "reviewer", "ops-watcher", "oss-triage",
 
 /** Parent tasks waiting on delegated children: when every child is finished, requeue the parent to consolidate. */
 function wakeParents(host: string, ready = new Set<string>()) {
+  let newest: ReturnType<typeof newestParkedCopies> | undefined;
   for (const p of list(P("tasks", "waiting"), /^T-.*\.md$/)) {
     const { meta, body } = readDoc(p);
     if (meta.wait_kind === "human" && !meta.wake_at) { // waits on a person: only an event wakes it, never the clock
@@ -696,6 +730,15 @@ function wakeParents(host: string, ready = new Set<string>()) {
       if (!ready.has(meta.id) && meta.wait_check && meta.wait_kind !== "human") {
         const fallback = (Date.parse(meta.parked_at || meta.waiting_since || "") || 0) + CHECKED_FALLBACK_MIN * 60_000;
         if (fallback > Date.now()) { writeDoc(p, { ...meta, wake_at: new Date(fallback).toISOString() }, body); continue; }
+      }
+      // copies of one routine parked on the same thing would all repeat the same pass: only the newest wakes
+      const newer = newerParkedCopy(meta, newest ??= newestParkedCopies());
+      if (newer) {
+        // the older copy may be the one whose check just changed: the newer one inherits that, or a human wait never wakes
+        if (ready.has(meta.id)) { ready.add(newer); markWaitsReady(new Set([newer])); }
+        retireParkedCopy(p, newer);
+        journal(host, L(`⏰ ${meta.id} retired: ${newer} waits on the same ${meta.waiting_on}`, `⏰ ${meta.id} 已退役：${newer} 在等同一件事 ${meta.waiting_on}`));
+        continue;
       }
       // Only wakes without progress count toward parking it as blocked; a changed wait_check is progress.
       const wakes = Number(meta.wakes ?? 0) + (ready.has(meta.id) ? 0 : 1);
@@ -715,14 +758,17 @@ function wakeParents(host: string, ready = new Set<string>()) {
     }
     const kids = (meta.children ?? "").split(",").filter(Boolean);
     const where = (id: string) => ["done", "failed", "rejected"].find((f) => existsSync(P("tasks", f, `${id}.md`)));
-    if (!kids.every(where)) continue;
+    // a held result reports anyway once its device check has waited too long (no host with that capability came online)
+    const overdue = meta.held === "yes" && Date.now() - (Date.parse(meta.finished ?? "") || Date.now()) > HOLD_MAX_HOURS * 3600_000;
+    if (!kids.every(where) && !overdue) continue;
     const results = kids.map((id) => {
-      const f = where(id)!;
+      const f = where(id);
+      if (!f) return `### ${id} — ${L(`not run yet after ${HOLD_MAX_HOURS} hours: report this check as still open`, `${HOLD_MAX_HOURS} 小时仍未运行：按尚未验证报告`)}`;
       const k = readDoc(P("tasks", f, `${id}.md`));
       const last = k.body.split("## Run ").pop() ?? "";
       return `### ${id} [${k.meta.agent}] ${k.meta.title} — ${f}\n${last.slice(-1500)}`;
     }).join("\n\n");
-    writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, children: undefined, status: undefined, claimed_by: undefined, consolidating: "yes", priority: "high" },
+    writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, children: undefined, held: undefined, status: undefined, claimed_by: undefined, consolidating: "yes", priority: "high" },
       `${body}\n\n## Results from delegated subtasks\n${results}\n\nConsolidate these into the final outcome for the owner: return "done" with a crisp result summary (+attachments), or "needs_decision" with options if the owner must choose. Do not delegate again unless something essential is missing.\n`);
     unlinkSync(p);
     journal(host, `🧩 ${meta.id} subtasks finished → consolidating`);
@@ -955,8 +1001,10 @@ export async function tick(cfg: Cfg, background = false) {
     if (running >= max) { stall = `${L("resources", "资源")}: ${running} running, ${max} allowed (mem free ${s.memFreePct}%, disk ${s.diskFreeGB}GB, load ${s.load1}/${s.cores})`; break; }
     if (!pickAccount(cfg, [...AGENT_CLIS].filter((c) => Bun.which(c)))) { stall = L("no usable AI account", "没有可用的 AI 账户"); break; }
     if ((await githubStarved(cfg)).starved && list(P("tasks", "inbox"), /^T-.*\.md$/).every((p) => GH_HEAVY.has(readDoc(p).meta.agent))) { stall = L("GitHub quota too low for these agents", "GitHub 配额过低，跑不了这些 agent"); break; }
-    const t = pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running));
-    if (!t) { stall = L("no queued task this host can run now", "队列里没有本机现在能跑的任务"); break; }
+    const excl = running > 0 ? exclusiveRunning(host, runningIds) : null;
+    if (excl) { stall = L(`exclusive task ${excl} running`, `独占任务 ${excl} 运行中`); break; }
+    const t = pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running);
+    if (!t) { stall = running > 0 ? L("no queued task this host can run now (an exclusive task may be waiting for this host to drain)", "队列里没有本机现在能跑的任务（可能有独占任务在等本机空闲）") : L("no queued task this host can run now", "队列里没有本机现在能跑的任务"); break; }
     const active = await claim(t, host);
     if (!active) { if (tried.has(t)) { stall = L(`could not claim ${t}`, `无法领取 ${t}`); break; } tried.add(t); continue; } // e.g. offline: don't spin on the same task
     running++;
@@ -973,13 +1021,21 @@ export async function tick(cfg: Cfg, background = false) {
   if (!background) await Promise.all(jobs);
 }
 
+/** The gate a stall belongs to, with live figures blanked. The resource line embeds mem/disk/load, which change every
+ *  tick, so comparing the full text throttled nothing: on 2026-12-02/03 a disk below the hard floor wrote 630 of 832
+ *  journal lines as the same "none started" line. Pure, so it is testable. */
+export function stallKey(stall: string): string {
+  return stall.replace(/[-+]?\d+(?:\.\d+)?/g, "#");
+}
+
 /** Journal a tick that started nothing while tasks wait, at most once an hour per reason (T-2406). */
 let lastStall = "", lastStallAt = 0;
 function noteStall(host: string, stall: string, queued: number) {
   if (!stall || !queued) return;
   const now = Date.now();
-  if (stall === lastStall && now - lastStallAt < 3_600_000) return;
-  lastStall = stall; lastStallAt = now;
+  const key = stallKey(stall);
+  if (key === lastStall && now - lastStallAt < 3_600_000) return;
+  lastStall = key; lastStallAt = now;
   journal(host, L(`⏸ ${queued} task(s) queued, none started: ${stall}`, `⏸ ${queued} 个任务在排队，一个都没启动：${stall}`));
 }
 
@@ -1014,8 +1070,10 @@ async function planNow(cfg: Cfg, host: string) {
   const r = await quickAsk(`You place tasks for an AI agent fleet running on several machines.
 For each task decide:
 - channels: zero to three slugs from the channel goals below, or {"name":"...","goal":"..."} for a new work topic.
-- requires: host capabilities it truly needs, comma-separated, from the hosts' caps below (e.g. "os:macos" for iOS/macOS builds,
-  simulators or screenshots; "os:windows"; "" when any host will do). Only require what the work cannot be done without.
+- requires: host capabilities it truly needs, comma-separated, from the hosts' caps below (e.g. "os:macos" for macOS builds
+  or screenshots; "ios" for iOS simulators; "android" for an Android emulator; "os:windows|windows-vm" for Windows; "a|b" = either;
+  "" when any host will do). Only require what the work cannot be done without, and only words some host below has.
+  Tags: ${Object.entries(TAG_GLOSSARY).map(([k, d]) => `${k} = ${d}`).join("; ")}.
 - cli: "claude" or "agy" for engineering, debugging, design, UI or judgement; "codex" for routine triage, monitoring, reports, first-pass reviews.
   A suggestion only — never pick against an agent's fixed CLI below. Installed in this fleet: ${clis.join(", ") || "(unknown)"}; never suggest another.
 - difficulty: "hard" or "normal".
@@ -1037,12 +1095,13 @@ Reply with exactly one fenced json block: {"<task id>": {"requires": "", "cli": 
     for (const t of todo) {
       const v = r[t.meta.id];
       if (!v || !existsSync(t.p)) continue;
-      const req = [...new Set([...(t.meta.requires ?? "").split(","), ...String(v.requires ?? "").split(",")].map((x) => x.trim()).filter(Boolean))].join(",");
+      const req = normalizeRequires([t.meta.requires ?? "", String(v.requires ?? "")].join(","));
       const pinned = t.meta.cli && t.meta.cli !== "auto";
       const per = fixed.get(t.meta.agent || "lead");
       const hint = isAgentCli(v.cli) ? v.cli : "";
       const channelSlugs = taskChannels(t.meta, v.channels);
-      writeDoc(t.p, { ...readDoc(t.p).meta, channels: channelSlugs, requires: req,
+      const soft = plannerPins(t.meta.requires, req);
+      writeDoc(t.p, { ...readDoc(t.p).meta, channels: channelSlugs, requires: req, ...(soft.length ? { soft_pins: soft.join(",") } : {}),
         ...cliHintPatch(t.meta, per, v.cli, clis),
         ...(v.difficulty === "hard" ? { difficulty: "hard" } : {}), planned: now() }, t.body);
       // what will actually run — plus the planner's raw answer when the owner's policy overruled it, so it stays traceable
@@ -1416,13 +1475,15 @@ const HELP = `Noop — your own AI team
 
   noop tasks                  the work queue, routines waiting for approval and open decisions
   noop tick                   one cycle: pull → routines → replies → judge → run tasks → push
-  noop add "title" [-b body] [-a agent] [-r os:linux (hard)] [--prefer os:macos (soft)] [-w heavy] [--host name] [--repo ~/work/x] [-p high] [--cli claude|codex|agy]
+  noop add "title" [-b body] [-a agent] [-r os:linux (hard)] [--prefer os:macos (soft)] [-w heavy|exclusive] [--host name] [--repo ~/work/x] [-p high] [--cli claude|codex|agy]
+  (-w exclusive: benchmarks; starts only on an idle host and nothing else starts there while it runs)
   noop decide D-0001 "A"      answer a decision from the terminal
   noop learn [--full] [--dry]  learn the CEO from local Claude/Codex sessions (digest stays local; principles go to memory)
   noop metrics [days]         per-agent success, judge vs owner decisions (feeds self-evolution)
   noop usage                  weekly usage report (also posted every Monday by the built-in routine)
   noop agents                 list fleet members
   noop workspaces             where task worktrees live (~/.noop/work) and any left outside it, e.g. next to your repos (lists only)
+  noop pr merge <PR url> [--dry-run]  merge a green PR in a repo listed in [gates] agent_merge (gh pr merge stays denied to agents)
   noop notify "text"          test Slack/Discord
   noop security [--json]      check this Noop deployment (2FA, sessions, OAuth clients, allow-lists) and this machine's Noop setup
   noop 2fa setup              bind (or re-bind) the authenticator app every sign-in requires; noop 2fa confirm <code> · noop 2fa status
@@ -1587,6 +1648,12 @@ async function main() {
       }
       if (rest[0] !== "reply" || !v.channel || !v.thread || !v.text) { console.error("usage: noop slack thread --channel <c> --thread <ts>\n       noop slack reply --channel <c> --thread <ts> --text <reply> (--kind fact|precedent --evidence <link> | --decision <D-id>)"); process.exitCode = 2; return; }
       try { console.log(await replyCmd(cfg, v as any, hostName(cfg))); } catch (e) { console.error(String((e as Error).message ?? e)); process.exitCode = 1; }
+      return;
+    }
+    case "pr": { // noop pr merge <url | owner/repo#N | N -R owner/repo> [--method squash|merge|rebase] [--dry-run]
+      const { values: v, positionals } = parseArgs({ args: rest.slice(1), allowPositionals: true, options: { repo: { type: "string", short: "R" }, method: { type: "string" }, "dry-run": { type: "boolean" } } });
+      if (rest[0] !== "merge" || !positionals[0]) { console.error("usage: noop pr merge <PR url | owner/repo#N | N -R owner/repo> [--method squash|merge|rebase] [--dry-run]"); process.exitCode = 2; return; }
+      try { console.log(await prMergeCmd(cfg, positionals[0], { repo: v.repo, method: v.method, dryRun: v["dry-run"] })); } catch (e) { console.error(String((e as Error).message ?? e)); process.exitCode = 1; }
       return;
     }
     case "notify": return void console.log(await notify(rest.join(" "), cfg));

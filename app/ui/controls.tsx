@@ -125,7 +125,8 @@ export function Button(props: {
       onMouseLeave={() => over.set(false)}
       hoverStyle={hover()}
       activeStyle={idle() || props.checked ? undefined : { ...press(), transform: [{ scale: give.control }] }}
-      focusStyle={focusRing()}
+      // a primary button's fill is the ring's own tone, so its focus shows as the halo
+      focusStyle={focusRing(0, variant() === "primary" && !props.checked)}
       style={{
         minHeight: m().height,
         maxWidth: "100%",
@@ -398,8 +399,8 @@ export function Switch(props: { checked: boolean; onChange: (checked: boolean) =
       hoverStyle={{ opacity: 0.88 }}
       activeStyle={{ opacity: 0.75 }}
       disabledStyle={{ opacity: DISABLED }}
-      // The ring lies around the track, inside the room to press.
-      focusStyle={focusRing(-SWITCH_SLOP)}
+      // The ring lies around the track, inside the room to press; a switch has no edge to tint, so the halo is the ring.
+      focusStyle={focusRing(-SWITCH_SLOP, true)}
       style={{ margin: -SWITCH_SLOP, padding: SWITCH_SLOP, borderRadius: height / 2 + SWITCH_SLOP, cursor: "default" }}
       trackStyle={{
         width,

@@ -65,7 +65,8 @@ beforeAll(async () => {
   process.env.NOOP_SLACK_USER_TOKEN = "xoxp-test";
   mkdirSync(P("journal"), { recursive: true });
   writeFileSync(P("settings.json"), JSON.stringify({ slack: { enabled: true, channels: ["C1"], daily_limit: 5 } }));
-  stop = superviseSlack("test-host", async (fn) => fn(), 200);
+  // a minute tick, as in the daemon: messages must still reach the task within seconds (T-12884)
+  stop = superviseSlack("test-host", async (fn) => fn(), 60_000);
 });
 
 afterAll(() => {

@@ -59,7 +59,27 @@ export function accounts(cfg: Cfg, cli: string): Account[] {
 
 /** Every account this machine has for a CLI, whatever the owner pinned. */
 export function allAccounts(cfg: Cfg, cli: string): Account[] {
-  return [...baseAccounts(cfg, cli), ...(cli === "claude" ? namedAccounts() : [])];
+  return cli === "claude" ? byPriority([...baseAccounts(cfg, cli), ...namedAccounts()], cfg) : byPriority(baseAccounts(cfg, cli), cfg);
+}
+
+/** The owner's per-account settings (settings.json `claude_accounts`, keyed by account name: "default" is the
+ *  subscription login, "api" the API key, a named account its lowercase name; Codex accounts as "codex.<name>"):
+ *  a display label and a priority. */
+export type AccountPref = { label?: string; priority?: number };
+export function accountPrefs(cfg: Cfg): Record<string, AccountPref> {
+  const t = cfg.claude_accounts;
+  return t && typeof t === "object" && !Array.isArray(t) ? t : {};
+}
+/** The settings key of an account's label and priority. */
+export const prefKey = (a: Pick<Account, "cli" | "name">) => (a.cli === "claude" ? a.name : `${a.cli}.${a.name}`);
+/** Use order: the owner's priority first (higher first, default 0), then subscriptions before API keys so paid
+ *  credits wait until every subscription is spent, then the configured order. Every pick walks this order, so a
+ *  higher account is used again as soon as its limit resets. */
+export function byPriority(list: Account[], cfg: Cfg): Account[] {
+  const prefs = accountPrefs(cfg);
+  const prio = (a: Account) => { const p = Number(prefs[prefKey(a)]?.priority); return Number.isFinite(p) ? p : 0; };
+  const api = (a: Account) => (a.auth === "api" || (a.auth === undefined && usesGateway(a)) ? 1 : 0);
+  return list.map((a, i) => ({ a, i })).sort((x, y) => prio(y.a) - prio(x.a) || api(x.a) - api(y.a) || x.i - y.i).map((x) => x.a);
 }
 
 /** Named Claude accounts the owner added in Settings → Keys, shared by every machine:
@@ -664,7 +684,7 @@ export function accountIdentity(a: Account, shared: Record<string, string> = cac
   return undefined;
 }
 
-export type AccountInfo = { cli: string; name: string; auth: "oauth" | "api"; mode: AuthMode; identity?: string; active?: boolean;
+export type AccountInfo = { cli: string; name: string; label?: string; priority?: number; auth: "oauth" | "api"; mode: AuthMode; identity?: string; active?: boolean;
   state: "ok" | "cooldown" | "login"; until?: string; model?: string };
 
 /** Structured account states for this machine (its heartbeat → the app's machine page): every account, which
@@ -678,7 +698,8 @@ export function accountsInfo(cfg: Cfg): AccountInfo[] {
     return allAccounts(cfg, c).map((a): AccountInfo => {
       const st = s.accounts[key(a)] ?? {};
       const cool = !!st.cooldown_until && Date.parse(st.cooldown_until) > Date.now();
-      return { cli: a.cli, name: a.name, auth: a.auth ?? (usesGateway(a) ? "api" : "oauth"), mode, identity: accountIdentity(a),
+      const pref = accountPrefs(cfg)[prefKey(a)];
+      return { cli: a.cli, name: a.name, label: pref?.label || undefined, priority: pref?.priority, auth: a.auth ?? (usesGateway(a) ? "api" : "oauth"), mode, identity: accountIdentity(a),
         active: !!using && key(using) === key(a), state: st.needs_login ? "login" : cool ? "cooldown" : "ok", until: cool ? st.cooldown_until : undefined };
     });
   });

@@ -214,3 +214,12 @@ test("a fresh menu card closes the older unanswered one and parks its idle task"
   expect(existsSync(core.P("tasks", "blocked", "T-0401.md"))).toBe(false);
   expect(core.readDoc(core.P("tasks", "rejected", "T-0401.md")).meta.approval).toBe("superseded:T-0402");
 });
+
+import { chosenOptions } from "../src/decisions";
+test("chosenOptions quotes the picked option text (D-1180)", () => {
+  const opts = "A: 不接受，回复作者在应用侧实现 — 不新增公开 API | B: 接受这个 API — 长期兼容 | C: 只接受部分平台";
+  expect(chosenOptions(opts, "A")).toContain("> A: 不接受");
+  expect(chosenOptions(opts, "A")).not.toContain("B: 接受");
+  expect(chosenOptions(opts, "随便改改")).toBe("");
+  expect(chosenOptions("1: x | 2: y | 3: z", "1,3")).toContain("> 3: z");
+});

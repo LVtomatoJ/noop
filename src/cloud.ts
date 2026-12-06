@@ -15,6 +15,7 @@ import { writeHubToml } from "./sync";
 import { build as telemetryBuild, telemetryEnabled } from "./telemetry";
 import { ensureWebClient } from "./webclient";
 import { checkSlack, slackStatus } from "./slack";
+import { dismissVerify, insights } from "./insights";
 import { type Event, MEDIA, appendEvent, applyOp, handleOwnerMessage, saveSettings, setMirror, settingsView, status, cancelTask, setHostAuth, updateFleet } from "./server";
 
 const base = (cfg: Cfg) => String(cfg.cloud?.url ?? "").replace(/\/$/, "");
@@ -89,7 +90,8 @@ export function startCloudBridge(cfg: Cfg) {
     const shape = JSON.stringify({ ...s, active: s.active.map(({ activity: _, ...t }) => t) });
     const due = shape !== lastShape || (watchers > 0 && st !== lastStatus && Date.now() - lastPush > 60_000) || force;
     if (!due) return;
-    const r = await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ status: s, settings: settingsView() }) });
+    // insights only on the forced ~15 min push: they move slowly and the Worker has a write budget
+    const r = await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ status: s, settings: settingsView(), ...(force ? { insights: insights() } : {}) }) });
     if (r) { lastStatus = st; lastShape = shape; lastPush = Date.now(); if (typeof r.watchers === "number") watchers = r.watchers; }
   };
   // housekeeping every few seconds: mirror events up, push the dashboard (both cost nothing when nothing changed)
@@ -130,6 +132,8 @@ export function startCloudBridge(cfg: Cfg) {
       await setHostAuth(it.host, it.cli, it.mode);
     } else if (it.type === "brief" && typeof it.agent === "string") {
       await locked(async () => { briefFeedback(it.agent, it.useful === true); await _commitPush(`briefing feedback ${it.agent}`); });
+    } else if (it.type === "dismiss_verify" && Array.isArray(it.ids)) {
+      await locked(async () => { const d = dismissVerify(it.ids.map(String)); if (d.length) await _commitPush(`verified by owner ${d.join(" ")}`); });
     } else if (it.type === "update") {
       await updateFleet();
     } else if (it.type === "slack_check") { // Settings → Slack → Check: the result rides on the Slack status, pushed when it changes

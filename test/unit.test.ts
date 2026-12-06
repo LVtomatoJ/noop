@@ -565,17 +565,14 @@ test("an empty completion (no text, no tool call, exit 0) is retried once instea
 }, 20_000);
 
 test("a run that never reached the API is retried once instead of failing the task", async () => {
-  // A DNS or connection blip makes the CLI exit non-zero after burning no tokens and touching nothing; without a
-  // rerun one blip ends every task running at that moment with no result and wakes the medic.
+  // Workspace routing discovery can fail before the CLI reaches the API, also burning no tokens or touching anything.
   const dir = mkdtempSync(`${tmpdir()}/noop-unreachable-`);
   const mark = `${dir}/ran`;
-  const down = JSON.stringify({ type: "result", is_error: true, api_error: "connection_failed",
-    result: "API Error: Can't reach the API server \u2014 check your internet or DNS (ENOTFOUND)" });
   const block = JSON.stringify({ type: "result", result: '```json\n{"status":"done","summary":"second try"}\n```' });
-  // first spawn: the connection failure and exit 1; second one: the normal result (a marker file carries the state)
+  // first spawn: the routing error on stderr and exit 1; second one: the normal result (a marker file carries the state)
   const script = `const fs = require("node:fs");`
     + `if (fs.existsSync(${JSON.stringify(mark)})) process.stdout.write(${JSON.stringify(`${block}\n`)});`
-    + `else { fs.writeFileSync(${JSON.stringify(mark)}, ""); process.stdout.write(${JSON.stringify(`${down}\n`)}); process.exit(1); }`;
+    + `else { fs.writeFileSync(${JSON.stringify(mark)}, ""); process.stderr.write("Falling back from WebSockets to HTTPS transport. workspace routing discovery failed\\n"); process.exit(1); }`;
   const cfg = { clis: { fake: { command: [process.execPath, "-e", script, "stream-json"] } } } as unknown as Cfg;
   const log = `${dir}/run.log`;
   try {
@@ -889,7 +886,7 @@ test("a followup whose requires is a list or another non-string cannot abort the
   // an agent told "leave requires empty" sent `"requires": []`; `.split` on an array killed the worker three times
   // (each time after a long run, so the whole run was requeued)
   expect(read(newTask("empty list", "", { requires: [] as any })).requires).toBe("");
-  expect(read(newTask("listed", "", { requires: ["os:windows", " cli:claude "] as any })).requires).toBe("os:windows,cli:claude");
+  expect(read(newTask("listed", "", { requires: ["os:macos", " cli:claude "] as any })).requires).toBe("os:macos,cli:claude");
   expect(read(newTask("string still works", "", { requires: "os:macos, host:Mac" })).requires).toBe("os:macos,host:Mac");
   // the other string-typed fields come from the same untrusted JSON
   const odd = read(newTask("odd fields", "", { requires: 7 as any, repo: [] as any, agent: 3 as any, host: ["a"] as any, priority: { p: 1 } as any }));
@@ -1055,6 +1052,31 @@ test("a long paste uploads as Markdown; other text types stay refused", async ()
   const { uploadProblem } = await import("../cloud/src/uploads");
   expect(uploadProblem("text/markdown", 10)).toBeNull();
   expect(uploadProblem("text/html", 10)?.status).toBe(415);
+});
+
+test("pickTask: an exclusive task starts only on an idle host and, as the top candidate, drains a busy one", async () => {
+  const { pickTask, exclusiveRunning, writeDoc, P, hostName } = await import("../src/core");
+  const cfg = { clis: { default: ["claude", "codex"] } } as any;
+  const at = new Date(Date.now() - 3600_000).toISOString();
+  writeDoc(P("tasks", "inbox", "T-9041.md"), { id: "T-9041", title: "benchmark", agent: "lead", weight: "exclusive", priority: "urgent", planned: at, created: at }, "x");
+  writeDoc(P("tasks", "inbox", "T-9042.md"), { id: "T-9042", title: "other work", agent: "lead", priority: "urgent", planned: at, created: at }, "y");
+  try {
+    if (!Bun.which("claude") && !Bun.which("codex")) return; // no AI CLI here: nothing is pickable
+    expect(pickTask(cfg, 0, true, 0)).toContain("T-9041"); // idle host: the exclusive task starts
+    expect(pickTask(cfg, 0, true, 1)).toBeNull(); // busy host: it waits, and nothing else jumps ahead of it here
+    writeDoc(P("tasks", "inbox", "T-9041.md"), { id: "T-9041", title: "benchmark", agent: "lead", weight: "exclusive", priority: "low", planned: at, created: at }, "x");
+    expect(pickTask(cfg, 0, true, 1)).toContain("T-9042"); // a lower-ranked exclusive task does not hold the queue
+  } finally {
+    rmSync(P("tasks", "inbox", "T-9041.md"), { force: true });
+    rmSync(P("tasks", "inbox", "T-9042.md"), { force: true });
+  }
+  const me = hostName(cfg);
+  writeDoc(P("tasks", "active", "T-9043.md"), { id: "T-9043", title: "benchmark", agent: "lead", weight: "exclusive", claimed_by: me }, "z");
+  try {
+    expect(exclusiveRunning(me)).toBe("T-9043");
+    expect(exclusiveRunning(me, new Set(["T-1"]))).toBeNull(); // only tasks this daemon is running count
+    expect(exclusiveRunning("another-host")).toBeNull();
+  } finally { rmSync(P("tasks", "active", "T-9043.md"), { force: true }); }
 });
 
 test("pickTask: a higher-priority online machine with room takes the task first; a saturated one or a long wait does not hold it", async () => {

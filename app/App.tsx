@@ -72,6 +72,7 @@ import { type Channel, channelDigest, sortChannels } from "./channels";
 import { briefItems, briefLabel, briefStart, briefUnread } from "./briefing";
 import { isRead, markRead, unreadEvents, toggleMessageRead, type MessageReadState as ReadState } from "./read";
 import { keepMainWindow, setupTray, type TrayChat } from "./tray";
+import { setupAppMenu, type MenuChat } from "./app-menu";
 import { createTimelineWindow } from "./timeline";
 import { ShellUpdate } from "./shell-update";
 import { CHECK_EVERY_MS, createUpdates, shellLine, type ShellInfo, type UpdateState } from "./update";
@@ -131,6 +132,7 @@ import {
   font,
   leading,
   Segmented,
+  tileColors,
 } from "./ui";
 import {
   answeredIds,
@@ -166,6 +168,7 @@ import {
   type Status,
   TAGS,
   timeOf,
+  dateTimeOf,
   waiting,
   wsUrl,
   autonomyLabel,
@@ -533,14 +536,19 @@ const surfaceEdge = () => colors.line;
  * its edge.
  */
 const paneGlass = (): ViewStyle => {
-  const rim = alpha(colors.text, isDark() ? 0.07 : 0.04);
+  const glass = platform.os === "macos";
+  // Without glass the card needs a firmer rim to read as raised over the window's base; its shadow stays a faint
+  // contact line, as a wide dark drop shadow reads as a heavy smudge around the card.
+  const rim = alpha(colors.text, glass ? (isDark() ? 0.07 : 0.04) : (isDark() ? 0.12 : 0.08));
   return {
     marginTop: sidebarInset, marginRight: sidebarInset, marginBottom: sidebarInset,
     borderRadius: 12, borderTopLeftRadius: 12, borderBottomLeftRadius: 12, borderTopRightRadius: 12, borderBottomRightRadius: 12,
     borderWidth: 1, borderLeftWidth: 1, borderColor: rim, borderLeftColor: rim,
-    backgroundColor: "transparent",
-    glassEffect: "regular",
-    boxShadow: undefined,
+    // Windows and Linux draw no glass: the card is the app's background on the window's sidebar color
+    ...(glass ? { backgroundColor: "transparent", glassEffect: "regular" } : { backgroundColor: colors.background }),
+    boxShadow: glass ? undefined : isDark()
+      ? "0 1px 3px rgba(0, 0, 0, 0.2)"
+      : "0 1px 3px rgba(0, 0, 0, 0.05)",
   };
 };
 /** The report reader's width when it first opens. */
@@ -796,15 +804,50 @@ function Media(props: { hub: Hub; path: string; /** Every attachment of its mess
   const compact = (props.siblings ?? []).filter((path) => isImage(path) || isVideo(path)).length > 1;
   const tile = { width: 144, height: 108 };
   if (isDoc(props.path)) return <DocAttachment src={src} name={attachmentName(props.path)} />;
-  if (isVideo(props.path)) return <Video src={src} controls paused style={{ ...frame, borderWidth: 1, borderColor: colors.border, ...(compact ? tile : { width: "100%" as const, maxWidth: 480, aspectRatio: 16 / 9 }) }} />;
   // a log, a patch, a pptx: the image decoder can only fail on it, which reads as an expired image
-  if (!isImage(props.path)) return <FileAttachment src={src} name={attachmentName(props.path)} />;
-  // a thumbnail that keeps the timeline readable; press it to see the full image
+  if (!isImage(props.path) && !isVideo(props.path)) return <FileAttachment src={src} name={attachmentName(props.path)} />;
+  // a thumbnail that keeps the timeline readable; press it to see the full image or play the video full size
   const THUMB = 240;
   const size = () => compact ? tile : (ratio() >= 1 ? { width: THUMB, height: THUMB / ratio() } : { width: THUMB * ratio(), height: THUMB });
+  // the message's images and videos, which the zoomed view pages through in a loop
+  const media = () => (props.siblings ?? [props.path]).filter((p) => isImage(p) || isVideo(p));
+  const viewer = (
+    <Dialog
+      open={zoomed()}
+      animation="fade"
+      onOpenChange={({ open }) => !open && zoomed.set(false)}
+      backdropClass="bg-scrim"
+      style={{ flex: 1, padding: 24, pointerEvents: "box-none" }}
+    >
+      {/* laid out afresh at each opening: a pager kept from an earlier, smaller window sat off-center */}
+      <If when={zoomed()}>
+        <ImagePager urls={media().map((p) => mediaUrl(props.hub.cfg.url, props.hub.cfg.token, p))} start={() => Math.max(0, media().indexOf(props.path))} shown={zoomed} onClose={() => zoomed.set(false)} />
+      </If>
+    </Dialog>
+  );
+  if (isVideo(props.path)) {
+    // the first frame as a still with a play badge: a video plays in the zoomed viewer, never at thumbnail size
+    return (
+      <>
+        <View testID="video-thumb" role="button" accessibilityLabel={L("Play video", "播放视频")} onPress={() => zoomed.set(true)} style={{ cursor: "pointer" }}>
+          <Video
+            src={src}
+            paused
+            muted
+            onLoad={({ size }) => size.width && size.height && ratio.set(size.width / size.height)}
+            style={{ ...frame, ...size(), objectFit: "cover", backgroundColor: "#000000", pointerEvents: "none" }}
+          />
+          <View style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, alignItems: "center", justifyContent: "center", pointerEvents: "none" }}>
+            <View style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: alpha("#000000", 0.55) }}>
+              <Icon name="play" size={20} tint="#ffffff" />
+            </View>
+          </View>
+        </View>
+        {viewer}
+      </>
+    );
+  }
   const gone = signal(false); // past the media retention (or otherwise unavailable)
-  // the message's images, which the zoomed view pages through in a loop
-  const images = () => (props.siblings ?? [props.path]).filter(isImage);
   return (
     <If
       when={!gone()}
@@ -831,15 +874,7 @@ function Media(props: { hub: Hub; path: string; /** Every attachment of its mess
       >
         <MenuPanel><MenuRow testID="copy-image" icon="copy" label={L("Copy image", "复制图片")} onSelect={() => void copyImage(src)} /></MenuPanel>
       </ContextMenu>
-      <Dialog
-        open={zoomed()}
-        animation="fade"
-        onOpenChange={({ open }) => !open && zoomed.set(false)}
-        backdropClass="bg-scrim"
-        style={{ flex: 1, padding: 24, pointerEvents: "box-none" }}
-      >
-        <ImagePager urls={images().map((p) => mediaUrl(props.hub.cfg.url, props.hub.cfg.token, p))} start={() => Math.max(0, images().indexOf(props.path))} onClose={() => zoomed.set(false)} />
-      </Dialog>
+      {viewer}
     </If>
   );
 }
@@ -849,7 +884,6 @@ function Media(props: { hub: Hub; path: string; /** Every attachment of its mess
  * itself, instead of handing it to the image decoder and reporting the load as an expired image.
  */
 function FileAttachment(props: { src: string; name: string }) {
-  const ext = () => (props.name.match(/\.(\w{1,5})$/)?.[1] ?? "FILE").toUpperCase();
   return (
     <View
       testID="file-attachment"
@@ -858,15 +892,11 @@ function FileAttachment(props: { src: string; name: string }) {
       onPress={() => void openUrl(props.src).catch(() => {})}
       hoverStyle={hovered()}
       style={{
-        flexDirection: "row", alignItems: "center", gap: 10, width: 344, maxWidth: "100%", padding: 12,
-        borderRadius: radius.inset, borderCurve: "continuous", borderWidth: 1, cursor: "pointer",
-        borderColor: colors.border, backgroundColor: colors.background,
+        flexDirection: "row", alignItems: "center", gap: 10, width: 480, maxWidth: "100%", paddingVertical: 8, paddingHorizontal: 10,
+        borderRadius: radius.inset, borderCurve: "continuous", cursor: "pointer", backgroundColor: alpha(colors.text, 0.04),
       }}
     >
-      <View style={{ width: 40, height: 44, flexShrink: 0, borderRadius: 8, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface, alignItems: "center", justifyContent: "center", gap: 3 }}>
-        <Icon name="document" size={18} tint={colors.muted} />
-        <Text style={{ fontFamily: MONO, fontSize: 8, fontWeight: "600", letterSpacing: 0.5, color: colors.faint }}>{ext()}</Text>
-      </View>
+      <Icon name="document" size={18} tint={colors.muted} />
       <Text style={{ flex: 1, minWidth: 0, fontSize: 14, lineHeight: 19, fontWeight: "600", color: colors.text, numberOfLines: 2 }}>{props.name}</Text>
       <Icon name="download" size={14} tint={colors.faint} />
     </View>
@@ -877,7 +907,19 @@ function FileAttachment(props: { src: string; name: string }) {
  * A message's attachments on one line: a single one as is; several in NSH's `Carousel`, a row that scrolls (touchpad,
  * swipe) and pages with the side arrows on hover instead of wrapping onto more lines and stretching the timeline.
  */
-function MediaRow(props: { hub: Hub; paths: string[]; gap: number }) {
+function MediaRow(props: { hub: Hub; paths: string[]; gap: number; align?: "flex-start" | "flex-end" }) {
+  // images and videos page in one row; files and reports never join it: each gets its own line, as wide as the column allows
+  const media = props.paths.filter((p) => isImage(p) || isVideo(p));
+  const files = props.paths.filter((p) => !isImage(p) && !isVideo(p));
+  return (
+    <View testID="attachments" style={{ gap: props.gap, alignItems: props.align ?? "flex-start", alignSelf: "stretch", minWidth: 0 }}>
+      <If when={media.length}><MediaStrip hub={props.hub} paths={media} gap={props.gap} /></If>
+      <Each of={files}>{(a) => <Media hub={props.hub} path={a()} siblings={props.paths} />}</Each>
+    </View>
+  );
+}
+
+function MediaStrip(props: { hub: Hub; paths: string[]; gap: number }) {
   if (props.paths.length <= 1) return <Each of={props.paths}>{(a) => <Media hub={props.hub} path={a()} siblings={props.paths} />}</Each>;
   const over = signal(false);
   const side = (left: boolean): ViewStyle => ({
@@ -905,36 +947,132 @@ function MediaRow(props: { hub: Hub; paths: string[]; gap: number }) {
   );
 }
 
+/** The full-size viewer's zoom: up to 4x, the desktop buttons step by 1.5x. */
+const ZOOM_MAX = 4;
+const ZOOM_STEP = 1.5;
+const zoomButton = (off: boolean): ViewStyle => ({
+  width: 32, height: 32, borderRadius: 16, alignItems: "center", justifyContent: "center",
+  backgroundColor: alpha("#000000", 0.45), opacity: off ? 0.4 : 1, cursor: off ? "default" : "pointer",
+});
+
 /**
- * Images full size, paged in a loop (NSH's `Carousel`): swipe, the arrow keys or the side buttons move on, past the
- * last back to the first; a press on the image closes it. A message's attachments and the composer's own thumbnails
- * both open it, so it takes ready URLs rather than hub paths.
+ * Images and videos full size, paged in a loop (NSH's `Carousel`; not on Android, see `loops`): swipe, the arrow keys or the side
+ * buttons (desktop only) move on, past the last back to the first; a press on an image or the close button closes it. An image zooms (a zoomable `Scroll`):
+ * a pinch on touch screens and trackpads, Control + wheel on macOS and the zoom buttons on desktops; zoomed in, a swipe pans
+ * it, a press zooms back out, and leaving the page resets it (the pager is made afresh at each opening). A video plays with the system's
+ * controls, mounted only while it is the page on screen and the viewer is open. A message's attachments and the composer's own
+ * thumbnails both open it, so it takes ready URLs rather than hub paths.
  */
-function ImagePager(props: { urls: string[]; start: () => number; onClose: () => void }) {
+function ImagePager(props: { urls: string[]; start: () => number; /** The viewer is open: a video's player exists only then. */ shown?: () => boolean; onClose: () => void }) {
   const index = signal(props.start());
   // the viewer stays mounted between openings: follow the image the caller last pressed
   effect(() => index.set(props.start()));
   const many = props.urls.length > 1;
+  const touch = platform.os === "ios" || platform.os === "android";
+  // NSH's looping Carousel opens blank on Android: the slides are placed for a scroll offset of 0 while the
+  // content rests on the first slide's middle-period offset, until a swipe moves it. Page without the loop there.
+  const loops = many && platform.os !== "android";
+  // per page: the zoom scroll view, its scale, and the page's size (the zoomed content's unzoomed size)
+  const zooms: (ScrollRef | undefined)[] = [];
+  const scales = props.urls.map(() => signal(1));
+  const page = signal({ width: 0, height: 0 });
+  const zoomed = () => (scales[index()]?.() ?? 1) > 1.01;
+  const atMax = () => (scales[index()]?.() ?? 1) >= ZOOM_MAX - 0.01;
+  // a page left behind starts unzoomed when it comes back
+  let shownAt = index();
+  effect(() => {
+    const at = index();
+    if (at !== shownAt && untracked(() => scales[shownAt]?.() ?? 1) !== 1) {
+      zooms[shownAt]?.zoomTo({ scale: 1, animated: false });
+      scales[shownAt]?.set(1);
+    }
+    shownAt = at;
+  });
+  const zoomBy = (step: number) => {
+    const at = index();
+    zooms[at]?.zoomTo({ scale: Math.min(ZOOM_MAX, Math.max(1, (scales[at]?.() ?? 1) * step)) });
+  };
   const side = (left: boolean): ViewStyle => ({
     position: "absolute", top: "50%", marginTop: -20, [left ? "left" : "right"]: 8, width: 40, height: 40, borderRadius: 20,
     alignItems: "center", justifyContent: "center", backgroundColor: alpha("#000000", 0.45), cursor: "pointer",
   });
   return (
-    <Carousel testID="image-viewer" index={index()} looping onChange={({ index: i }) => index.set(i)} accessibilityLabel={L("Images", "图片")} style={{ flex: 1 }}>
+    <Carousel testID="image-viewer" index={index()} looping={loops} onChange={({ index: i }) => index.set(i)} accessibilityLabel={L("Images", "图片")} style={{ flex: 1 }}>
       <CarouselContent style={{ flex: 1 }}>
         <Each of={props.urls}>
           {(p, i) => (
-            <CarouselItem accessibilityLabel={`${i() + 1} / ${props.urls.length}`} style={{ width: "100%", height: "100%" }}>
-              <View accessibilityLabel={L("Close image", "关闭大图")} onPress={props.onClose} style={{ flex: 1, alignItems: "center", justifyContent: "center", cursor: "zoom-out" }}>
-                <Image src={p()} style={{ width: "100%", height: "100%", objectFit: "contain" }} />
-              </View>
+            <CarouselItem
+              accessibilityLabel={`${i() + 1} / ${props.urls.length}`}
+              onLayout={({ bounds }) => { if (i() === 0) page.set({ width: bounds.size.width, height: bounds.size.height }); }}
+              style={{ width: "100%", height: "100%" }}
+            >
+              <If
+                when={!isVideo(p())}
+                else={
+                  // a player only for the page on screen while the viewer is open: one plays, none waits hidden
+                  <If when={(props.shown?.() ?? true) && index() === i()}>
+                    <Video
+                      testID="video-player"
+                      src={p()}
+                      controls
+                      style={{ width: "100%", height: "100%", objectFit: "contain", backgroundColor: "#000000" }}
+                    />
+                  </If>
+                }
+              >
+                <Scroll
+                  ref={(r: ScrollRef) => { zooms[i()] = r; }}
+                  testID={`image-zoom-${i()}`}
+                  minimumZoomScale={1}
+                  maximumZoomScale={ZOOM_MAX}
+                  centerContent
+                  scrollEventThrottle={50}
+                  onScroll={(e) => scales[i()]?.set(e.zoomScale)}
+                  style={{ flex: 1 }}
+                >
+                  <View
+                    accessibilityLabel={L("Close image", "关闭大图")}
+                    // zoomed in, a press zooms back out; at full view it closes
+                    onPress={() => ((scales[i()]?.() ?? 1) > 1.01 ? zooms[i()]?.zoomTo({ scale: 1 }) : props.onClose())}
+                    style={{ width: page().width || "100%", height: page().height || "100%", alignItems: "center", justifyContent: "center", cursor: "zoom-out" }}
+                  >
+                    <Image src={p()} style={{ width: "100%", height: "100%", objectFit: "contain" }} />
+                  </View>
+                </Scroll>
+              </If>
             </CarouselItem>
           )}
         </Each>
       </CarouselContent>
-      <If when={many}>
+      <If when={props.urls.some(isVideo)}>
+        {/* a press on a video reaches its controls, so it closes from here */}
+        <View
+          testID="media-close"
+          role="button"
+          accessibilityLabel={L("Close", "关闭")}
+          onPress={props.onClose}
+          style={{ position: "absolute", top: 8, right: 8, width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center", backgroundColor: alpha("#000000", 0.45), cursor: "pointer" }}
+        >
+          <Icon name="close" size={16} tint="#ffffff" />
+        </View>
+      </If>
+      {/* phones page by swipe: the side arrows only cover the image there */}
+      <If when={many && !touch}>
         <CarouselPrevious testID="image-prev" accessibilityLabel={L("Previous image", "上一张")} style={side(true)}><Icon name="back" size={18} tint="#ffffff" /></CarouselPrevious>
         <CarouselNext testID="image-next" accessibilityLabel={L("Next image", "下一张")} style={side(false)}><Icon name="chevron" size={18} tint="#ffffff" /></CarouselNext>
+      </If>
+      {/* desktops: a mouse has no pinch (only macOS zooms on Control + wheel), so zoom buttons; phones pinch */}
+      <If when={!touch && !isVideo(props.urls[index()] ?? "")}>
+        <View style={{ position: "absolute", bottom: 8, right: 8, flexDirection: "row", gap: 6 }}>
+          <View testID="image-zoom-out" role="button" accessibilityLabel={L("Zoom out", "缩小")} disabled={!zoomed()} onPress={() => zoomBy(1 / ZOOM_STEP)} style={zoomButton(!zoomed())}>
+            <Text style={{ fontSize: 18, lineHeight: 20, color: "#ffffff" }}>−</Text>
+          </View>
+          <View testID="image-zoom-in" role="button" accessibilityLabel={L("Zoom in", "放大")} disabled={atMax()} onPress={() => zoomBy(ZOOM_STEP)} style={zoomButton(atMax())}>
+            <Text style={{ fontSize: 18, lineHeight: 20, color: "#ffffff" }}>+</Text>
+          </View>
+        </View>
+      </If>
+      <If when={many}>
         <View style={{ position: "absolute", bottom: 8, alignSelf: "center", paddingHorizontal: 10, height: 24, borderRadius: 12, justifyContent: "center", backgroundColor: alpha("#000000", 0.45) }}>
           <Text style={{ fontSize: 12, color: "#ffffff", fontVariant: ["tabular-nums"] }}>{`${index() + 1} / ${props.urls.length}`}</Text>
         </View>
@@ -1021,7 +1159,6 @@ function PastedDoc(props: { name: string; size: number }) {
   return (
     <View testID="pasted-doc" accessibilityLabel={props.name} style={{ width: props.size, height: props.size, borderRadius: radius.inset, borderCurve: "continuous", borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface, alignItems: "center", justifyContent: "center", gap: 3 }}>
       <Icon name="document" size={18} tint={colors.muted} />
-      <Text style={{ fontFamily: MONO, fontSize: 8, fontWeight: "600", letterSpacing: 0.5, color: colors.faint }}>MD</Text>
     </View>
   );
 }
@@ -1036,18 +1173,14 @@ function DocAttachment(props: { src: string; name: string }) {
       accessibilityLabel={L(`Open ${props.name}`, `打开 ${props.name}`)}
       accessibilityState={{ selected: active() }}
       onPress={() => reading.set(active() ? null : { src: props.src, name: props.name, at: readerAt() })}
-      hoverStyle={active() ? undefined : { borderColor: colors.fieldBorder, backgroundColor: alpha(colors.text, 0.03) }}
+      hoverStyle={active() ? undefined : { backgroundColor: alpha(colors.text, 0.07) }}
       style={{
-        flexDirection: "row", alignItems: "center", gap: 10, width: 344, maxWidth: "100%", padding: 12,
-        borderRadius: radius.inset, borderCurve: "continuous", borderWidth: 1, cursor: "pointer",
-        borderColor: active() ? alpha(colors.info, 0.35) : colors.border,
-        backgroundColor: active() ? alpha(colors.info, 0.04) : colors.background,
+        flexDirection: "row", alignItems: "center", gap: 10, width: 480, maxWidth: "100%", paddingVertical: 8, paddingHorizontal: 10,
+        borderRadius: radius.inset, borderCurve: "continuous", cursor: "pointer",
+        backgroundColor: active() ? alpha(colors.info, 0.08) : alpha(colors.text, 0.04),
       }}
     >
-      <View style={{ width: 40, height: 44, flexShrink: 0, borderRadius: 8, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface, alignItems: "center", justifyContent: "center", gap: 3 }}>
-        <Icon name="document" size={18} tint={active() ? colors.info : colors.muted} />
-        <Text style={{ fontFamily: MONO, fontSize: 8, fontWeight: "600", letterSpacing: 0.5, color: colors.faint }}>MD</Text>
-      </View>
+      <Icon name="document" size={18} tint={active() ? colors.info : colors.muted} />
       <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
         <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: "600", color: colors.text, numberOfLines: 2 }}>{stem()}</Text>
         <Text style={{ fontSize: 12, lineHeight: 16, color: active() ? colors.info : colors.faint }}>
@@ -1069,6 +1202,8 @@ const releaseKeyboard = () => { if (platform.os === "macos") Keyboard.dismiss();
 const DOC_SCALES = [0.875, 1, 1.125, 1.25, 1.4];
 /** The narrowest reader that also lists recent reports: a 220pt list plus room for the text. */
 const DOC_LIST_MIN_PANE = 600;
+/** The reader's report list is folded away to give the text the whole pane; kept for the session. */
+const docListShut = signal(false);
 /** A report's day in the switcher: "12-01 14:05". */
 const docDay = (ts: string) => { const d = new Date(ts); const p = (n: number) => String(n).padStart(2, "0"); return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; };
 /** The report sheet, with independent text zoom and panel maximization. */
@@ -1079,7 +1214,8 @@ const docDay = (ts: string) => { const d = new Date(ts); const p = (n: number) =
 function DocPane(props: { doc: DocRef; wide: boolean; expanded: boolean; onExpand: () => void; onClose: () => void; /** The last 7 days' reports, newest first, to switch between. */ docs?: (DocRef & { ts: string })[]; onPick?: (d: DocRef) => void; /** The pane's width beside the chat. */ width?: number }) {
   const others = () => props.docs ?? [];
   // the list beside the text only while the text keeps a reading width; narrower, the title switches reports
-  const listed = () => props.wide && others().length > 1 && (props.width ?? Infinity) >= DOC_LIST_MIN_PANE;
+  const listable = () => props.wide && others().length > 1 && (props.width ?? Infinity) >= DOC_LIST_MIN_PANE;
+  const listed = () => listable() && !docListShut();
   const at = () => others().findIndex((d) => d.src === props.doc.src);
   // older is further down the list; the buttons wrap at neither end
   const go = (by: number) => { const i = at() + by; const d = others()[i]; if (i >= 0 && d) props.onPick?.(d); };
@@ -1087,6 +1223,15 @@ function DocPane(props: { doc: DocRef; wide: boolean; expanded: boolean; onExpan
   // looked up once per report, so a re-render never fetches again by itself
   const cell = computed(() => { const src = props.doc.src; return untracked(() => docBody(src)); });
   const body = () => cell()();
+  // a switch shows the new title and a loading line at once; the report's text renders on the next frame, so a long
+  // report never holds up the click
+  const shown = signal("");
+  effect(() => {
+    const src = props.doc.src;
+    const t = setTimeout(() => shown.set(src), 16);
+    cleanup(() => clearTimeout(t));
+  });
+  const ready = () => shown() === props.doc.src && body().text !== null;
   const btn = (p: { id: string; icon: IconName; label: string; on?: boolean; disabled?: boolean; pop?: boolean; onPress: () => void }) => (
     <IconButton testID={p.id} icon={p.icon} label={p.label} size="sm" selected={p.on} disabled={p.disabled} pop={p.pop} onPress={p.onPress} />
   );
@@ -1096,7 +1241,9 @@ function DocPane(props: { doc: DocRef; wide: boolean; expanded: boolean; onExpan
         desktop={props.wide ? { windowDrag: true } : undefined}
         style={{ flexDirection: "row", alignItems: "center", gap: 2, height: size.bar, paddingLeft: 14, paddingRight: (props.wide && hasWindow ? titleBar().right : 0) + 8, borderBottomWidth: 0.5, borderColor: surfaceEdge(), backgroundColor: colors.background }}
       >
-        <Icon name="document" size={16} tint={colors.muted} />
+        <If when={listable()} else={<Icon name="document" size={16} tint={colors.muted} />}>
+          {btn({ id: "doc-list-toggle", icon: "contents", label: docListShut() ? L("Show report list", "显示报告列表") : L("Hide report list", "隐藏报告列表"), pop: false, onPress: () => docListShut.set(!docListShut()) })}
+        </If>
         <If when={!listed() && others().length > 1} else={
           <Text testID="doc-title" style={{ flex: 1, minWidth: 0, marginLeft: 8, marginRight: 6, fontSize: 13.5, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{props.doc.name}</Text>
         }>
@@ -1158,9 +1305,12 @@ function DocPane(props: { doc: DocRef; wide: boolean; expanded: boolean; onExpan
       </If>
       <Scroll style={{ flex: 1 }} onTouchStartCapture={releaseKeyboard}>
         <View selectable style={{ width: "100%", maxWidth: 760, alignSelf: "center", gap: 12, paddingHorizontal: props.wide ? 28 : 20, paddingTop: 28, paddingBottom: 48 }}>
-          <If when={body().text !== null} else={
+          <If when={ready()} else={
             <View style={{ gap: 10, alignItems: "flex-start" }}>
-              <Text testID="doc-status" style={{ fontSize: 14, color: body().error ? colors.danger : colors.faint }}>{body().error || L("Loading…", "读取中…")}</Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <If when={!body().error}><Spinner size={12} tint={colors.faint} /></If>
+                <Text testID="doc-status" style={{ fontSize: 14, color: body().error ? colors.danger : colors.faint }}>{body().error || L("Loading…", "读取中…")}</Text>
+              </View>
               <If when={body().error}>
                 <Button label={L("Retry", "重试")} onPress={() => retryDoc(props.doc.src, cell())} testID="doc-retry" />
               </If>
@@ -1205,11 +1355,22 @@ function SentCheck() {
   );
 }
 
+/**
+ * A notice floating over the timeline (回到底部, 已发送, the connection notices): Liquid Glass where it is drawn, a light
+ * fill over it; Linux and Android before 12 draw no backdrop, so it stays opaque there or the messages show through.
+ */
+const noticeGlass = (cornerRadius: number): ViewStyle => ({
+  ...glass(colors.surface, cornerRadius),
+  backgroundColor: platform.os === "linux" || (platform.os === "android" && Number(platform.version) < 31) ? colors.surface : alpha(colors.surface, 0.25),
+  borderWidth: platform.os === "ios" || platform.os === "macos" ? 0 : 1,
+  boxShadow: "0 4px 16px rgba(0,0,0,0.08)",
+});
+
 type SendState = "sending" | "sent" | "failed";
 /** How long the floating status stays once the message is sent (or failed), fade-out included. */
 const SEND_STATUS_MS = 1600;
 /**
- * Above the composer while the reader is up in the history: 发送中… turns into 已发送, then fades away.
+ * Above the composer while the reader is up in the history: 已发送 (or 发送失败) once the hub answers, then fades away.
  * Glass like the back-to-bottom pill; it rises in, and the check pops in when the hub confirms.
  */
 function SendStatusPill(props: { state: SendState }) {
@@ -1243,10 +1404,7 @@ function SendStatusPill(props: { state: SendState }) {
         gap: 6,
         height: 32,
         paddingHorizontal: 14,
-        ...glass(colors.surface, 16),
-        backgroundColor: platform.os === "linux" || (platform.os === "android" && Number(platform.version) < 31) ? colors.surface : alpha(colors.surface, 0.25),
-        borderWidth: platform.os === "ios" || platform.os === "macos" ? 0 : 1,
-        boxShadow: "0 4px 16px rgba(0,0,0,0.08)",
+        ...noticeGlass(16),
         opacity: show,
         transform: [{ translateY: rise }],
       }}
@@ -1576,8 +1734,8 @@ function OwnerBubble(props: { hub: Hub; event: HubEvent; out?: Outgoing; onRetry
           </Popover>
         </If>
         <If when={e.attachments?.length}>
-          <View testID="owner-images" style={{ flexDirection: "row", justifyContent: "flex-end", alignSelf: "stretch", opacity: props.out ? 0.65 : 1 }}>
-            <MediaRow hub={props.hub} paths={e.attachments ?? []} gap={6} />
+          <View testID="owner-images" style={{ alignSelf: "stretch", opacity: props.out ? 0.65 : 1 }}>
+            <MediaRow hub={props.hub} paths={e.attachments ?? []} gap={6} align="flex-end" />
           </View>
         </If>
         <If when={e.text.trim() || e.ref}>
@@ -1641,9 +1799,7 @@ function Message(props: {
     <View selectable style={{ gap: 10 }}>
       <Rich text={ask ? e.text.replace(/\n*^(?:建议：|Recommended: ).*$/m, "").trimEnd() : e.text} muted={e.kind === "system" && isHub(e.from)} context={about()} />
       <If when={e.attachments?.length}>
-        <View style={{ flexDirection: "row" }}>
-          <MediaRow hub={props.hub} paths={e.attachments ?? []} gap={10} />
-        </View>
+        <MediaRow hub={props.hub} paths={e.attachments ?? []} gap={10} />
       </If>
     </View>
   );
@@ -2002,6 +2158,126 @@ function ChannelHeader(props: { channels: Channels; slug: string }) {
           </View>
         </If>
     </View>
+  );
+}
+
+type InsightTask = { id: string; title: string; days: number };
+type InsightData = {
+  generated: string;
+  verify: { key: string; ids: string[]; oldestDays: number; oldest?: InsightTask[]; tasks?: InsightTask[] }[];
+  experiments: { name: string; link: string; metric: string; kill: string; state: string; current?: string; daysLeft: number | null }[];
+};
+const VERIFY_KEYS = ["macos", "ios", "android", "windows", "screenshot", "mobile"]; // "mobile": a main machine on the old version
+
+/** 看板: only what the owner can act on. Unchecked deliveries by the machine that can check them, each group one
+ *  "verify" message away, and experiments whose keep-or-kill call is due within a week. Team trends (rework rate, time
+ *  to decide, review rounds) live in the weekly report; per-task status is the Sidebar's job (#536 was cut for that). */
+function InsightsPane(props: { hub: Hub; wide: boolean; onTask: (id: string) => void }) {
+  const data = signal<InsightData | null>(null);
+  const error = signal("");
+  const sent = signal<Record<string, boolean>>({});
+  const open = signal<Record<string, boolean>>({}); // groups showing every task, not just the 3 oldest
+  const gone = signal<Record<string, boolean>>({}); // ignored here, before the main machine's next push
+  // a task the owner ignored leaves its group (and the group leaves when it empties), so "Verify" never sends it
+  const groups = () => (data()?.verify ?? []).map((g) => ({ ...g, ids: g.ids.filter((id) => !gone()[id]),
+    oldest: g.oldest?.filter((t) => !gone()[t.id]), tasks: g.tasks?.filter((t) => !gone()[t.id]) })).filter((g) => g.ids.length);
+  const ignore = async (id: string) => {
+    gone.update((m) => ({ ...m, [id]: true }));
+    const r = await props.hub.api("POST", "/api/insights/dismiss", { ids: [id] });
+    if (!r.ok) { gone.update((m) => ({ ...m, [id]: false })); error.set(L("Couldn’t ignore it", "忽略失败")); }
+  };
+  void props.hub.api("GET", "/api/insights").then((r) => {
+    const d = r.data as Partial<InsightData> | undefined;
+    if (!r.ok) error.set(r.status ? L(`Couldn’t load (${r.status})`, `读取失败（${r.status}）`) : L("Can’t reach the server", "连不上服务器"));
+    else if (!d || !Array.isArray(d.verify)) error.set(L("No numbers yet: the main machine sends them every 15 minutes", "还没有数据：主机每 15 分钟上传一次"));
+    // a main machine still on the old version sends "other" groups, no oldest tasks and every experiment: keep what this page shows
+    else data.set({ generated: d.generated ?? "", verify: d.verify.filter((g) => VERIFY_KEYS.includes(g.key)),
+      experiments: (d.experiments ?? []).filter((e) => e.daysLeft !== null && e.daysLeft <= 7 && /^running/.test(e.state)) });
+  });
+  const NAME = (key: string) => ({ macos: "macOS", ios: "iOS", android: "Android", windows: "Windows", screenshot: L("Screenshots", "截图录屏"), mobile: "iOS / Android" } as Record<string, string>)[key] ?? key;
+  const days = (n: number) => L(n === 1 ? "1 day" : `${n} days`, `${n} 天`);
+  const left = (n: number) => (n < 0 ? L(`${-n}d overdue`, `过期 ${-n} 天`) : n === 0 ? L("Due today", "今天到期") : L(`${n}d left`, `剩 ${n} 天`));
+  const dispatch = async (key: string, ids: string[]) => {
+    const text = L(`Verify these delivered-but-unchecked tasks (${NAME(key)}), on a machine that can: ${ids.join(", ")}. Close each with the evidence, or reopen what fails.`,
+      `请把这些交付了但没验证的任务（${NAME(key)}）派给能做的主机补验收：${ids.join("、")}。每个附上证据，验证不过的重开。`);
+    const r = await props.hub.api("POST", "/api/messages", { text });
+    if (r.ok) sent.update((m) => ({ ...m, [key]: true }));
+    else error.set(L("Send failed", "发送失败"));
+  };
+  const heading = (title: string, hint: string) => (
+    <View style={{ gap: 4, paddingHorizontal: 4 }}>
+      <Text style={{ fontSize: 17, fontWeight: "600", color: colors.text }}>{title}</Text>
+      <Text style={{ fontSize: 13, lineHeight: 18, color: colors.muted }}>{hint}</Text>
+    </View>
+  );
+  const quiet = { fontSize: 12.5, color: colors.muted, fontVariant: ["tabular-nums" as const] };
+  return (
+    <Scroll testID="insights" style={{ flex: 1 }}>
+      <View style={{ width: "100%", maxWidth: size.column, alignSelf: "center", gap: 32, paddingHorizontal: props.wide ? 32 : 16, paddingTop: 20, paddingBottom: 40 }}>
+        <If when={error()}><Text testID="insights-error" style={{ paddingHorizontal: 4, fontSize: 13, color: colors.muted }}>{error()}</Text></If>
+        <If when={data() && !groups().length && !data()!.experiments.length}>
+          {heading(L("Nothing needs you", "没有要你处理的事"), L("No delivery is waiting for a check, and no experiment is due this week.", "没有等待验收的交付，本周也没有到期要定去留的实验。"))}
+        </If>
+        <If when={groups().length}>
+          <View style={{ gap: 20 }}>
+            {heading(L("To verify", "待验收"), L("Delivered in the last 14 days but not checked yet, by the machine the check needs. Ignore the ones you know are finished.", "近 14 天交付了、但还没验收的任务，按验收需要的机器分组。确定已经完成的点「忽略」，不再派去验收。"))}
+            <Each of={groups()} key={(g) => g.key}>
+              {(g) => {
+                const all = () => g().tasks ?? g().oldest ?? [];
+                const rows = () => (open()[g().key] ? all() : all().slice(0, 3));
+                const more = () => g().ids.length - rows().length;
+                return (
+                  <SettingsGroup testID={`insight-verify-${g().key}`} title={NAME(g().key)}
+                    aside={
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                        <Text testID={`insight-verify-${g().key}-count`} style={quiet}>{L(`${g().ids.length} · oldest ${days(g().oldestDays)}`, `${g().ids.length} 条 · 最久 ${days(g().oldestDays)}`)}</Text>
+                        <Button testID={`insight-verify-${g().key}-send`} variant="ghost" size="sm" disabled={!!sent()[g().key]} onPress={() => void dispatch(g().key, g().ids)}
+                          label={sent()[g().key] ? L("Sent", "已派出") : L("Verify", "派去验收")}
+                          accessibilityLabel={L(`Send all ${g().ids.length} ${NAME(g().key)} tasks to verify`, `把 ${g().ids.length} 条${NAME(g().key)}任务派去验收`)} />
+                      </View>
+                    }>
+                    <Each of={rows()} key={(x) => x.id}>
+                      {(x, i) => (
+                        <SettingsItem first={i() === 0} testID={`insight-task-${x().id}`} onPress={() => props.onTask(x().id)} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                          <Text style={{ flex: 1, fontSize: 14, color: colors.text, numberOfLines: 1 }}>{x().title || x().id}</Text>
+                          <Text style={{ ...quiet, color: colors.faint }}>{days(x().days)}</Text>
+                          <Button testID={`insight-task-${x().id}-ignore`} variant="ghost" size="sm" onPress={() => void ignore(x().id)}
+                            label={L("Ignore", "忽略")} accessibilityLabel={L(`Finished, no check needed: ${x().title || x().id}`, `已完成、不用验收：${x().title || x().id}`)} />
+                        </SettingsItem>
+                      )}
+                    </Each>
+                    <If when={more() > 0 || (open()[g().key] && all().length > 3)}>
+                      <SettingsItem testID={`insight-verify-${g().key}-more`} onPress={() => open.update((m) => ({ ...m, [g().key]: !m[g().key] }))}>
+                        <Text style={{ fontSize: 13, color: colors.muted }}>{open()[g().key] ? L("Show fewer", "收起") : L(`Show all ${g().ids.length}`, `显示全部 ${g().ids.length} 条`)}</Text>
+                      </SettingsItem>
+                    </If>
+                  </SettingsGroup>
+                );
+              }}
+            </Each>
+          </View>
+        </If>
+        <If when={data()?.experiments.length}>
+          <View style={{ gap: 20 }}>
+            {heading(L("Experiments to decide", "待定去留的实验"), L("Due within 7 days: keep the ones that met their metric, remove the rest.", "7 天内到期：达到保留指标的留下，没达到的删掉。"))}
+            <SettingsGroup title="">
+              <Each of={data()!.experiments} key={(e) => e.name}>
+                {(e, i) => (
+                  <SettingsItem first={i() === 0} testID="insight-experiment" style={{ gap: 4 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                      <Text style={{ flex: 1, fontSize: 14, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>{e().name}</Text>
+                      <Badge label={left(e().daysLeft!)} variant={e().daysLeft! <= 2 ? "danger" : "warn"} />
+                    </View>
+                    <Text style={{ fontSize: 12.5, lineHeight: 18, color: colors.muted }}>{`${L("Keep if", "保留指标")}：${e().metric}`}</Text>
+                    <Text style={{ fontSize: 12.5, lineHeight: 18, color: e().current ? colors.text : colors.faint }}>{`${L("Now", "当前")}：${e().current || L("not measured yet", "还没记录")}`}</Text>
+                  </SettingsItem>
+                )}
+              </Each>
+            </SettingsGroup>
+          </View>
+        </If>
+      </View>
+    </Scroll>
   );
 }
 
@@ -2486,7 +2762,7 @@ function MachineDetail(props: { hub: Hub; host: string; wide: boolean; onTask: (
                             <If when={a().active || pinned(a())} else={<If when={list().length > 1}>
                               <Button size="sm" variant="secondary" label={L("Use", "使用")} disabled={pending() === c()} onPress={() => void switchAuth(c(), pinOf(a()))} testID={`auth-use-${c()}-${a().name}`} />
                             </If>}><View testID={`auth-badge-${c()}-${a().name}`}><Badge label={pinned(a()) ? L("Pinned", "已固定") : L("In use", "使用中")} variant="info" /></View></If>
-                            <Badge label={`${ACCOUNT_STATE()[a().state]?.[0] ?? a().state}${a().until ? L(` until ${timeOf(a().until!)}`, ` 至 ${timeOf(a().until!)}`) : ""}`} variant={ACCOUNT_STATE()[a().state]?.[1] ?? "neutral"} />
+                            <Badge label={`${ACCOUNT_STATE()[a().state]?.[0] ?? a().state}${a().until ? L(` until ${dateTimeOf(a().until!)}`, ` 至 ${dateTimeOf(a().until!)}`) : ""}`} variant={ACCOUNT_STATE()[a().state]?.[1] ?? "neutral"} />
                           </View>
                         )}
                       </Each>
@@ -2572,6 +2848,12 @@ async function confirmEndTask(id: string, done: boolean, running: boolean): Prom
 
 /** How far the wide layout's floating sidebar sits from the window's edges. */
 const sidebarInset = 8;
+/**
+ * A desktop window (macOS, Windows, Linux): the sidebar and a floating chat card on the window's base, with the compact
+ * header row, the same layout on all three. macOS draws the base as its sidebar material and the card as Liquid Glass;
+ * Windows and Linux draw both as solid fills.
+ */
+const desktopChrome = hasWindow && (platform.os === "macos" || platform.os === "windows" || platform.os === "linux");
 
 function Sidebar(props: {
   hub: Hub;
@@ -2586,10 +2868,11 @@ function Sidebar(props: {
   machine: () => string | null;
   onMachine: (host: string) => void;
   onSettings: () => void;
-  rules: () => boolean;
   onRules: () => void;
   tasks: () => boolean;
   onTasks: () => void;
+  insights: () => boolean;
+  onInsights: () => void;
   channels: Channels;
   channel: () => string | null;
   onChannel: (slug: string) => void;
@@ -2655,12 +2938,12 @@ function Sidebar(props: {
         // the floating panel starts below the window's top: its row stays centered on the title bar, level with the window controls
         style={{ height: props.chrome ? size.bar - sidebarInset : size.bar, paddingBottom: props.chrome ? sidebarInset : 0, flexDirection: "row", alignItems: "center", gap: 10, paddingLeft: (props.chrome && hasWindow ? Math.max(0, titleBar().left - sidebarInset) : 0) + 18, paddingRight: 10 }}
       >
-        <Text style={{ flex: 1, fontSize: props.chrome && platform.os === "macos" ? 14 : 16, fontWeight: "600", color: colors.text }}>Noop</Text>
+        <Text style={{ flex: 1, fontSize: props.chrome && desktopChrome ? 14 : 16, fontWeight: "600", color: colors.text }}>Noop</Text>
         <If when={props.onClose}>
           <IconButton icon="close" label={L("Close menu", "收起菜单")} onPress={() => props.onClose?.()} />
         </If>
         <If when={props.onCollapse}>
-          <IconButton icon="sidebar" size={props.chrome && platform.os === "macos" ? "sm" : undefined} label={L("Hide sidebar", "隐藏侧栏")} tooltip={false} onPress={() => props.onCollapse?.()} />
+          <IconButton icon="sidebar" size={props.chrome && desktopChrome ? "sm" : undefined} label={L("Hide sidebar", "隐藏侧栏")} tooltip={false} onPress={() => props.onCollapse?.()} />
         </If>
       </View>
       <Scroll testID="sidebar-scroll" style={{ flex: 1, minWidth: 0 }}>
@@ -2679,9 +2962,13 @@ function Sidebar(props: {
                 <Count testID="channel-unread" accessibilityLabel={L(`${props.unread()} unread`, `${props.unread()} 条未读`)} value={props.unread()} />
               </If>
             </SidebarRow>
-            <SidebarRow onPress={props.onRules} selected={props.rules()} title={L("Memory", "记忆")}>
-              <Icon name="scroll" size={17} tint={props.rules() ? colors.text : colors.muted} />
-              <Text style={rowText()}>{L("Memory", "记忆")}</Text>
+            <SidebarRow onPress={props.onInsights} selected={props.insights()} title={L("Insights", "看板")}>
+              <Icon name="chart" size={17} tint={colors.muted} />
+              <Text style={{ ...rowText(), color: colors.muted }}>{L("Insights", "看板")}</Text>
+            </SidebarRow>
+            <SidebarRow onPress={props.onTasks} selected={props.tasks()} title={L("All tasks", "全部任务")}>
+              <Icon name="layers" size={17} tint={colors.muted} />
+              <Text style={{ ...rowText(), color: colors.muted }}>{L("All tasks", "全部任务")}</Text>
             </SidebarRow>
           </View>
           <SideHeading title={L("Needs your decision", "待你决定")} count={waits().length || undefined} accent />
@@ -2792,11 +3079,6 @@ function Sidebar(props: {
             </If>
           </If>
 
-          <SidebarRow onPress={props.onTasks} selected={props.tasks()} title={L("All tasks", "全部任务")}>
-            <Icon name="layers" size={17} tint={colors.muted} />
-            <Text style={{ ...rowText(), color: colors.muted }}>{L("All tasks", "全部任务")}</Text>
-          </SidebarRow>
-
           <SideHeading title={L("Machines", "机器")} count={s()?.hosts.length || undefined} />
           <Each of={s()?.hosts ?? []} key={(h) => h.host}>
             {(h) => (
@@ -2832,15 +3114,15 @@ function Sidebar(props: {
         }}
       >
         <View style={{ flex: 1, minWidth: 0 }}>
-          <UserMenu hub={props.hub} onSettings={props.onSettings} reads={props.channels.reads} />
+          <UserMenu hub={props.hub} onSettings={props.onSettings} onRules={props.onRules} reads={props.channels.reads} />
         </View>
       </View>
     </View>
   );
 }
 
-/** The sidebar account, opening the user menu (settings, appearance, language). */
-function UserMenu(props: { hub: Hub; onSettings: () => void; reads: MessageReads }) {
+/** The sidebar account, opening the user menu (memory, settings, appearance, language). */
+function UserMenu(props: { hub: Hub; onSettings: () => void; onRules: () => void; reads: MessageReads }) {
   /** The signed-in account: its email, shown as the local part; the server address stays out of the UI. */
   const email = signal("");
   void Storage.getItem(KEYS.email).then((e) => email.set(isDemo(props.hub.cfg.url) ? DEMO_EMAIL : e ?? ""));
@@ -2953,7 +3235,8 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; reads: MessageReads
                     onPick={(id) => pickLang(id)} />}
             </Section>
             <Section glass>
-              <SetRow first label={L("Settings", "设置")} leading={icon("settings")} inset={48} chevron onPress={then(props.onSettings)} testID="settings" />
+              <SetRow first label={L("Memory", "记忆")} leading={icon("scroll")} inset={48} chevron onPress={then(props.onRules)} testID="menu-memory" />
+              <SetRow label={L("Settings", "设置")} leading={icon("settings")} inset={48} chevron onPress={then(props.onSettings)} testID="settings" />
               <SetRow label={L("Mark all as read", "全部已读")} leading={icon("check")} inset={48} disabled={!props.reads.main().length} onPress={then(props.reads.all)} testID="mark-all-read" />
             </Section>
           </View>
@@ -2982,8 +3265,8 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; reads: MessageReads
       <View style={{ ...(touch ? {} : { minWidth: 254 }), flexDirection: "row", alignItems: "center", gap: touch ? 12 : 10, paddingHorizontal: m.padX, paddingTop: touch ? 12 : 6, paddingBottom: touch ? 24 : 7 }}>
         <View style={{ flex: 1, minWidth: 0, gap: touch ? 4 : 1 }}>
           <Text style={{ fontSize: m.name, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{account() || L("Account", "账户")}</Text>
-          <If when={email()}>
-            <Text style={{ fontSize: m.mail, color: colors.muted, numberOfLines: 1 }}>{priv(email())}</Text>
+          <If when={revealed() && email()}>
+            <Text style={{ fontSize: m.mail, color: colors.muted, numberOfLines: 1 }}>{email()}</Text>
           </If>
         </View>
       </View>
@@ -2991,6 +3274,9 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; reads: MessageReads
       <View style={touch ? { backgroundColor: group(), borderRadius: 12, borderCurve: "continuous" } : {}}>
         <MenuItem testID="mark-all-read" disabled={!props.reads.main().length} onSelect={props.reads.all} hoverStyle={menuRowHover()} activeStyle={menuRowHover()} disabledStyle={{ opacity: 0.4 }} style={row()}>
           {lead("check")}{label(L("Mark all as read", "全部已读"))}
+        </MenuItem>
+        <MenuItem testID="menu-memory" onSelect={props.onRules} hoverStyle={menuRowHover()} activeStyle={menuRowHover()} style={row()}>
+          {lead("scroll")}{label(L("Memory", "记忆"))}
         </MenuItem>
         <MenuItem testID="settings" onSelect={props.onSettings} hoverStyle={menuRowHover()} activeStyle={menuRowHover()} style={row()}>
           {lead("settings")}
@@ -3181,6 +3467,59 @@ function HostPriorityRows(props: { hosts: { host: string; priority: number; prim
     </>
   );
 }
+type HostRow = { host: string; priority: number; primary?: boolean; tags?: string[]; caps?: string[] };
+/** What a machine can do, as the scheduler sees it: its OS plus every tag it reported (detected or the owner's). */
+const hostAbilities = (h: HostRow) => (h.caps ?? []).filter((c) => !/^(host|arch|cli):/.test(c)).map((c) => c.replace(/^os:/, ""));
+const tagsText = (tags: string[] | undefined) => (tags ?? []).join(", ");
+const tagsList = (text: string) => [...new Set(text.split(/[\s,]+/).map((t) => t.trim().toLowerCase()).filter(Boolean))];
+/** Machine tags: what each machine can do (Android emulator, iOS simulator, Windows guest, benchmarks…). Tasks name a tag in
+ *  `requires`, so the scheduler only sends Android work to a machine tagged android. Edits stay a draft until Save. */
+function HostTagRows(props: { hosts: HostRow[]; save: (patch: Record<string, unknown>) => Promise<void> }) {
+  const draft = signal<Record<string, string>>({});
+  const busy = signal(false);
+  const changed = () => Object.entries(draft()).filter(([host, v]) => tagsText(tagsList(v)) !== tagsText(props.hosts.find((h) => h.host === host)?.tags));
+  const commit = async () => {
+    const table = Object.fromEntries(changed().map(([h, v]) => [h, tagsList(v)]));
+    if (!Object.keys(table).length || busy()) return;
+    busy.set(true);
+    try { await props.save({ fleet: { host_tags: table } }); draft.set({}); } finally { busy.set(false); }
+  };
+  return (
+    <>
+      <Each of={props.hosts}>
+        {(h, i) => (
+          <View testID={`tags-row-${h().host}`} style={{ gap: 8, paddingHorizontal: 14, paddingVertical: 11, borderTopWidth: i() === 0 ? 0 : 1, borderColor: colors.border }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <Text style={{ fontSize: 14.5, color: colors.text, marginRight: 4 }}>{h().host}</Text>
+              <Each of={hostAbilities(h())}>{(t) => <Badge label={t()} variant="neutral" size="sm" />}</Each>
+            </View>
+            <Input
+              testID={`tags-${h().host}`}
+              accessibilityLabel={L(`Tags of ${h().host}`, `${h().host} 的标签`)}
+              value={draft()[h().host] ?? tagsText(h().tags)}
+              onChange={({ value }) => draft.update((d) => ({ ...d, [h().host]: value }))}
+              placeholder={L("e.g. android, bench, windows-vm", "例如：android, bench, windows-vm")}
+              class="placeholder:text-faint"
+              hoverStyle={fieldHover()}
+              focusStyle={focusRing()}
+              style={{ ...fieldLook(), height: 32, fontSize: touch ? 16 : 13.5 }}
+            />
+          </View>
+        )}
+      </Each>
+      <If when={changed().length > 0}>
+        <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, paddingHorizontal: 16, paddingVertical: 12 }}>
+          <Button testID="tags-reset" label={L("Discard", "放弃")} variant="ghost" disabled={busy()} onPress={() => draft.set({})} />
+          <Button testID="tags-save" label={L("Save", "保存")} variant="primary" disabled={busy()} onPress={commit} />
+        </View>
+      </If>
+    </>
+  );
+}
+const TAGS_HINT = () => L(
+  "Badges show what each machine reported (detected: android, ios, xcode, docker). Add tags it can't detect, comma-separated; tasks that require a tag only run on machines that have it. \"-tag\" hides a wrong detected one.",
+  "标签是机器实际上报的能力（自动探测 android、ios、xcode、docker）。探测不到的能力在输入框里补，逗号分隔；要求某个标签的任务只派给有这个标签的机器。写 \"-标签\" 可去掉误判的探测结果。",
+);
 const PRIORITY_HINT = () => L(
   "Higher takes tasks first. While a higher machine is online, can run the task and isn't overloaded, others wait up to 10 minutes. 0 by default; a task's required or named machine still wins.",
   "数字大的机器先接任务：它在线、能跑这个任务且不忙时，其他机器最多等 10 分钟。默认 0；任务指定的机器或硬性要求仍然优先。",
@@ -3577,7 +3916,7 @@ const SETTINGS_TABS = () => [
   ["parallel", L("Parallelism", "并行"), "layers"],
   ["commands", L("Commands", "常用指令"), "terminal"],
   ["mcp", "MCP", "components"],
-  ["claude", "Claude", "lock"],
+  ["claude", L("AI accounts", "AI 账号"), "lock"],
   ["slack", "Slack", "reply"],
   ["storage", L("Storage", "存储"), "photos"],
   ["version", L("Version", "版本"), "github"],
@@ -3600,7 +3939,7 @@ const TAB_WORDS: Record<SettingsTab, string> = {
   notify: "push quiet hours alerts 推送 免打扰 提醒",
   members: "agents model autonomy roles cli 角色 模型 自主",
   routines: "schedule cron timer 定时 计划",
-  parallel: "machines priority concurrency hosts 机器 优先级 并发",
+  parallel: "machines priority tags concurrency hosts android ios 机器 优先级 标签 并发",
   commands: "slash prompts 指令 斜杠",
   mcp: "servers tools keys secrets oauth 服务 工具 密钥",
   claude: "token api key subscription account 令牌 订阅 账号",
@@ -3815,6 +4154,9 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
                 </View>
               </Group>
               <If when={(e().hosts ?? []).length > 0}>
+              <Group title={L("Machine tags", "机器标签")} hint={TAGS_HINT()}>
+                <HostTagRows hosts={e().hosts ?? []} save={save} />
+              </Group>
               <Group title={L("Machine priority", "机器优先级")} hint={PRIORITY_HINT()}>
                 <HostPriorityRows hosts={e().hosts ?? []} save={save} row={(host, _i, input, primary) => (
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 14, paddingVertical: 11 }}>
@@ -3843,8 +4185,8 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
         </Group>
         </If>
         <If when={on("claude")}>
-        <Group title="Claude" hint={CLAUDE_HINT()}>
-          <ClaudeKeyRows settings={props.settings} editor />
+        <Group title={L("AI accounts", "AI 账号")} hint={ACCOUNTS_HINT()}>
+          <AccountRows settings={props.settings} />
         </Group>
         </If>
         <If when={on("slack")}>
@@ -4112,89 +4454,167 @@ const CLAUDE_KEYS = [
   { name: "ANTHROPIC_API_KEY", label: () => "API Key", hint: () => L("Used when the subscription runs out", "订阅额度用尽时使用") },
   { name: "ANTHROPIC_BASE_URL", label: () => "Base URL", hint: () => L("Optional, for a gateway or proxy", "可选，用于网关或代理") },
 ];
-const CLAUDE_HINT = () => L(
-  "Log in once for every machine: run `claude setup-token` on any computer and paste the token here. Machines use the subscription first, switch to the API Key when its quota runs out, and switch back once it resets. Anything left empty falls back to each machine's own login and ~/.claude/settings.json.",
-  "登录一次，所有机器共用：在任意一台电脑上运行 `claude setup-token`，把得到的令牌粘贴到这里。各机器优先使用订阅账号，额度用尽时自动改用 API Key，额度恢复后切回。未填写的项沿用各机器自己的登录和 ~/.claude/settings.json。",
+const ACCOUNTS_HINT = () => L(
+  "Every AI account the machines can use, Claude and Codex alike. Higher priority is used first; when one runs out of quota the next takes over, and it is used again as soon as it resets. Claude accounts are entered once here and shared by every machine (get a subscription token with `claude setup-token`); Codex uses each machine's own `codex login`. A task that does not ask for a CLI uses Claude accounts before Codex.",
+  "这里管理各机器能用的所有 AI 账号，Claude 与 Codex 同级。优先级数字大的先用，额度用完换下一个，恢复后立即切回。Claude 账号在这里填一次，所有机器共用（订阅令牌用 `claude setup-token` 获取）；Codex 使用各机器自己的 `codex login`。任务未指定 CLI 时，先用 Claude 账号，再用 Codex。",
 );
+
+/** One row of the Accounts list. `pref` is its key in settings.json (claude_accounts): "default" / "api" for the
+ *  shared CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY, a named account's lowercase name, "codex.default" for Codex. */
+type AccountRow = { pref: string; cli: "claude" | "codex"; kind: "oauth" | "api" | "login"; fallback: string; keys: string[]; prefix?: string; host?: boolean };
 
 /** Named Claude accounts, each stored as shared keys CLAUDE_ACCOUNT_<NAME>_TOKEN, or _API_KEY with an optional
  *  _BASE_URL (src/accounts.ts namedAccounts). Every machine can use them; the machine page picks one or Auto. */
 const ACCOUNT_KEY = /^CLAUDE_ACCOUNT_([A-Z0-9]+(?:_[A-Z0-9]+)*?)_(TOKEN|API_KEY|BASE_URL)$/;
-function ClaudeAccounts(props: { settings: Settings }) {
+/** Settings → Accounts: every AI account in one list, each with its own name, priority and credentials. */
+function AccountRows(props: { settings: Settings }) {
   const st = props.settings;
-  const list = () => {
-    const m = new Map<string, { name: string; kind: "oauth" | "api"; keys: string[] }>();
-    for (const k of st.secrets() ?? []) {
+  void st.loadSecrets();
+  const prefs = () => ((st.view()?.current as { claude_accounts?: Record<string, { label?: string; priority?: number }> } | undefined)?.claude_accounts ?? {});
+  const pref = (k: string) => prefs()[k] ?? {};
+  const prioOf = (r: AccountRow) => Number(pref(r.pref).priority) || 0;
+  const list = (): AccountRow[] => {
+    const secrets = st.secrets() ?? [];
+    const has = (n: string) => secrets.some((k) => k.name === n);
+    const rows: AccountRow[] = [];
+    if (has("CLAUDE_CODE_OAUTH_TOKEN")) rows.push({ pref: "default", cli: "claude", kind: "oauth", fallback: "claude", keys: ["CLAUDE_CODE_OAUTH_TOKEN"] });
+    if (has("ANTHROPIC_API_KEY")) rows.push({ pref: "api", cli: "claude", kind: "api", fallback: "claude-api", keys: ["ANTHROPIC_API_KEY", ...(has("ANTHROPIC_BASE_URL") ? ["ANTHROPIC_BASE_URL"] : [])], host: has("ANTHROPIC_BASE_URL") });
+    const named = new Map<string, AccountRow>();
+    for (const k of secrets) {
       const x = k.name.match(ACCOUNT_KEY);
       if (!x) continue;
-      const a = m.get(x[1]) ?? { name: x[1], kind: "api" as const, keys: [] };
-      if (x[2] === "TOKEN") a.kind = "oauth";
-      a.keys.push(k.name);
-      m.set(x[1], a);
+      const r = named.get(x[1]) ?? { pref: x[1].toLowerCase(), cli: "claude" as const, kind: "api" as const, fallback: x[1].toLowerCase(), keys: [], prefix: `CLAUDE_ACCOUNT_${x[1]}_` };
+      if (x[2] === "TOKEN") r.kind = "oauth";
+      if (x[2] === "BASE_URL") r.host = true;
+      r.keys.push(k.name);
+      named.set(x[1], r);
     }
-    return [...m.values()].sort((a, b) => a.name.localeCompare(b.name));
+    rows.push(...[...named.values()].sort((a, b) => a.pref.localeCompare(b.pref)));
+    rows.push({ pref: "codex.default", cli: "codex", kind: "login", fallback: "codex", keys: [] });
+    // the order machines use them in: Claude before Codex (the CLI preference), then within each CLI
+    // src/accounts.ts byPriority: priority, then subscriptions before API keys
+    const codex = (r: AccountRow) => (r.cli === "codex" ? 1 : 0), api = (r: AccountRow) => (r.kind === "api" ? 1 : 0);
+    return rows.map((r, i) => ({ r, i })).sort((x, y) => codex(x.r) - codex(y.r) || prioOf(y.r) - prioOf(x.r) || api(x.r) - api(y.r) || x.i - y.i).map((x) => x.r);
   };
+  const shown = (r: AccountRow) => pref(r.pref).label || r.fallback;
+  const kindText = (r: AccountRow) => r.cli === "codex" ? L("Codex · each machine's own login", "Codex · 各机器自己的登录")
+    : r.kind === "oauth" ? L("Claude · subscription token", "Claude · 订阅令牌") : r.host ? "Claude · API Key + Host" : "Claude · API Key";
+
   const open = signal(false);
+  /** The row being edited (its pref key), "" while adding a new account. */
+  const editing = signal("");
   const name = signal(""), kind = signal<"oauth" | "api">("oauth"), token = signal(""), key = signal(""), base = signal(""), note = signal("");
+  const label = signal(""), prio = signal("");
+  const cur = () => list().find((r) => r.pref === editing());
+  const prioOk = () => !prio().trim() || /^-?\d{1,2}$/.test(prio().trim());
   const clean = () => name().trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "");
-  const ok = () => !!clean() && (kind() === "oauth" ? !!token().trim() : !!key().trim());
-  const reset = () => { name.set(""); kind.set("oauth"); token.set(""); key.set(""); base.set(""); note.set(""); };
+  const ok = () => prioOk() && (editing() ? true : !!clean() && (kind() === "oauth" ? !!token().trim() : !!key().trim()));
+  const reset = () => { editing.set(""); name.set(""); kind.set("oauth"); token.set(""); key.set(""); base.set(""); note.set(""); label.set(""); prio.set(""); };
+  const edit = (r: AccountRow) => {
+    reset();
+    editing.set(r.pref);
+    // show what is in effect now, not just placeholders
+    label.set(pref(r.pref).label || r.fallback);
+    prio.set(String(Number(pref(r.pref).priority) || 0));
+    open.set(true);
+  };
+  const savePref = (k: string) => {
+    const p = prio().trim();
+    const l = label().trim(), fb = cur()?.fallback;
+    return st.save({ claude_accounts: { [k]: { label: l === fb ? "" : l, priority: p ? Number(p) : null } } });
+  };
+  /** Secret names of a Claude row's credentials. */
+  const names = (r: AccountRow) => r.prefix ? { token: r.prefix + "TOKEN", key: r.prefix + "API_KEY", base: r.prefix + "BASE_URL" }
+    : { token: "CLAUDE_CODE_OAUTH_TOKEN", key: "ANTHROPIC_API_KEY", base: "ANTHROPIC_BASE_URL" };
+  /** "Saved on <date>" for a stored credential: its value never comes back to the app, so say it is there. */
+  const stored = (n: string) => {
+    const at = (st.secrets() ?? []).find((k) => k.name === n)?.updated?.slice(0, 10);
+    return at ? L(`Saved ${at} · type to replace`, `已配置（${at} 保存）· 输入新值可替换`) : L("Saved · type to replace", "已配置 · 输入新值可替换");
+  };
+  const storedHint = () => L("Stored encrypted and never shown again; leave empty to keep it.", "已加密保存，出于安全不再显示；留空则保持不变。");
   const submit = async () => {
+    const r = cur();
+    if (r) {
+      // a credential field left empty keeps the stored one
+      const n = names(r);
+      let done = true;
+      if (r.kind === "oauth" && token().trim()) done = await st.putSecret(n.token, token().trim());
+      if (r.kind === "api" && key().trim()) done = await st.putSecret(n.key, key().trim());
+      if (r.kind === "api" && done && base().trim()) done = await st.putSecret(n.base, base().trim());
+      if (done) { open.set(false); await savePref(r.pref); }
+      return;
+    }
     const n = clean();
     if (!/^[A-Z]/.test(n)) return note.set(L("Start the name with a letter", "名称需以字母开头"));
-    if (list().some((a) => a.name === n)) return note.set(L(`“${n}” already exists`, `已经有「${n}」了`));
+    if (list().some((a) => a.prefix === `CLAUDE_ACCOUNT_${n}_`)) return note.set(L(`“${n.toLowerCase()}” already exists`, `已经有「${n.toLowerCase()}」了`));
     const p = `CLAUDE_ACCOUNT_${n}_`;
     const done = kind() === "oauth" ? await st.putSecret(p + "TOKEN", token().trim())
       : (await st.putSecret(p + "API_KEY", key().trim())) && (!base().trim() || (await st.putSecret(p + "BASE_URL", base().trim())));
-    if (done) { open.set(false); reset(); }
+    if (done) { if (label().trim() || prio().trim()) await savePref(n.toLowerCase()); open.set(false); reset(); }
   };
-  const remove = async (a: { name: string; keys: string[] }) => {
-    const r = await AlertDialog.show({
-      title: L(`Delete account ${a.name}?`, `删除账号 ${a.name}？`),
+  const remove = async (r: AccountRow) => {
+    const res = await AlertDialog.show({
+      title: L(`Delete account ${shown(r)}?`, `删除账号 ${shown(r)}？`),
       description: L("Machines stop using it at their next key refresh (within a minute).", "各机器在下次刷新密钥时（一分钟内）停止使用它。"),
       actions: [{ id: "cancel", label: L("Cancel", "取消"), role: "cancel" }, { id: "delete", label: L("Delete", "删除"), role: "destructive" }],
     });
-    if (r.action === "delete") for (const k of a.keys) await st.putSecret(k, null);
+    if (res.action === "delete") { open.set(false); for (const k of r.keys) await st.putSecret(k, null); }
   };
   return (
     <>
-      <Each of={list()} key={(a) => a.name}>
-        {(a) => (
-          <SettingsItem testID={`claude-account-${a().name}`} onPress={() => void remove(a())} style={{ flexDirection: "row", alignItems: "center" }}>
+      <Each of={list()} key={(r) => r.pref}>
+        {(r) => (
+          <SettingsItem testID={`account-${r().pref}`} onPress={() => edit(r())} style={{ flexDirection: "row", alignItems: "center" }}>
             <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-              <Text style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{a().name.toLowerCase()}</Text>
-              <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>{a().kind === "oauth" ? L("Subscription token", "订阅令牌") : a().keys.some((k) => k.endsWith("_BASE_URL")) ? L("API key + host", "API Key + Host") : "API Key"}</Text>
+              <Text style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{shown(r())}</Text>
+              <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>{[kindText(r()), L(`priority ${prioOf(r())}`, `优先级 ${prioOf(r())}`)].join(" · ")}</Text>
             </View>
-            <SetSecretMark />
+            <Icon name="chevron" size={14} tint={colors.faint} />
           </SettingsItem>
         )}
       </Each>
-      <SetRow label={L("Add account", "添加账号")} tone="accent" leading={<Icon name="plus" size={16} tint={colors.info} />} onPress={() => { reset(); open.set(true); }} testID="claude-account-new" />
+      <SetRow label={L("Add account", "添加账号")} tone="accent" leading={<Icon name="plus" size={16} tint={colors.info} />} onPress={() => { reset(); open.set(true); }} testID="account-new" />
       <FormDialog
-        testID="claude-account-editor"
+        testID="account-editor"
         open={open()}
         onClose={() => open.set(false)}
-        title={L("Add Claude account", "添加 Claude 账号")}
-        subtitle={L("Every machine can use it; pick it on a machine's page. Keys are never shown again.", "所有机器都能使用，在机器详情页选择。保存后密钥不再显示。")}
+        title={editing() ? L("Edit account", "编辑账号") : L("Add account", "添加账号")}
+        subtitle={cur() ? kindText(cur()!) : L("Every machine can use it; pick it on a machine's page. Keys are never shown again.", "所有机器都能使用，在机器详情页选择。保存后密钥不再显示。")}
         footer={
           <>
+            <If when={cur()?.keys.length}>
+              <Button label={L("Delete", "删除")} variant="ghost" tone="danger" onPress={() => { const r = cur(); if (r) void remove(r); }} testID="account-delete" />
+            </If>
             <View style={{ flex: 1 }} />
-            <Button label={L("Cancel", "取消")} variant="ghost" onPress={() => open.set(false)} testID="claude-account-cancel" />
-            <Button label={L("Add", "添加")} variant="primary" disabled={!ok()} onPress={() => void submit()} testID="claude-account-save" />
+            <Button label={L("Cancel", "取消")} variant="ghost" onPress={() => open.set(false)} testID="account-cancel" />
+            <Button label={editing() ? L("Save", "保存") : L("Add", "添加")} variant="primary" disabled={!ok()} onPress={() => void submit()} testID="account-save" />
           </>
         }
       >
-        <Field label={L("Name", "名称")} value={name()} onChange={(v) => { name.set(v); note.set(""); }} placeholder="work" testID="claude-account-name" autoFocus />
+        <If when={editing()} else={
+        <>
+        <Field label={L("Name", "名称")} value={name()} onChange={(v) => { name.set(v); note.set(""); }} placeholder="work" testID="account-name" autoFocus />
         <Segmented value={kind()} onChange={(v) => kind.set(v)} fill
-          options={[{ value: "oauth", label: L("Subscription token", "订阅令牌") }, { value: "api", label: "API Key + Host" }] as const} />
-        <If when={kind() === "oauth"} else={
-          <>
-            <Field label="API Key" value={key()} onChange={key.set} masked testID="claude-account-key" />
-            <Field label="Host" value={base()} onChange={base.set} placeholder="https://api.anthropic.com" testID="claude-account-base" hint={L("Optional, for a gateway or proxy", "可选，用于网关或代理")} />
-          </>
+          options={[{ value: "oauth", label: L("Claude subscription", "Claude 订阅") }, { value: "api", label: "Claude API Key" }] as const} />
+        </>
         }>
-          <Field label={L("Token", "令牌")} value={token()} onChange={token.set} masked testID="claude-account-token" hint={L("Run `claude setup-token` and paste what it prints", "运行 `claude setup-token`，粘贴输出的令牌")} />
+          <Field label={L("Display name", "显示名称")} value={label()} onChange={label.set} placeholder={cur()?.fallback ?? ""} testID="account-label" autoFocus maxLength={40} />
         </If>
+        <If when={(editing() ? cur()?.kind : kind()) === "oauth"}>
+          <Field label={L("Token", "令牌")} value={token()} onChange={token.set} masked testID="account-token"
+            placeholder={cur() ? stored(names(cur()!).token) : undefined}
+            hint={editing() ? storedHint() : L("Run `claude setup-token` and paste what it prints", "运行 `claude setup-token`，粘贴输出的令牌")} />
+        </If>
+        <If when={(editing() ? cur()?.kind : kind()) === "api"}>
+          <Field label="API Key" value={key()} onChange={key.set} masked testID="account-key"
+            placeholder={cur() ? stored(names(cur()!).key) : undefined} hint={editing() ? storedHint() : undefined} />
+          <Field label="Host" value={base()} onChange={base.set} placeholder="https://api.anthropic.com" testID="account-base" hint={L("Optional, for a gateway or proxy", "可选，用于网关或代理")} />
+        </If>
+        <If when={cur()?.cli === "codex"}>
+          <Text style={{ fontSize: 13, color: colors.faint }}>{L("Codex signs in on each machine with `codex login`; nothing to paste here.", "Codex 在各机器上用 `codex login` 登录，这里不需要填写令牌。")}</Text>
+        </If>
+        <Field label={L("Priority", "优先级")} value={prio()} onChange={(v) => { prio.set(v); note.set(""); }} placeholder="0" keyboardType="number-pad" maxLength={3} testID="account-priority"
+          hint={prioOk() ? L("Higher is used first while it has quota (-99 to 99). Equal: subscriptions before API keys.", "数字大的先用，额度用完才换下一个，恢复后立即切回（-99 到 99）。相同时订阅先于 API Key。") : L("Enter a whole number from -99 to 99", "请输入 -99 到 99 的整数")} />
         <If when={note()}><Text style={{ fontSize: 13, color: colors.danger }}>{note()}</Text></If>
       </FormDialog>
     </>
@@ -4208,40 +4628,6 @@ function SetSecretMark() {
       <Text style={{ fontFamily: MONO, fontSize: 13, color: colors.faint }}>••••••</Text>
       <Icon name="chevron" size={14} tint={colors.faint} />
     </View>
-  );
-}
-
-/** The Claude credentials: fixed rows that open the shared-key editor on their own name. */
-/** `editor`: render the key editor here too, for a page that has no Keys list (the wide Claude tab). */
-function ClaudeKeyRows(props: { settings: Settings; editor?: boolean }) {
-  const st = props.settings;
-  const d = st.secretDraft;
-  void st.loadSecrets();
-  const set = (name: string) => (st.secrets() ?? []).find((k) => k.name === name);
-  const open = (name: string) => { d.name.set(name); d.value.set(""); d.note.set(""); d.editing.set(name); };
-  return (
-    <>
-    <Each of={CLAUDE_KEYS} key={(k) => k.name}>
-      {(k, i) => (
-        <SettingsItem first={i() === 0} testID={`claude-key-${k().name}`} onPress={() => open(k().name)} style={{ flexDirection: "row", alignItems: "center" }}>
-          <View accessibilityLabel={k().label()} style={{ flex: 1, minWidth: 0, gap: 3 }}>
-            <Text style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{k().label()}</Text>
-            <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>{set(k().name) ? L(`Set ${new Date(set(k().name)!.updated).toLocaleDateString()}`, `设置于 ${new Date(set(k().name)!.updated).toLocaleDateString()}`) : k().hint()}</Text>
-          </View>
-          <If
-            when={set(k().name)}
-            else={<Button label={L("Set", "设置")} size="sm" variant="secondary" onPress={() => open(k().name)} testID={`claude-key-set-${k().name}`} />}
-          >
-            <SetSecretMark />
-          </If>
-        </SettingsItem>
-      )}
-    </Each>
-    <ClaudeAccounts settings={st} />
-    <If when={props.editor}>
-      <SecretEditor settings={st} />
-    </If>
-    </>
   );
 }
 
@@ -4555,7 +4941,7 @@ function SecretRows(props: { settings: Settings }) {
   const d = st.secretDraft;
   void st.loadSecrets();
   const open = (name?: string) => { d.name.set(name ?? ""); d.value.set(""); d.note.set(""); d.editing.set(name ?? ""); };
-  const list = () => (st.secrets() ?? []).filter((k) => !CLAUDE_KEYS.some((c) => c.name === k.name));
+  const list = () => (st.secrets() ?? []).filter((k) => !CLAUDE_KEYS.some((c) => c.name === k.name) && !ACCOUNT_KEY.test(k.name));
   return (
     <>
       <Each of={list()} key={(k) => k.name}>
@@ -5304,6 +5690,9 @@ function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; push: Pu
                   />
                 </Section>
                 <If when={(e().hosts ?? []).length > 0}>
+                  <Section title={L("Machine tags", "机器标签")} hint={TAGS_HINT()}>
+                    <HostTagRows hosts={e().hosts ?? []} save={save} />
+                  </Section>
                   <Section title={L("Machine priority", "机器优先级")} hint={PRIORITY_HINT()}>
                     <HostPriorityRows hosts={e().hosts ?? []} save={save} row={(host, i, input, primary) => <SetRow first={i === 0} label={host} badge={primary ? <PrimaryBadge host={host} /> : undefined} trailing={input} />} />
                   </Section>
@@ -5327,8 +5716,8 @@ function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; push: Pu
         </Section>
       </If>
       <If when={is("claude")}>
-        <Section hint={CLAUDE_HINT()}>
-          <ClaudeKeyRows settings={props.settings} />
+        <Section hint={ACCOUNTS_HINT()}>
+          <AccountRows settings={props.settings} />
         </Section>
       </If>
       <If when={is("slack")}>
@@ -5717,6 +6106,7 @@ type Route =
   | { name: "routine"; routine: string }
   | { name: "rules" }
   | { name: "tasks" }
+  | { name: "insights" }
   | { name: "doc"; path: string };
 const CHANNEL: Route = { name: "channel" };
 
@@ -5733,7 +6123,7 @@ const drawerGlass = (): ViewStyle => ({
   boxShadow: iosGlass ? "none" : "0 0 32px rgba(0,0,0,0.12)",
 });
 
-function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => void; onDisconnect: () => void; onTray?: (chat: TrayChat | null) => void }) {
+function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => void; onDisconnect: () => void; onTray?: (chat: TrayChat | null) => void; onMenu?: (chat: MenuChat | null) => void }) {
   const hub = props.hub;
   const settings = createSettings(hub);
   const push = createPush(hub, settings.toast.show);
@@ -5811,7 +6201,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   /** A task: from a machine's page it goes on top (back returns to the machine), else in place. */
   const openTask = (id: string) => {
     const t = untracked(top);
-    if (t.name === "host" || t.name === "tasks" || (t.name === "channel" && untracked(scope))) { drawer.set(false); nav.push({ name: "task", id }); }
+    if (t.name === "host" || t.name === "tasks" || t.name === "insights" || (t.name === "channel" && untracked(scope))) { drawer.set(false); nav.push({ name: "task", id }); }
     else show({ name: "task", id });
   };
   taskLink = openTask;
@@ -5884,9 +6274,17 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
    * see-through pane is a mask the window server redraws on every frame of a resize).
    */
   // The same card with the sidebar folded away, inset on its left too, so its bar and title do not move.
-  const floating = () => platform.os === "macos" && hasWindow && wide();
-  /** macOS's window header: the page bar shares one row with the traffic lights and the sidebar's header. */
-  const macHead = () => platform.os === "macos" && hasWindow && wide();
+  const floating = () => desktopChrome && wide();
+  /** A desktop window's header: the page bar shares one row with the window controls and the sidebar's header. */
+  const macHead = () => desktopChrome && wide();
+  // Windows draws its caption buttons a full title bar tall in the window's corner: on the floating card they move into
+  // its header (a pane inset and its 1 pt rim in from the top and right), so their hover fill stays inside the card.
+  if (platform.os === "windows" && hasWindow) {
+    effect(() => {
+      const inset = floating() ? sidebarInset + 1 : 0;
+      currentWindow().set({ titleBar: { style: "hidden", height: size.bar, ...(inset ? { controlsOffset: { x: inset, y: inset } } : {}) } });
+    });
+  }
   const readerSide = () => wide() && chatRoom() >= 860;
   // It opens at a reading width (about 70 characters of report text), leaving a strip of the chat to click back to.
   const readerWidth = () => Math.min(chatRoom(), resizedReaderWidth() ?? Math.max(360, Math.min(READER_WIDTH, chatRoom() - 200)));
@@ -6527,7 +6925,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
     const c = choicesOf(e)[n];
     if (c) answer(e.ref!, c);
   }
-  /** 记忆: from the sidebar in place; from settings on top (back returns to settings). */
+  /** 记忆: from the account menu in place; from settings on top (back returns to settings). */
   const openRules = (fromSettings = false) => {
     if (fromSettings) { drawer.set(false); nav.push({ name: "rules" }); }
     else show({ name: "rules" });
@@ -6539,6 +6937,23 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   // The tray menu counts the decisions waiting and opens the one the keys act on, or the team settings.
   effect(() => props.onTray?.({ pending: waitingCount(), review: () => { const ref = untracked(target); if (ref) pick(ref); }, settings: openTeam }));
   cleanup(() => props.onTray?.(null));
+  // The application menu runs the same commands as the keys below (and names their keystrokes).
+  effect(() => props.onMenu?.({
+    sidebar: sidebarOpen(),
+    pending: waitingCount(),
+    settings: openTeam,
+    toggleSidebar: () => setSidebarOpen(!untracked(sidebarOpen)),
+    channel: () => openScope(null),
+    tasks: () => show({ name: "tasks" }),
+    memory: () => openRules(),
+    next: () => step(1),
+    previous: () => step(-1),
+    reply: () => { const ref = untracked(target); if (ref) reply(ref); },
+    bottom: jumpToEnd,
+    compose: () => composer?.focus(),
+    shortcuts: () => help.set(true),
+  }));
+  cleanup(() => props.onMenu?.(null));
 
   // Shortcuts. Single keys never fire while typing (`notEditing`).
   keymap.bind("mod+enter", submit, { when: "always" });
@@ -6582,6 +6997,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
     else if (drawer()) drawer.set(false);
     else if (replyTo()) replyTo.set(null);
     else if (focused()) composer?.blur();
+    else if (dialogStack.length) dialogStack[dialogStack.length - 1](); // close the top dialog, never the page under it
     else if (nav.routes().length > 1) nav.pop();
   }, { when: "always" });
 
@@ -6598,10 +7014,11 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       machine={() => { const t = top(); return t.name === "host" ? t.host : null; }}
       onMachine={openHost}
       onSettings={openTeam}
-      rules={() => { const n = top().name; return n === "rules" || n === "doc"; }}
       onRules={() => openRules()}
       tasks={() => top().name === "tasks"}
       onTasks={() => show({ name: "tasks" })}
+      insights={() => top().name === "insights"}
+      onInsights={() => show({ name: "insights" })}
       channels={channels}
       channel={() => (onChannel() ? scope() : null)}
       onChannel={(slug) => openScope(slug)}
@@ -6795,7 +7212,8 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
               </View>
             </If>
 
-            <If when={sendStatus()}>
+            {/* No "Sending…": the hold before delivery is ours (it keeps Undo open), so only the outcome shows. */}
+            <If when={sendStatus() && sendStatus() !== "sending"}>
               <View style={{ position: "absolute", left: 0, right: 0, bottom: composerHeight() + (!atEnd() && shown().length > 0 ? 50 : 4), paddingVertical: 4, alignItems: "center", pointerEvents: "none" }}>
                 <SendStatusPill state={sendStatus()!} />
               </View>
@@ -6808,7 +7226,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
           >
             <View style={{ width: "100%", maxWidth: size.column, alignSelf: "center", gap: 8, pointerEvents: "box-none" }}>
               <If when={hub.conn() === "blocked"}>
-                <View style={{ gap: 6, paddingHorizontal: 14, paddingVertical: 10, borderRadius: radius.inset, backgroundColor: colors.surface, backgroundImage: `linear-gradient(${tints.danger}, ${tints.danger})` }}>
+                <View style={{ gap: 6, paddingHorizontal: 14, paddingVertical: 10, ...noticeGlass(radius.inset) }}>
                   <Text style={{ fontSize: 14, color: colors.danger }}>
                     {L(`This device's public IP ${hub.blockedIp()} isn't on the Worker's allow-list (HUB_ALLOW_IPS). Add it under Settings › IP allow-list on a device that can connect (or on the host); Noop reconnects by itself.`,
                       `这台设备的出口 IP ${hub.blockedIp()} 不在允许名单（HUB_ALLOW_IPS）里。在能连上的设备的 设置 › IP 白名单 里把它加进去（或在主机上加），Noop 会自动重连。`)}
@@ -6819,24 +7237,28 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                 </View>
               </If>
               <If when={hub.conn() === "offline" || hub.conn() === "unauthorized"}>
+                {/* A floating pill of glass, like 回到底部 and 已发送 above it, so the notices over the timeline read as one set. */}
                 <View
+                  testID="connection-notice"
                   style={{
                     flexDirection: "row",
                     alignItems: "center",
-                    gap: 10,
-                    paddingHorizontal: 14,
-                    paddingVertical: 8,
-                    borderRadius: radius.inset,
-                    // over the timeline: the tint needs a solid base, or the messages show through
-                    backgroundColor: colors.surface,
-                    backgroundImage: `linear-gradient(${hub.conn() === "unauthorized" ? tints.danger : tints.warn}, ${hub.conn() === "unauthorized" ? tints.danger : tints.warn})`,
+                    alignSelf: "center",
+                    maxWidth: "100%",
+                    gap: 8,
+                    minHeight: 38,
+                    paddingLeft: 16,
+                    paddingRight: hub.conn() === "unauthorized" ? 4 : 16,
+                    paddingVertical: 4,
+                    ...noticeGlass(19),
                   }}
                 >
-                  <Text style={{ flex: 1, fontSize: 14, color: hub.conn() === "unauthorized" ? colors.danger : colors.warn }}>
+                  <If when={hub.conn() === "offline"}><Spinner size={12} tint={colors.warn} /></If>
+                  <Text style={{ flexShrink: 1, fontSize: 14, fontWeight: "500", color: hub.conn() === "unauthorized" ? colors.danger : colors.warn }}>
                     {hub.conn() === "unauthorized" ? L("Your session expired. Please sign in again.", "登录已过期，请重新登录。") : L("Lost connection to Noop. Reconnecting…", "与 Noop 的连接断开了，正在自动重连…")}
                   </Text>
                   <If when={hub.conn() === "unauthorized"}>
-                    <Button label={L("Sign in again", "重新登录")} variant="danger" onPress={props.onConnection} />
+                    <Button size="sm" label={L("Sign in again", "重新登录")} variant="danger" onPress={props.onConnection} />
                   </If>
                 </View>
               </If>
@@ -6942,7 +7364,9 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                       backdropClass="bg-scrim"
                       style={{ flex: 1, padding: 24, pointerEvents: "box-none" }}
                     >
-                      <ImagePager urls={imageAttachments().map((a) => a.preview)} start={viewingIndex} onClose={() => viewing.set(null)} />
+                      <If when={viewing() != null}>
+                        <ImagePager urls={imageAttachments().map((a) => a.preview)} start={viewingIndex} onClose={() => viewing.set(null)} />
+                      </If>
                     </Dialog>
                   </>
                 </If>
@@ -7049,6 +7473,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       case "team": return wide() ? L("Team settings", "团队设置") : L("Settings", "设置");
       case "task": return L(`Task ${r.id}`, `任务 ${r.id}`);
       case "tasks": return L("All tasks", "全部任务");
+      case "insights": return L("Insights", "看板");
       case "host": return L(`Machine ${r.host}`, `机器 ${r.host}`);
       case "notify": return L("Notifications", "通知");
       case "settings": return phoneSectionTitle(r.section);
@@ -7059,7 +7484,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
     }
   };
   /** The back button's label, the page below's short name. */
-  const backTitle = (r: Route | undefined) => (!r ? "" : r.name === "channel" ? L("Channel", "主会话") : r.name === "team" ? L("Settings", "设置") : r.name === "host" ? L("Machines", "机器") : r.name === "rules" ? L("Memory", "记忆") : r.name === "tasks" ? L("All tasks", "全部任务") : titleOf(r));
+  const backTitle = (r: Route | undefined) => (!r ? "" : r.name === "channel" ? L("Channel", "主会话") : r.name === "team" ? L("Settings", "设置") : r.name === "host" ? L("Machines", "机器") : r.name === "rules" ? L("Memory", "记忆") : r.name === "tasks" ? L("All tasks", "全部任务") : r.name === "insights" ? L("Insights", "看板") : titleOf(r));
   const below = (r: Route) => { const rs = nav.routes(); const i = rs.indexOf(r); return i > 0 ? rs[i - 1] : undefined; };
   /** A folded page's compact title in its bar: pressing it scrolls back to the head. Centered in two lines in a phone's system header. */
   const FoldedTitle = (p: { folded: Folded; stacked?: boolean }) => (
@@ -7147,6 +7572,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       case "channel": return channelPage();
       case "task": return <TaskDetail hub={hub} id={r.id} wide={wide()} onFold={(f) => taskFolds.update((m) => ({ ...m, [r.id]: f }))} onActions={(a) => taskActs.update((m) => ({ ...m, [r.id]: a }))} />;
       case "tasks": return <TaskHistory hub={hub} wide={wide()} onTask={openTask} />;
+      case "insights": return <InsightsPane hub={hub} wide={wide()} onTask={openTask} />;
       case "host": return <MachineDetail hub={hub} host={r.host} wide={wide()} onTask={openTask} />;
       case "team":
         return (
@@ -7203,7 +7629,13 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
             header={systemHeader ? undefined : <Bar route={route} />}
             headerBackTitle={backTitle(route)}
             headerLeft={systemHeader && route === CHANNEL && !wide() ? <IconButton icon="menu" label={L("Menu", "菜单")} onPress={() => drawer.set(true)} /> : undefined}
-            ios={{ headerLeftSymbol: "sidebar.left", headerRightSymbol: "gearshape" }}
+            // iOS draws the bar's trailing buttons itself: the channel's gear, a task's Done and Cancel (a lone symbol would press only
+            // the first view of headerRight, so a task page must not inherit the channel's gear)
+            ios={route === CHANNEL ? { headerLeftSymbol: "sidebar.left", headerRightSymbol: "gearshape" }
+              : actsOf(route) && !actsOf(route)!.busy ? { headerRightItems: [
+                { key: "finish-task", symbol: "checkmark", label: L("Done", "完成"), onPress: () => actsOf(route)?.finish() },
+                { key: "cancel-task", symbol: "xmark", label: L("Cancel task", "取消任务"), onPress: () => actsOf(route)?.cancel() },
+              ] } : undefined}
             headerTitle={
               // phones: a folded page's compact title replaces the system title until its head is back in sight
               systemHeader && folded(route) ? <FoldedTitle folded={folded(route)!} stacked /> : undefined
@@ -7338,6 +7770,8 @@ function DropTarget(props: { files: string[] }) {
  * the footer's actions: a destructive one (`danger`) on the leading side, as quiet text, Cancel and the main action
  * on the trailing side.
  */
+/** Close callbacks of the open FormDialogs, newest last: the page-level Escape closes the top one first. */
+const dialogStack: (() => void)[] = [];
 function FormDialog(props: {
   testID: string;
   open: boolean;
@@ -7352,6 +7786,12 @@ function FormDialog(props: {
   scroll?: boolean;
   children: JSX.Element;
 }) {
+  effect(() => {
+    if (!props.open) return;
+    const close = () => untracked(() => props.onClose());
+    dialogStack.push(close);
+    cleanup(() => { const i = dialogStack.indexOf(close); if (i >= 0) dialogStack.splice(i, 1); });
+  });
   const body = <View style={{ gap: 18, paddingHorizontal: 24, paddingTop: 18, paddingBottom: 4 }}>{props.children}</View>;
   return (
     <Dialog
@@ -7696,7 +8136,7 @@ function Login(props: { url: string; served: boolean; email: string; notice?: st
 
 // ---------------------------------------------------------------- app
 
-function Connected(props: { config: Config; openRef: string | null; onExpired: () => void; onLogout: () => void; onTray: (chat: TrayChat | null) => void }) {
+function Connected(props: { config: Config; openRef: string | null; onExpired: () => void; onLogout: () => void; onTray: (chat: TrayChat | null) => void; onMenu: (chat: MenuChat | null) => void }) {
   const hub = createHub(props.config);
   cleanup(hub.dispose);
   // The service worker answers decisions from notifications with the session.
@@ -7711,6 +8151,7 @@ function Connected(props: { config: Config; openRef: string | null; onExpired: (
       openRef={props.openRef}
       onConnection={props.onExpired}
       onTray={props.onTray}
+      onMenu={props.onMenu}
       onDisconnect={async () => {
         const off = await hostCall<{ endpoint: string | null }>("pushDisable");
         if (off?.endpoint) await hub.api("POST", "/api/push/unsubscribe", { endpoint: off.endpoint });
@@ -7739,6 +8180,16 @@ function App() {
   watchUpdates();
   const trayChat = signal<TrayChat | null>(null);
   setupTray(trayChat);
+  const menuChat = signal<MenuChat | null>(null);
+  setupAppMenu(menuChat, () => ({
+    appearance: themePref(),
+    setAppearance: setTheme,
+    toggleAppearance: toggleTheme,
+    lang: lang(),
+    setLang: pickLang,
+    checkForUpdates: () => void (promptForUpdate ? askForUpdate(false) : updates.check()),
+    open: (url) => void openUrl(url).catch(() => {}),
+  }));
   const ready = signal(false);
   const config = signal<Config | null>(null);
   const url = signal("");
@@ -7794,7 +8245,7 @@ function App() {
             />
           }
         >
-          {(c) => <Connected config={c()} openRef={openRef} onExpired={() => forget(L("Your session expired. Please sign in again.", "登录已过期，请重新登录"))} onLogout={() => forget("")} onTray={(chat) => trayChat.set(chat)} />}
+          {(c) => <Connected config={c()} openRef={openRef} onExpired={() => forget(L("Your session expired. Please sign in again.", "登录已过期，请重新登录"))} onLogout={() => forget("")} onTray={(chat) => trayChat.set(chat)} onMenu={(chat) => menuChat.set(chat)} />}
         </If>
       </If>
     </View>

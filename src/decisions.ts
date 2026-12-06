@@ -131,6 +131,17 @@ function learn(meta: Record<string, string>, answer: string, by: string): Record
   return extra;
 }
 
+/** The full text of the option(s) the answer picks, so the resumed agent acts on what the option says, not on the
+ *  letter read against the question (D-1180: "接受…？" answered "A", where A was "不接受"). Free-text answers add nothing. */
+export function chosenOptions(options: string | undefined, answer: string): string {
+  const opts = (options ?? "").split(" | ").filter(Boolean);
+  const picks = choice(answer).split(",").filter(Boolean);
+  const lines = picks.map(p => opts.find(o => choice(o) === p)).filter((o): o is string => !!o);
+  if (!lines.length) return "";
+  return `Chosen option (act on this text, not on the letter or the question's wording; re-read it before any ` +
+    `approve, request-changes, merge, close or publish):\n${lines.map(l => `> ${l}`).join("\n")}\n`;
+}
+
 /** Tasks a card resumes: a supervisor card covers several tasks that share one cause. */
 const cardTasks = (meta: Record<string, string>) => (meta.tasks || meta.task || "").split(",").filter(Boolean);
 
@@ -151,7 +162,7 @@ export function closeDecision(id: string, answer: string, by: string, note = "")
     const gated = /^owner/.test(by) && !meta.supervisor_cause;
     writeDoc(P("tasks", "inbox", `${task}.md`),
       { ...tm, claimed_by: undefined, status: undefined, resumes: id, gate_override: gated ? id : undefined },
-      `${tb}\n\n## Decision ${id} (${by})\nQ: ${meta.question}\nA: **${answer}**\nContinue the task accordingly.\n`);
+      `${tb}\n\n## Decision ${id} (${by})\nQ: ${meta.question}\nA: **${answer}**\n${chosenOptions(meta.options, answer)}Continue the task accordingly.\n`);
     unlinkSync(t);
   }
   }

@@ -140,6 +140,43 @@ export function supersedeProposed(name: string, newId: string, host?: string): s
   return out;
 }
 
+/** Key of a parked routine copy: copies with the same key wait on the same thing for the same machine. "" if not one. */
+const parkedKey = (m: Record<string, string>) => {
+  const source = (m.source ?? "").replace(/^approved:/, "");
+  return source.startsWith("routine:") && m.waiting_on ? [source, m.host ?? "", m.waiting_on].join("\n") : "";
+};
+const parkedAt = (m: Record<string, string>) => `${m.created ?? ""} ${m.id ?? ""}`;
+
+/** Newest parked copy per routine, host pin and `waiting_on`, read once per wake pass.
+ *  Copies parked on one condition wake together when it comes true and each repeats the same pass: macos-check
+ *  T-1742, T-1921 and T-2136 all woke on D-0002 at once (T-3085), and 1119 uptime-watch copies wait on D-0001.
+ *  Only the newest needs to run; the caller retires the older ones. */
+export function newestParkedCopies(): Map<string, { id: string; at: string }> {
+  const out = new Map<string, { id: string; at: string }>();
+  for (const p of list(P("tasks", "waiting"), /^T-.*\.md$/)) {
+    const m = readDoc(p).meta;
+    const key = parkedKey(m);
+    if (!key) continue;
+    const at = parkedAt(m);
+    if ((out.get(key)?.at ?? "") < at) out.set(key, { id: m.id, at });
+  }
+  return out;
+}
+
+/** Id of a newer copy of the same routine parked on the same `waiting_on` for the same host, else "". */
+export function newerParkedCopy(meta: Record<string, string>, newest = newestParkedCopies()): string {
+  const n = newest.get(parkedKey(meta));
+  return n && n.id !== meta.id && n.at > parkedAt(meta) ? n.id : "";
+}
+
+/** Retires a parked routine copy that a newer copy of the same wait replaces (see newerParkedCopy). */
+export function retireParkedCopy(path: string, newerId: string): void {
+  const { meta, body } = readDoc(path);
+  writeDoc(P("tasks", "rejected", `${meta.id}.md`), { ...meta, status: undefined, wake_at: undefined, approval: `superseded:${newerId}` },
+    body + `\n\n## Note\nsuperseded by ${newerId}, which waits on the same ${meta.waiting_on}\n`);
+  unlinkSync(path);
+}
+
 /** A copy waiting in the inbox for a capability no known host has never starts, and while it waits every later run is
  *  skipped as "still queued", so editing the routine's `requires` never takes effect (own-prs-ci T-0406 asked for
  *  cli:git, which no host reports, and held the routine from 2026-11-10 on). Retires such a copy to tasks/rejected
