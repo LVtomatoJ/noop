@@ -4513,13 +4513,15 @@ function AccountRows(props: { settings: Settings }) {
   const edit = (r: AccountRow) => {
     reset();
     editing.set(r.pref);
-    label.set(pref(r.pref).label ?? "");
-    prio.set(pref(r.pref).priority ? String(pref(r.pref).priority) : "");
+    // show what is in effect now, not just placeholders
+    label.set(pref(r.pref).label || r.fallback);
+    prio.set(String(Number(pref(r.pref).priority) || 0));
     open.set(true);
   };
   const savePref = (k: string) => {
     const p = prio().trim();
-    return st.save({ claude_accounts: { [k]: { label: label().trim(), priority: p ? Number(p) : null } } });
+    const l = label().trim(), fb = cur()?.fallback;
+    return st.save({ claude_accounts: { [k]: { label: l === fb ? "" : l, priority: p ? Number(p) : null } } });
   };
   /** Secret names of a Claude row's credentials. */
   const names = (r: AccountRow) => r.prefix ? { token: r.prefix + "TOKEN", key: r.prefix + "API_KEY", base: r.prefix + "BASE_URL" }
@@ -6987,6 +6989,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
     else if (drawer()) drawer.set(false);
     else if (replyTo()) replyTo.set(null);
     else if (focused()) composer?.blur();
+    else if (dialogStack.length) dialogStack[dialogStack.length - 1](); // close the top dialog, never the page under it
     else if (nav.routes().length > 1) nav.pop();
   }, { when: "always" });
 
@@ -7759,6 +7762,8 @@ function DropTarget(props: { files: string[] }) {
  * the footer's actions: a destructive one (`danger`) on the leading side, as quiet text, Cancel and the main action
  * on the trailing side.
  */
+/** Close callbacks of the open FormDialogs, newest last: the page-level Escape closes the top one first. */
+const dialogStack: (() => void)[] = [];
 function FormDialog(props: {
   testID: string;
   open: boolean;
@@ -7773,6 +7778,12 @@ function FormDialog(props: {
   scroll?: boolean;
   children: JSX.Element;
 }) {
+  effect(() => {
+    if (!props.open) return;
+    const close = () => untracked(() => props.onClose());
+    dialogStack.push(close);
+    cleanup(() => { const i = dialogStack.indexOf(close); if (i >= 0) dialogStack.splice(i, 1); });
+  });
   const body = <View style={{ gap: 18, paddingHorizontal: 24, paddingTop: 18, paddingBottom: 4 }}>{props.children}</View>;
   return (
     <Dialog

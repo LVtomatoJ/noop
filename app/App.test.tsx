@@ -2754,13 +2754,25 @@ describe("commands", () => {
     await app.press("id:account-huacnlee_apply");
     await app.waitFor("id:account-label");
     expect(app.value("id:account-token")).toBe(""); // the stored token is never shown; empty keeps it
+    // the current name and priority are filled in, not only shown as placeholders
+    expect(app.value("id:account-label")).toBe("huacnlee_apply");
+    expect(app.value("id:account-priority")).toBe("0");
+    // Escape closes the dialog and stays on the settings page
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => app.count("id:account-label") === 0);
+    expect(app.count("id:account-huacnlee_apply")).toBe(1);
+    await app.press("id:account-huacnlee_apply");
+    await app.waitFor("id:account-label");
+    await app.clear("id:account-label");
     await app.type("id:account-label", "Longbridge");
+    await app.clear("id:account-priority");
     await app.type("id:account-priority", "5");
     await app.press("id:account-save");
     await app.waitUntil(() => puts.some((p) => p.claude_accounts));
     expect(puts.find((p) => p.claude_accounts).claude_accounts).toEqual({ huacnlee_apply: { label: "Longbridge", priority: 5 } });
     // Codex is configured the same way
     await app.press("id:account-codex.default");
+    await app.clear("id:account-priority");
     await app.type("id:account-priority", "-1");
     await app.press("id:account-save");
     await app.waitUntil(() => puts.some((p) => p.claude_accounts?.["codex.default"]));
