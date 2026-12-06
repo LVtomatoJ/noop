@@ -354,7 +354,16 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   // followups are real work topics, so they still get the result's picks even when the task itself takes none
   const chans = taskChannels(meta, res.channels) || undefined;
   const followChans = chans ?? (resolveChannels(res.channels).join(",") || undefined);
+  // a rerun of the same task (woken from waiting, requeued) re-emits the followup it already spawned: reuse the open one
+  const openKids = openFollowups(meta.id);
   for (const f of followupsOf(res, depth > maxDepth ? 0 : 8)) {
+    const twin = sameFollowup(openKids, f.agent ?? agent, asText(f.requires));
+    if (twin) {
+      writeFileSync(twin.path, readFileSync(twin.path, "utf8") + `\n\n## Re-requested by ${meta.id} (${now()})\n${f.title}\n${f.body ?? ""}\n`);
+      children.push(twin.id);
+      journal(host, `  ↳ ${twin.id} (already open, not duplicated): ${f.title}`);
+      continue;
+    }
     const id = newTask(f.title, f.body ?? "", { agent: f.agent ?? agent, priority: f.priority ?? meta.priority, repo: f.repo, requires: f.requires, host: f.host,
       source: `followup:${meta.id}`, extra: { depth: String(depth), ...((f as any).difficulty === "hard" ? { difficulty: "hard" } : {}), ...(ownerWork ? { origin: "owner" } : {}), ...(delegated ? { parent: meta.id } : {}), ...(meta.origin_channel ? { origin_channel: meta.origin_channel } : {}), ...(followChans ? { channels: resolveChannels(followChans.split(",")).join(",") } : {}) } });
     children.push(id);
@@ -443,6 +452,24 @@ export function recordRunLimit(meta: Record<string, string>): number {
   meta.run_limits = String(hits);
   return hits;
 }
+
+/** Followups of `parent` that are still open (spawned by an earlier run of the same task). */
+export function openFollowups(parent: string): { id: string; path: string; agent: string; requires: string }[] {
+  return ["proposed", "inbox", "active", "waiting", "blocked"].flatMap((d) => list(P("tasks", d))).flatMap((path) => {
+    const m = readDoc(path).meta;
+    return m.source === `followup:${parent}` ? [{ id: m.id ?? basename(path, ".md"), path, agent: m.agent ?? "", requires: m.requires ?? "" }] : [];
+  });
+}
+
+/** An open followup for the same agent and the same machine requirement is the same job asked again
+ * (T-13646: T-H0135/T-H0139 were one iOS check spawned by two runs of T-13564 under different titles). */
+export const sameFollowup = <T extends { agent: string; requires: string }>(open: T[], agent: string, requires: string): T | undefined => {
+  // compare the machine part as newTask stores it: aliases normalised, the repo's cli:* tags it appends ignored
+  const norm = (r: string) => normalizeRequires(r).split(",").map((c) => c.trim()).filter((c) => c && !c.startsWith("cli:")).sort().join(",");
+  // only device/host checks: two different code followups for the same agent with no requirement are not the same job
+  if (!norm(requires)) return undefined;
+  return open.find((o) => o.agent === agent && norm(o.requires) === norm(requires));
+};
 
 /** The followups this run may spawn: the array the result spec asks for, minus entries with no usable title.
  *  The model writes this JSON, so an entry can be a bare string, `null`, or a body with no title at all — spawning it
