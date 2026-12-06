@@ -145,18 +145,30 @@ export async function uploadMedia(path: string, cfg: Cfg): Promise<string | null
   if (!url) return null;
   const fd = new FormData();
   fd.append("file", Bun.file(path), basename(path));
-  const r = await fetch(`${url.replace(/\/$/, "")}/api/media`, { method: "POST", body: fd, headers: { Authorization: `Bearer ${cfg.server?.token}` } }).catch(() => null);
-  return r?.ok ? ((await r.json()) as any).url : null;
+  try {
+    const r = await fetch(`${url.replace(/\/$/, "")}/api/media`, { method: "POST", body: fd, headers: { Authorization: `Bearer ${cfg.server?.token}` } });
+    if (!r.ok) { console.error(`uploadMedia ${url}: HTTP ${r.status}`); return null; }
+    return ((await r.json()) as any).url;
+  } catch (e) {
+    console.error(`uploadMedia ${url}: ${e}`);
+    return null;
+  }
 }
 
 /** Workers forward events to the primary so the chat timeline is complete. */
 export async function forwardEvent(e: Omit<Event, "id" | "ts">, cfg: Cfg) {
   const url = cfg.server?.url;
   if (!url) return false;
-  const r = await fetch(`${url.replace(/\/$/, "")}/api/events`, {
-    method: "POST", body: JSON.stringify(e), headers: { Authorization: `Bearer ${cfg.server?.token}`, "Content-Type": "application/json" },
-  }).catch(() => null);
-  return !!r?.ok;
+  try {
+    const r = await fetch(`${url.replace(/\/$/, "")}/api/events`, {
+      method: "POST", body: JSON.stringify(e), headers: { Authorization: `Bearer ${cfg.server?.token}`, "Content-Type": "application/json" },
+    });
+    if (!r.ok) { console.error(`forwardEvent ${url}: HTTP ${r.status}`); return false; }
+    return true;
+  } catch (e) {
+    console.error(`forwardEvent ${url}: ${e}`);
+    return false;
+  }
 }
 
 /** The last journal lines, for each task's timeline. */
