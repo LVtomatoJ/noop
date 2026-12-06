@@ -519,8 +519,11 @@ function yieldHeavy(meta: Record<string, string>, cfg: Cfg, myLoad: number, heav
 /** `weight: exclusive` is for benchmarks that must run undisturbed. It starts only on a host with 0 running tasks, and
  *  while it runs the host starts nothing else (see `exclusiveRunning`). Anti-starvation is kept simple and priority-based:
  *  when the best candidate this host could run is exclusive and the host is busy, the host starts nothing and drains;
- *  a lower-ranked exclusive task never holds the queue, it waits behind the others like any task. */
-export const isExclusive = (meta: Record<string, string>): boolean => meta.weight === "exclusive";
+ *  a lower-ranked exclusive task never holds the queue, it waits behind the others like any task.
+ *  A task that requires the `bench` capability is a measurement and is exclusive too, whatever its weight says: agents'
+ *  followups cannot set a weight, and parallel benchmark tasks on one host skewed each other's numbers (owner, T-13698). */
+export const isExclusive = (meta: Record<string, string>): boolean =>
+  meta.weight === "exclusive" || reqList(meta.requires).includes("bench");
 
 /** The exclusive task currently running on this host, if any (the tick loop starts nothing else while it runs). */
 export function exclusiveRunning(host: string, ids?: Set<string>): string | null {

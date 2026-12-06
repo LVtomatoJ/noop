@@ -1079,6 +1079,15 @@ test("pickTask: an exclusive task starts only on an idle host and, as the top ca
   } finally { rmSync(P("tasks", "active", "T-9043.md"), { force: true }); }
 });
 
+test("isExclusive: a task that requires the bench capability is exclusive whatever its weight", async () => {
+  const { isExclusive } = await import("../src/core");
+  expect(isExclusive({ weight: "normal", requires: "bench,gpu" })).toBe(true);
+  expect(isExclusive({ weight: "normal", requires: " gpu , bench" })).toBe(true);
+  expect(isExclusive({ weight: "exclusive", requires: "" })).toBe(true);
+  expect(isExclusive({ weight: "normal", requires: "os:linux,benchmark" })).toBe(false);
+  expect(isExclusive({ weight: "heavy" })).toBe(false);
+});
+
 test("pickTask: a higher-priority online machine with room takes the task first; a saturated one or a long wait does not hold it", async () => {
   const { pickTask, writeDoc, P, hostName } = await import("../src/core");
   const { writeFileSync, mkdirSync, rmSync } = await import("node:fs");
