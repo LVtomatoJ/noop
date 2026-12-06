@@ -865,6 +865,40 @@ test("gate_override relaxes only the approvable gates", () => {
     expect(relaxed).toContain(g);
 });
 
+// Claude Code's Bash rule matching as documented: `cmd:*` at the end is a legacy prefix rule; otherwise every `*` is a
+// wildcard over the rest of the (single, already split) subcommand.
+const ruleHits = (rule: string, command: string) => {
+  const body = rule.match(/^Bash\((.*)\)$/)![1]!;
+  if (body.endsWith(":*") && !body.slice(0, -2).includes("*")) return command.startsWith(body.slice(0, -2));
+  const re = body.split("*").map((p) => p.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*");
+  return new RegExp(`^${re}$`, "s").test(command);
+};
+
+test("every way of pushing to main or master is gated; agent branches and noop push are not", () => {
+  const deny = cliCommand("claude", {} as Cfg);
+  const rules = deny.filter((a) => a.startsWith("Bash("));
+  const gated = (c: string) => rules.some((r) => ruleHits(r, c));
+  for (const c of [
+    "git push origin main", "git push origin master", "git push -u origin main", "git push --set-upstream origin main",
+    "git push origin HEAD:main", "git push origin HEAD:refs/heads/main", "git push origin HEAD:master",
+    "git push origin agent/T-1-x:main", "git push origin +main", "git push origin +HEAD:main", "git push origin :main",
+    "git push origin refs/heads/main", "git push origin main --tags", "git push --force-with-lease origin HEAD:main",
+    "git push upstream main", "git -C /tmp/repo push origin HEAD:main", "git -C /tmp/repo push origin main",
+    "git push origin HEAD:refs/heads/master --no-verify", "git push origin +refs/heads/main", "git push --all origin",
+    "git push --mirror origin", "git push --force origin agent/x", "git push -f origin agent/x",
+  ]) expect([c, gated(c)]).toEqual([c, true]);
+  for (const c of [
+    "git push origin agent/T-J0438-push-gate", "git push -u origin agent/fix-main", "git push origin HEAD:agent/main-docs",
+    "git push origin HEAD:refs/heads/agent/x", "git push origin main-docs", "git -C /tmp/repo push origin agent/x",
+    "git push", "git pull --rebase origin main", "noop push", "noop push --dry-run", "git log origin/main",
+  ]) expect([c, gated(c)]).toEqual([c, false]);
+  // a `*` rule must never end in the legacy `:*`, or Claude Code would read its `*` literally
+  for (const r of rules) expect(r.includes("*") && /:\*\)$/.test(r) && r.slice(0, -3).includes("*")).toBe(false);
+  // an owner decision relaxes them like any other approvable gate
+  const relaxed = cliCommand("claude", {} as Cfg, true).filter((a) => a.startsWith("Bash("));
+  expect(relaxed.some((r) => ruleHits(r, "git push origin HEAD:main"))).toBe(false);
+});
+
 test("a model-emitted followup without a title cannot abort the run", async () => {
   const { asText, newTask, readDoc, P } = await import("../src/core");
   const { followupsOf } = await import("../src/cli");

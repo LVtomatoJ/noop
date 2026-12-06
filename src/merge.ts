@@ -126,7 +126,7 @@ export function mergePrompt(cfg: Cfg): string {
   const direct = directPushRepos(cfg);
   if (!repos.length && !direct.length) return "";
   const directText = direct.length
-    ? `In ${direct.join(", ")} the owner wants no PRs: commit, \`git pull --rebase\` onto the default branch, then run \`noop push\` in the checkout (it pushes HEAD to the default branch; plain \`git push origin main\` stays denied). Their open PRs merge with \`noop pr merge\` without waiting for CI.\n\n`
+    ? `In ${direct.join(", ")} the owner wants no PRs: commit, \`git pull --rebase\` onto the default branch, then run \`noop push\` in the checkout (it pushes HEAD to the default branch; any \`git push\` to main or master stays denied). Their open PRs merge with \`noop pr merge\` without waiting for CI.\n\n`
     : "";
   if (!repos.length) return `# Merging PRs\n${directText}`;
   return `# Merging PRs
