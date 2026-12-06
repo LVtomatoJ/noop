@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mergePrompt, mergeRefusals, parsePrRef, type PrState } from "../src/merge";
+import { agentMergeRepos, mergePrompt, mergeRefusals, parsePrRef, pushCmd, repoFromRemote, type PrState } from "../src/merge";
 
 const cfg = { gates: { agent_merge: ["huacnlee/omamail", "Huacnlee/Noop"] } };
 const green: PrState = {
@@ -50,4 +50,36 @@ test("prompt names the repos only when some are listed", () => {
   expect(mergePrompt({})).toBe("");
   expect(mergePrompt(cfg)).toContain("noop pr merge");
   expect(mergePrompt(cfg)).toContain("huacnlee/noop");
+});
+
+describe("direct_push", () => {
+  const docs = { gates: { agent_merge: ["huacnlee/noop"], direct_push: ["Longbridge/nsh-docs"] } };
+  test("direct_push repos merge without CI, others still need it", () => {
+    expect(agentMergeRepos(docs)).toEqual(["huacnlee/noop", "longbridge/nsh-docs"]);
+    expect(mergeRefusals(docs, "longbridge/nsh-docs", { ...green, statusCheckRollup: [] })).toEqual([]);
+    expect(mergeRefusals(docs, "huacnlee/noop", { ...green, statusCheckRollup: [] })[0]).toContain("no CI checks");
+    expect(mergeRefusals(docs, "longbridge/nsh-docs", { ...green, statusCheckRollup: [], mergeable: "CONFLICTING" })).toEqual(["PR has merge conflicts"]);
+  });
+  test("repoFromRemote reads https and ssh urls", () => {
+    expect(repoFromRemote("https://github.com/longbridge/nsh-docs.git\n")).toBe("longbridge/nsh-docs");
+    expect(repoFromRemote("git@github.com:longbridge/nsh-docs.git")).toBe("longbridge/nsh-docs");
+    expect(repoFromRemote("https://github.com/longbridge/nsh-docs")).toBe("longbridge/nsh-docs");
+    expect(repoFromRemote("https://example.com/x/y")).toBeNull();
+    expect(repoFromRemote("https://evil.example/github.com/longbridge/nsh-docs")).toBeNull();
+  });
+  test("noop push refuses repos outside direct_push", async () => {
+    const dir = `${require("os").tmpdir()}/noop-push-${process.pid}`;
+    Bun.spawnSync(["git", "init", "-q", dir]);
+    Bun.spawnSync(["git", "-C", dir, "remote", "add", "origin", "https://github.com/longbridge/nsh.git"]);
+    await expect(pushCmd(docs, dir, { dryRun: true })).rejects.toThrow("not in [gates] direct_push");
+    Bun.spawnSync(["git", "-C", dir, "remote", "set-url", "origin", "git@github.com:longbridge/nsh-docs.git"]);
+    expect(await pushCmd(docs, dir, { dryRun: true })).toContain("allowed");
+    Bun.spawnSync(["git", "-C", dir, "config", "remote.origin.pushurl", "git@github.com:longbridge/nsh.git"]);
+    await expect(pushCmd(docs, dir, { dryRun: true })).rejects.toThrow("not in [gates] direct_push");
+    require("fs").rmSync(dir, { recursive: true, force: true });
+  });
+  test("prompt explains noop push for direct_push repos", () => {
+    expect(mergePrompt(docs)).toContain("noop push");
+    expect(mergePrompt({ gates: { direct_push: ["longbridge/nsh-docs"] } })).toContain("longbridge/nsh-docs");
+  });
 });

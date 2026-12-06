@@ -14,8 +14,14 @@ export type PrState = {
   statusCheckRollup: { __typename?: string; name?: string; context?: string; status?: string; conclusion?: string; state?: string }[];
 };
 
-export const agentMergeRepos = (cfg: Cfg): string[] =>
-  [cfg.gates?.agent_merge ?? []].flat().map((r) => String(r).trim().toLowerCase()).filter(Boolean);
+const repoList = (v: unknown): string[] => [v ?? []].flat().map((r) => String(r).trim().toLowerCase()).filter(Boolean);
+
+/** `[gates] direct_push`: repos without review or CI (docs) where agents write straight to the default branch,
+ *  e.g. longbridge/nsh-docs (owner T-13717, 2026-12-06: "以后 nsh-docs 不需要开 PR，直接合并"). */
+export const directPushRepos = (cfg: Cfg): string[] => repoList(cfg.gates?.direct_push);
+
+/** Repos whose PRs `noop pr merge` may merge: `[gates] agent_merge` plus `direct_push`. */
+export const agentMergeRepos = (cfg: Cfg): string[] => [...new Set([...repoList(cfg.gates?.agent_merge), ...directPushRepos(cfg)])];
 
 /** `https://github.com/o/r/pull/12`, `o/r#12`, or `12` with `-R o/r`. */
 export function parsePrRef(ref: string, repo?: string): { repo: string; number: number } | null {
@@ -42,7 +48,8 @@ export function mergeRefusals(cfg: Cfg, repo: string, pr: PrState | null): strin
   if (pr.reviewDecision === "CHANGES_REQUESTED") why.push("a review requested changes");
   if (pr.mergeStateStatus === "BLOCKED") why.push("branch protection blocks it (a required check or review is missing)");
   const checks = pr.statusCheckRollup ?? [];
-  if (!checks.length) why.push("no CI checks reported (fork runs waiting for approval show none): wait or ask the owner");
+  // direct_push repos have no CI by design: a PR there is merged as soon as it is conflict-free
+  if (!checks.length && !directPushRepos(cfg).includes(repo.toLowerCase())) why.push("no CI checks reported (fork runs waiting for approval show none): wait or ask the owner");
   for (const c of checks) {
     const name = c.name ?? c.context ?? "check";
     // CheckRun: status + conclusion; StatusContext: state
@@ -79,12 +86,51 @@ export async function prMergeCmd(cfg: Cfg, ref: string, o: { repo?: string; meth
   return `merged ${label} at ${pr!.headRefOid.slice(0, 9)} (--${method})`;
 }
 
+/** owner/repo from a GitHub remote URL (https or ssh). */
+export function repoFromRemote(url: string): string | null {
+  const m = url.trim().match(/^(?:https:\/\/(?:[^@/]+@)?|ssh:\/\/git@|git@)github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i);
+  return m ? m[1].toLowerCase() : null;
+}
+
+async function git(cwd: string, args: string[]): Promise<{ code: number; out: string; err: string }> {
+  const p = Bun.spawn(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+  return { code: await p.exited, out, err };
+}
+
+/** `noop push`: push the checkout's HEAD to origin's default branch, only for `[gates] direct_push` repos.
+ *  `git push origin main` stays gated for agents everywhere; this checks the repo in code first. */
+export async function pushCmd(cfg: Cfg, cwd: string, o: { dryRun?: boolean } = {}): Promise<string> {
+  // --push: the URL git really pushes to (pushurl / pushInsteadOf), every one of them must be listed
+  const remote = await git(cwd, ["remote", "get-url", "--push", "--all", "origin"]);
+  if (remote.code !== 0) throw new Error(`no origin remote in ${cwd}`);
+  const urls = remote.out.split("\n").map((u) => u.trim()).filter(Boolean);
+  const repos = urls.map(repoFromRemote);
+  const allowed = directPushRepos(cfg);
+  const bad = urls.filter((_, i) => !repos[i] || !allowed.includes(repos[i]!));
+  if (!urls.length || bad.length)
+    throw new Error(`${bad.join(", ") || "origin"} is not in [gates] direct_push (${allowed.join(", ") || "empty"}): open a PR instead`);
+  const repo = repos[0]!;
+  const head = await git(cwd, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]);
+  const branch = head.code === 0 ? head.out.trim().replace(/^origin\//, "") : "main";
+  const sha = (await git(cwd, ["rev-parse", "HEAD"])).out.trim();
+  if (o.dryRun) return `would push ${sha.slice(0, 9)} to ${repo} ${branch}: allowed`;
+  const r = await git(cwd, ["push", "origin", `HEAD:refs/heads/${branch}`]);
+  if (r.code !== 0) throw new Error(`git push to ${repo} ${branch} failed (fetch, rebase onto origin/${branch}, retry): ${(r.err || r.out).trim()}`);
+  return `pushed ${sha.slice(0, 9)} to ${repo} ${branch}`;
+}
+
 /** Prompt lines for agents, only when the owner listed repos. */
 export function mergePrompt(cfg: Cfg): string {
-  const repos = agentMergeRepos(cfg);
-  if (!repos.length) return "";
+  const repos = repoList(cfg.gates?.agent_merge);
+  const direct = directPushRepos(cfg);
+  if (!repos.length && !direct.length) return "";
+  const directText = direct.length
+    ? `In ${direct.join(", ")} the owner wants no PRs: commit, \`git pull --rebase\` onto the default branch, then run \`noop push\` in the checkout (it pushes HEAD to the default branch; plain \`git push origin main\` stays denied). Their open PRs merge with \`noop pr merge\` without waiting for CI.\n\n`
+    : "";
+  if (!repos.length) return `# Merging PRs\n${directText}`;
   return `# Merging PRs
 \`gh pr merge\` is denied to you unless an owner decision approved it. In ${repos.join(", ")} the owner lets agents merge green PRs: run \`noop pr merge <PR url>\` (add \`--method merge|rebase\` if the repo disallows squash). It merges only an open, non-draft PR without conflicts or requested changes whose CI checks all passed, pinned to the head it checked. If it refuses, do not work around it: wait for CI or ask the owner. Every other repo still needs the owner's decision.
 
-`;
+${directText}`;
 }
