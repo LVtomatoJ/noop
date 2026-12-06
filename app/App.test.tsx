@@ -1053,7 +1053,7 @@ describe("channel", () => {
     await app.waitFor("id:cancel-task");
   });
 
-  test("settings offers a shell update after OTA, and it opens NSH's update window with the release notes", async () => {
+  test("a downloaded OTA keeps its restart while settings offers the newer shell in NSH's update window", async () => {
     const calls: string[] = [];
     const prompts: unknown[] = [];
     let downloads = 0;
@@ -1078,7 +1078,8 @@ describe("channel", () => {
     expect(calls).toEqual(["package-check", "package-download", "shell-check"]);
     expect(downloads).toBe(0);
     expect(app.shows("id:shell-update-dot")).toBe(true);
-    expect(app.shows("id:app-update")).toBe(false);
+    // The OTA is not hidden behind the shell: the sidebar still restarts into it.
+    expect(app.shows("id:app-update")).toBe(true);
     await app.press("label:Update shell to 0.3.19");
     // NSH's window shows the notes, then downloads and installs; the button itself downloads nothing.
     await app.waitUntil(() => prompts.some((o) => (o as { quiet?: boolean }).quiet === false));

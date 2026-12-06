@@ -75,7 +75,7 @@ import { keepMainWindow, setupTray, type TrayChat } from "./tray";
 import { setupAppMenu, type MenuChat } from "./app-menu";
 import { createTimelineWindow } from "./timeline";
 import { ShellUpdate } from "./shell-update";
-import { CHECK_EVERY_MS, createUpdates, shellLine, type ShellInfo, type UpdateState } from "./update";
+import { CHECK_EVERY_MS, createUpdates, shellLine, type ShellInfo, type ShellUpdateState, type UpdateState } from "./update";
 import {
   alpha,
   colors,
@@ -3323,6 +3323,7 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; onRules: () => void
 // ---------------------------------------------------------------- app updates
 
 const appUpdate = signal<UpdateState>({ kind: "none" });
+const shellUpdate = signal<ShellUpdateState | null>(null);
 const updates = createUpdates(
   {
     check: checkForUpdate,
@@ -3332,6 +3333,8 @@ const updates = createUpdates(
     packages: { check: checkForPackage, download: () => downloadPackage(), restart: platform.os === "ios" || platform.os === "android" ? null : restartToPackage },
   },
   (state) => appUpdate.set(state),
+  // iOS takes code by OTA only: its App Store build may still be in review when a release ships, so no shell offer.
+  { onShell: (state) => shellUpdate.set(state), offerShell: platform.os !== "ios" },
 );
 /**
  * NSH's built-in update window (Sparkle-style): the new app version, its release notes, Skip This Version, Remind Me
@@ -3373,7 +3376,7 @@ function UpdateRow(props: { onRestart: () => void }) {
     else if (u.kind !== "installing") props.onRestart();
   };
   return (
-    <If when={state().kind !== "none" && state().kind !== "staged" && state().kind !== "shell"}>
+    <If when={state().kind !== "none" && state().kind !== "staged"}>
       <View
         role="button"
         testID="app-update"
@@ -5062,7 +5065,7 @@ function VersionRows(props: { hub: Hub; onMachine?: (host: string) => void }) {
   const phone = platform.os === "ios" || platform.os === "android";
   const checkedText = () => {
     const u = appUpdate();
-    const v = u.kind === "none" ? "" : u.version;
+    const v = checked() === "shell" ? (u.kind === "link" ? u.version : shellUpdate()?.version ?? "") : u.kind === "none" ? "" : u.version;
     switch (checked()) {
       case "ready": return phone ? L(`${v} is downloaded. Reopen Noop to use it.`, `${v} 已下载，重新打开 Noop 即可使用。`) : L(`${v} is downloaded. Restart from the sidebar to use it.`, `${v} 已下载，在侧边栏点重启即可更新。`);
       case "shell": return L(`The code is up to date. A new app shell ${v} is available below.`, `代码已是最新；有新外壳 ${v}，可在下方更新。`);
@@ -5079,7 +5082,7 @@ function VersionRows(props: { hub: Hub; onMachine?: (host: string) => void }) {
         trailing={<Button label={checking() ? L("Checking…", "检查中…") : L("Check for updates", "检查更新")} size="sm" variant="secondary" loading={checking()} disabled={checking()} onPress={() => void checkNow()} testID="check-update" />}
         below={<If when={checked()}><Text testID="check-update-result" style={{ fontSize: 13, lineHeight: 18, color: checked() === "failed" ? colors.danger : colors.muted }}>{checkedText()}</Text></If>} />
       <If when={shell}>
-        <SetRow label={L("App shell", "外壳")} value={shell?.tone === "ok" ? shellText : undefined} detail={shell?.tone === "bad" ? shellText : undefined} tone={shell?.tone === "bad" ? "danger" : undefined} testID="version-shell" below={<ShellUpdate state={appUpdate()} onUpdate={() => void (promptForUpdate ? askForUpdate(false) : updates.installShell())} />} />
+        <SetRow label={L("App shell", "外壳")} value={shell?.tone === "ok" ? shellText : undefined} detail={shell?.tone === "bad" ? shellText : undefined} tone={shell?.tone === "bad" ? "danger" : undefined} testID="version-shell" below={<ShellUpdate state={shellUpdate()} onUpdate={() => void (promptForUpdate ? askForUpdate(false) : updates.installShell())} />} />
       </If>
       <Each of={hosts()} key={(h) => h.host}>
         {(h) => {
