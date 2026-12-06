@@ -816,8 +816,7 @@ function Media(props: { hub: Hub; path: string; /** Every attachment of its mess
       open={zoomed()}
       animation="fade"
       onOpenChange={({ open }) => !open && zoomed.set(false)}
-      backdropClass="bg-scrim"
-      style={{ flex: 1, padding: 24, pointerEvents: "box-none" }}
+      {...viewerDialog()}
     >
       {/* laid out afresh at each opening: a pager kept from an earlier, smaller window sat off-center */}
       <If when={zoomed()}>
@@ -947,6 +946,17 @@ function MediaStrip(props: { hub: Hub; paths: string[]; gap: number }) {
   );
 }
 
+/**
+ * The full-size viewer's Dialog. Phones show it like the system photo viewer: full screen on black, no inset, border or
+ * shadow. Desktops keep it inset over the scrim.
+ */
+function viewerDialog() {
+  const phone = platform.os === "ios" || platform.os === "android";
+  return phone
+    ? { backdropStyle: { backgroundColor: "#000000" } as ViewStyle, style: { flex: 1, padding: 0, borderWidth: 0, borderRadius: 0, boxShadow: "none", backgroundColor: "#000000" } as ViewStyle }
+    : { backdropClass: "bg-scrim", style: { flex: 1, padding: 24, pointerEvents: "box-none" } as ViewStyle };
+}
+
 /** The full-size viewer's zoom: up to 4x, the desktop buttons step by 1.5x. */
 const ZOOM_MAX = 4;
 const ZOOM_STEP = 1.5;
@@ -1028,6 +1038,7 @@ function ImagePager(props: { urls: string[]; start: () => number; /** The viewer
                   centerContent
                   scrollEventThrottle={50}
                   onScroll={(e) => scales[i()]?.set(e.zoomScale)}
+                  scrollbar={false}
                   style={{ flex: 1 }}
                 >
                   <View
@@ -7361,8 +7372,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                       open={viewing() != null}
                       animation="fade"
                       onOpenChange={({ open }) => !open && viewing.set(null)}
-                      backdropClass="bg-scrim"
-                      style={{ flex: 1, padding: 24, pointerEvents: "box-none" }}
+                      {...viewerDialog()}
                     >
                       <If when={viewing() != null}>
                         <ImagePager urls={imageAttachments().map((a) => a.preview)} start={viewingIndex} onClose={() => viewing.set(null)} />
