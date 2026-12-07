@@ -2770,6 +2770,52 @@ describe("commands", () => {
     expect(app.count("id:secret-row-CLAUDE_ACCOUNT_GATEWAY_API_KEY")).toBe(0);
   });
 
+  test("settings keeps several API keys and hosts on one Claude account", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    const sent: any[] = [];
+    let keys: { name: string; updated: string }[] = [
+      { name: "CLAUDE_ACCOUNT_GW_API_KEY", updated: "2026-12-01T00:00:00Z" },
+      { name: "CLAUDE_ACCOUNT_GW_BASE_URL", updated: "2026-12-01T00:00:00Z" },
+    ];
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
+      [`PUT ${URL}/api/secrets`]: (r: { body?: string | null }) => {
+        const b = JSON.parse(r.body!); sent.push(b);
+        keys = keys.filter((k) => k.name !== b.name);
+        if (b.value) keys.push({ name: b.name, updated: "2026-12-07T00:00:00Z" });
+        return { body: { secrets: keys } };
+      },
+    } });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-claude");
+    await app.waitFor("text:Claude · API Key · Host · priority 0");
+    await app.press("id:account-gw");
+    await app.waitFor("id:account-keys");
+    // the only key cannot be deleted on its own (Delete removes the account)
+    expect(app.count("id:account-keys-delete-0")).toBe(0);
+    await app.type("id:account-key", "sk-two, sk-three");
+    await app.type("id:account-base", "https://b.example.com");
+    await app.press("id:account-save");
+    await app.waitUntil(() => sent.length === 3);
+    expect(sent).toEqual([
+      { name: "CLAUDE_ACCOUNT_GW_API_KEY_2", value: "sk-two" },
+      { name: "CLAUDE_ACCOUNT_GW_API_KEY_3", value: "sk-three" },
+      { name: "CLAUDE_ACCOUNT_GW_BASE_URL_2", value: "https://b.example.com" },
+    ]);
+    await app.waitFor("text:Claude · 3 API Keys · 2 Hosts · priority 0");
+    // none of them shows up as an MCP key
+    await app.press("id:settings-tab-mcp");
+    expect(app.count("id:secret-row-CLAUDE_ACCOUNT_GW_API_KEY_2")).toBe(0);
+    await app.press("id:settings-tab-claude");
+    await app.press("id:account-gw");
+    await app.waitFor("id:account-keys-delete-1");
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/multi-key-editor.png`);
+    expect(app.shows("text:sk-two")).toBe(false);
+    expect(app.count("id:account-hosts-delete-1")).toBe(1);
+  });
+
   test("settings renames a Claude account and sets its priority", async () => {
     const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
     const keys = [{ name: "CLAUDE_ACCOUNT_HUACNLEE_APPLY_TOKEN", updated: "2026-12-05T00:00:00Z" }];

@@ -4518,7 +4518,15 @@ type AccountRow = { pref: string; cli: "claude" | "codex" | "agy"; kind: "oauth"
 
 /** Named Claude accounts, each stored as shared keys CLAUDE_ACCOUNT_<NAME>_TOKEN, or _API_KEY with an optional
  *  _BASE_URL (src/accounts.ts namedAccounts). Every machine can use them; the machine page picks one or Auto. */
-const ACCOUNT_KEY = /^CLAUDE_ACCOUNT_([A-Z0-9]+(?:_[A-Z0-9]+)*?)_(TOKEN|API_KEY|BASE_URL)$/;
+const ACCOUNT_KEY = /^CLAUDE_ACCOUNT_([A-Z0-9]+(?:_[A-Z0-9]+)*?)_(TOKEN|API_KEY|BASE_URL)(?:_([2-9]|[1-9]\d))?$/;
+/** The team API account's extra keys and hosts: ANTHROPIC_API_KEY_2, ANTHROPIC_BASE_URL_2 … */
+const TEAM_API_KEY = /^ANTHROPIC_(API_KEY|BASE_URL)(?:_([2-9]|[1-9]\d))?$/;
+/** A secret and its numbered siblings (NAME, NAME_2 …), in use order: an API account's keys or hosts. */
+const numberedNames = (all: { name: string }[], base: string) =>
+  all.flatMap((k) => { const m = k.name.match(new RegExp(`^${base}(?:_([2-9]|[1-9]\\d))?$`)); return m ? [{ name: k.name, n: m[1] ? +m[1] : 1 }] : []; })
+    .sort((a, b) => a.n - b.n);
+/** Several keys or hosts pasted at once: split on commas, spaces or new lines. */
+const splitValues = (v: string) => v.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
 /** Settings → Accounts: every AI account in one list, each with its own name, priority and credentials. */
 function AccountRows(props: { settings: Settings }) {
   const st = props.settings;
@@ -4532,13 +4540,14 @@ function AccountRows(props: { settings: Settings }) {
     const has = (n: string) => secrets.some((k) => k.name === n);
     const rows: AccountRow[] = [];
     if (has("CLAUDE_CODE_OAUTH_TOKEN")) rows.push({ pref: "default", cli: "claude", kind: "oauth", fallback: "claude", keys: ["CLAUDE_CODE_OAUTH_TOKEN"] });
-    if (has("ANTHROPIC_API_KEY")) rows.push({ pref: "api", cli: "claude", kind: "api", fallback: "claude-api", keys: ["ANTHROPIC_API_KEY", ...(has("ANTHROPIC_BASE_URL") ? ["ANTHROPIC_BASE_URL"] : [])], host: has("ANTHROPIC_BASE_URL") });
+    const team = secrets.filter((k) => TEAM_API_KEY.test(k.name));
+    if (team.some((k) => k.name.startsWith("ANTHROPIC_API_KEY"))) rows.push({ pref: "api", cli: "claude", kind: "api", fallback: "claude-api", keys: team.map((k) => k.name), host: team.some((k) => k.name.startsWith("ANTHROPIC_BASE_URL")) });
     const named = new Map<string, AccountRow>();
     for (const k of secrets) {
       const x = k.name.match(ACCOUNT_KEY);
       if (!x) continue;
       const r = named.get(x[1]) ?? { pref: x[1].toLowerCase(), cli: "claude" as const, kind: "api" as const, fallback: x[1].toLowerCase(), keys: [], prefix: `CLAUDE_ACCOUNT_${x[1]}_` };
-      if (x[2] === "TOKEN") r.kind = "oauth";
+      if (x[2] === "TOKEN" && !x[3]) r.kind = "oauth";
       if (x[2] === "BASE_URL") r.host = true;
       r.keys.push(k.name);
       named.set(x[1], r);
@@ -4554,7 +4563,13 @@ function AccountRows(props: { settings: Settings }) {
   const shown = (r: AccountRow) => pref(r.pref).label || r.fallback;
   const kindText = (r: AccountRow) => r.cli === "codex" ? L("Codex · each machine's own login", "Codex · 各机器自己的登录")
     : r.cli === "agy" ? L("Antigravity · each machine's own sign-in", "Antigravity · 各机器自己的登录")
-    : r.kind === "oauth" ? L("Claude · subscription token", "Claude · 订阅令牌") : r.host ? "Claude · API Key + Host" : "Claude · API Key";
+    : r.kind === "oauth" ? L("Claude · subscription token", "Claude · 订阅令牌") : apiKindText(r);
+  /** "Claude · 2 API Keys · 3 Hosts" for an API account; one of each reads as before. */
+  const apiKindText = (r: AccountRow) => {
+    const all = st.secrets() ?? [], n = names(r);
+    const k = numberedNames(all, n.key).length, h = numberedNames(all, n.base).length;
+    return ["Claude", k > 1 ? L(`${k} API Keys`, `${k} 个 API Key`) : "API Key", ...(h > 1 ? [L(`${h} Hosts`, `${h} 个 Host`)] : h ? ["Host"] : [])].join(" · ");
+  };
 
   const open = signal(false);
   /** The row being edited (its pref key), "" while adding a new account. */
@@ -4564,7 +4579,7 @@ function AccountRows(props: { settings: Settings }) {
   const cur = () => list().find((r) => r.pref === editing());
   const prioOk = () => !prio().trim() || /^-?\d{1,2}$/.test(prio().trim());
   const clean = () => name().trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "");
-  const ok = () => prioOk() && (editing() ? true : !!clean() && (kind() === "oauth" ? !!token().trim() : !!key().trim()));
+  const ok = () => prioOk() && (editing() ? true : !!clean() && (kind() === "oauth" ? !!token().trim() : splitValues(key()).length > 0));
   const reset = () => { editing.set(""); name.set(""); kind.set("oauth"); token.set(""); key.set(""); base.set(""); note.set(""); label.set(""); prio.set(""); };
   const edit = (r: AccountRow) => {
     reset();
@@ -4595,8 +4610,8 @@ function AccountRows(props: { settings: Settings }) {
       const n = names(r);
       let done = true;
       if (r.kind === "oauth" && token().trim()) done = await st.putSecret(n.token, token().trim());
-      if (r.kind === "api" && key().trim()) done = await st.putSecret(n.key, key().trim());
-      if (r.kind === "api" && done && base().trim()) done = await st.putSecret(n.base, base().trim());
+      if (r.kind === "api" && done) done = await addNumbered(n.key, splitValues(key()));
+      if (r.kind === "api" && done) done = await addNumbered(n.base, splitValues(base()));
       if (done) { open.set(false); await savePref(r.pref); }
       return;
     }
@@ -4605,9 +4620,29 @@ function AccountRows(props: { settings: Settings }) {
     if (list().some((a) => a.prefix === `CLAUDE_ACCOUNT_${n}_`)) return note.set(L(`“${n.toLowerCase()}” already exists`, `已经有「${n.toLowerCase()}」了`));
     const p = `CLAUDE_ACCOUNT_${n}_`;
     const done = kind() === "oauth" ? await st.putSecret(p + "TOKEN", token().trim())
-      : (await st.putSecret(p + "API_KEY", key().trim())) && (!base().trim() || (await st.putSecret(p + "BASE_URL", base().trim())));
+      : (await addNumbered(p + "API_KEY", splitValues(key()))) && (await addNumbered(p + "BASE_URL", splitValues(base())));
     // a new account starts switched on, even when a deleted one of the same name had been switched off
     if (done) { await st.save({ claude_accounts: { [n.toLowerCase()]: { enabled: true } } }); if (label().trim() || prio().trim()) await savePref(n.toLowerCase()); open.set(false); reset(); }
+  };
+  /** Store new keys or hosts after the ones already there: NAME first, then NAME_2, NAME_3 … */
+  const addNumbered = async (base: string, values: string[]) => {
+    let next = Math.max(0, ...numberedNames(st.secrets() ?? [], base).map((x) => x.n));
+    for (const v of values) {
+      next++;
+      if (next > 99 || !(await st.putSecret(next === 1 ? base : `${base}_${next}`, v))) return false;
+    }
+    return true;
+  };
+  /** The stored keys (or hosts) of the account being edited, as rows with their own delete. */
+  const storedOf = (which: "key" | "base") => { const r = cur(); return r ? numberedNames(st.secrets() ?? [], names(r)[which]) : []; };
+  const removeOne = async (which: "key" | "base", name: string, i: number) => {
+    const what = which === "key" ? `API Key ${i + 1}` : `Host ${i + 1}`;
+    const res = await AlertDialog.show({
+      title: L(`Delete ${what}?`, `删除 ${what}？`),
+      description: L("Machines stop using it within a minute; the others keep their order.", "各机器一分钟内停止使用它，其余的按原顺序继续使用。"),
+      actions: [{ id: "cancel", label: L("Cancel", "取消"), role: "cancel" }, { id: "delete", label: L("Delete", "删除"), role: "destructive" }],
+    });
+    if (res.action === "delete") await st.putSecret(name, null);
   };
   const remove = async (r: AccountRow) => {
     const res = await AlertDialog.show({
@@ -4665,9 +4700,18 @@ function AccountRows(props: { settings: Settings }) {
             hint={editing() ? storedHint() : L("Run `claude setup-token` and paste what it prints", "运行 `claude setup-token`，粘贴输出的令牌")} />
         </If>
         <If when={(editing() ? cur()?.kind : kind()) === "api"}>
-          <Field label="API Key" value={key()} onChange={key.set} masked testID="account-key"
-            placeholder={cur() ? stored(names(cur()!).key) : undefined} hint={editing() ? storedHint() : undefined} />
-          <Field label="Host" value={base()} onChange={base.set} placeholder="https://api.anthropic.com" testID="account-base" hint={L("Optional, for a gateway or proxy", "可选，用于网关或代理")} />
+          <If when={editing()}>
+            <StoredList title="API Keys" items={storedOf("key")} label={(i) => `API Key ${i + 1}`} at={(n) => (st.secrets() ?? []).find((k) => k.name === n)?.updated?.slice(0, 10)}
+              canDelete={storedOf("key").length > 1} onDelete={(n, i) => void removeOne("key", n, i)} testID="account-keys" />
+          </If>
+          <Field label={editing() ? L("Add API Keys", "添加 API Key") : "API Key"} value={key()} onChange={key.set} masked testID="account-key"
+            hint={L("Several at once: separate with commas or spaces. Used in order; when one runs out of quota the next takes over.", "可一次填多个，用逗号或空格分隔。按顺序使用，一个额度用完自动换下一个。")} />
+          <If when={editing() && storedOf("base").length}>
+            <StoredList title="Hosts" items={storedOf("base")} label={(i) => `Host ${i + 1}`} at={(n) => (st.secrets() ?? []).find((k) => k.name === n)?.updated?.slice(0, 10)}
+              canDelete onDelete={(n, i) => void removeOne("base", n, i)} testID="account-hosts" />
+          </If>
+          <Field label={editing() ? L("Add Hosts", "添加 Host") : "Host"} value={base()} onChange={base.set} placeholder="https://api.anthropic.com" testID="account-base"
+            hint={L("Optional, for a gateway or proxy. Several at once: separate with commas or spaces; when one cannot be reached the next is used with the same key.", "可选，用于网关或代理。可一次填多个，用逗号或空格分隔；一个连不上时，用同一个 Key 换下一个 Host。")} />
         </If>
         <If when={cur()?.cli === "codex"}>
           <Text style={{ fontSize: 13, color: colors.faint }}>{L("Codex signs in on each machine with `codex login`; nothing to paste here.", "Codex 在各机器上用 `codex login` 登录，这里不需要填写令牌。")}</Text>
@@ -4680,6 +4724,29 @@ function AccountRows(props: { settings: Settings }) {
         <If when={note()}><Text style={{ fontSize: 13, color: colors.danger }}>{note()}</Text></If>
       </FormDialog>
     </>
+  );
+}
+
+/** An API account's stored keys or hosts inside its editor: values never come back, so each row says when it was saved. */
+function StoredList(props: { title: string; items: { name: string }[]; label: (i: number) => string; at: (name: string) => string | undefined;
+  canDelete?: boolean; onDelete: (name: string, i: number) => void; testID: string }) {
+  return (
+    <View testID={props.testID} style={{ gap: 6 }}>
+      <Text style={{ fontSize: 13, fontWeight: "600", color: colors.text }}>{props.title}</Text>
+      <Each of={props.items} key={(x) => x.name}>
+        {(x, i) => (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 28 }}>
+            <Text style={{ fontSize: 13.5, color: colors.text }}>{props.label(i())}</Text>
+            <Text style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>
+              {props.at(x().name) ? L(`saved ${props.at(x().name)}`, `${props.at(x().name)} 保存`) : L("saved", "已保存")}
+            </Text>
+            <If when={props.canDelete}>
+              <IconButton icon="close" size="sm" label={L(`Delete ${props.label(i())}`, `删除 ${props.label(i())}`)} onPress={() => props.onDelete(x().name, i())} testID={`${props.testID}-delete-${i()}`} />
+            </If>
+          </View>
+        )}
+      </Each>
+    </View>
   );
 }
 
@@ -5003,7 +5070,7 @@ function SecretRows(props: { settings: Settings }) {
   const d = st.secretDraft;
   void st.loadSecrets();
   const open = (name?: string) => { d.name.set(name ?? ""); d.value.set(""); d.note.set(""); d.editing.set(name ?? ""); };
-  const list = () => (st.secrets() ?? []).filter((k) => !CLAUDE_KEYS.some((c) => c.name === k.name) && !ACCOUNT_KEY.test(k.name));
+  const list = () => (st.secrets() ?? []).filter((k) => !CLAUDE_KEYS.some((c) => c.name === k.name) && !ACCOUNT_KEY.test(k.name) && !TEAM_API_KEY.test(k.name));
   return (
     <>
       <Each of={list()} key={(k) => k.name}>
