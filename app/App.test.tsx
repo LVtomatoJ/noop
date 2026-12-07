@@ -848,7 +848,7 @@ describe("channel", () => {
     await app.waitFor("早就做完了");
   });
 
-  test("insights: unchecked work by machine with its oldest tasks, ignore what is finished, one verify message per group, due experiments only", async () => {
+  test("insights: unchecked work by machine, newest first, ignore what is finished, one verify message per group, due experiments only", async () => {
     const posts: { text: string }[] = [];
     const dismissed: string[][] = [];
     const app = await open("./App.tsx", {
@@ -874,11 +874,12 @@ describe("channel", () => {
     });
     await app.waitFor("Channel");
     await app.press("label:Insights");
-    await app.waitFor("修复登录页");
-    expect(app.shows("4 · oldest 9 days")).toBe(true);
-    expect(app.shows("换图标")).toBe(false);
-    await app.press("id:insight-verify-macos-more");
+    // newest first, even from a main machine that still sends them oldest first
     await app.waitFor("换图标");
+    expect(app.shows("4 · oldest 9 days")).toBe(true);
+    expect(app.shows("修复登录页")).toBe(false);
+    await app.press("id:insight-verify-macos-more");
+    await app.waitFor("修复登录页");
     await app.press("id:insight-task-T-2005-ignore");
     await app.waitFor("3 · oldest 9 days");
     expect(dismissed).toEqual([["T-2005"]]);

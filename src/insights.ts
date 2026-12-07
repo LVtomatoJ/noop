@@ -8,8 +8,8 @@ import { DATA, list, readDoc, writeDoc } from "./core";
 
 export type VerifyKey = "macos" | "ios" | "android" | "windows" | "screenshot";
 export type VerifyTask = { id: string; title: string; days: number };
-/** `oldest` holds the 3 longest-waiting tasks; `tasks` every task, oldest first (the "show all" list); `ids` the same
- *  tasks' ids, for the dispatch message. */
+/** `tasks` every task, newest first (the app shows the first 3, then "show all"); `ids` the same tasks' ids, for the
+ *  dispatch message; `oldest` the 3 longest-waiting tasks, kept for apps older than `tasks`. */
 export type VerifyGroup = { key: VerifyKey; ids: string[]; oldestDays: number; oldest: VerifyTask[]; tasks: VerifyTask[] };
 /** `current` is the ledger's "now: …" segment, or "" when nobody has measured it yet. */
 export type Experiment = { name: string; link: string; metric: string; kill: string; checker: string; state: string; current: string; daysLeft: number | null };
@@ -77,9 +77,10 @@ export function computeInsights(root = DATA, now = Date.now()): Insights {
   }
   const days = (at: number) => Math.floor((now - at) / DAY);
   const verify = [...groups].map(([key, xs]) => {
-    xs.sort((a, b) => a.finished - b.finished);
+    xs.sort((a, b) => b.finished - a.finished); // newest first: what just landed is what the owner remembers
     const tasks = xs.map((x) => ({ id: x.id, title: x.title, days: days(x.finished) }));
-    return { key, ids: xs.map((x) => x.id), oldestDays: days(xs[0].finished), oldest: tasks.slice(0, 3), tasks };
+    const oldest = days(xs[xs.length - 1].finished);
+    return { key, ids: xs.map((x) => x.id), oldestDays: oldest, oldest: tasks.slice(-3).reverse(), tasks };
   }).sort((a, b) => b.ids.length - a.ids.length || b.oldestDays - a.oldestDays);
 
   const expPath = join(root, "memory", "experiments.md");

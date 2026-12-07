@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 const NOW = Date.parse("2026-12-04T12:00:00Z");
 const iso = (daysAgo: number) => new Date(NOW - daysAgo * 86400e3).toISOString().replace(/\.\d+Z$/, "Z");
 
-test("insights: unchecked results by machine, oldest first, and only experiments due within a week", () => {
+test("insights: unchecked results by machine, newest first, and only experiments due within a week", () => {
   const root = mkdtempSync(join(tmpdir(), "insights-"));
   for (const d of ["tasks/done", "memory"]) mkdirSync(join(root, d), { recursive: true });
   const task = (id: string, meta: Record<string, string>, result: string, body = "做点事，完成后待验收") =>
@@ -32,7 +32,7 @@ test("insights: unchecked results by machine, oldest first, and only experiments
 
   const r = computeInsights(root, NOW);
   expect(r.verify).toEqual([
-    { key: "macos", ids: ["T-0003", "T-0001"], oldestDays: 3, oldest: [{ id: "T-0003", title: "T-0003 title", days: 3 }, { id: "T-0001", title: "T-0001 title", days: 1 }], tasks: [{ id: "T-0003", title: "T-0003 title", days: 3 }, { id: "T-0001", title: "T-0001 title", days: 1 }] },
+    { key: "macos", ids: ["T-0001", "T-0003"], oldestDays: 3, oldest: [{ id: "T-0003", title: "T-0003 title", days: 3 }, { id: "T-0001", title: "T-0001 title", days: 1 }], tasks: [{ id: "T-0001", title: "T-0001 title", days: 1 }, { id: "T-0003", title: "T-0003 title", days: 3 }] },
     { key: "ios", ids: ["T-0002"], oldestDays: 5, oldest: [{ id: "T-0002", title: "T-0002 title", days: 5 }], tasks: [{ id: "T-0002", title: "T-0002 title", days: 5 }] },
     { key: "android", ids: ["T-0009"], oldestDays: 4, oldest: [{ id: "T-0009", title: "T-0009 title", days: 4 }], tasks: [{ id: "T-0009", title: "T-0009 title", days: 4 }] },
     { key: "screenshot", ids: ["T-0008"], oldestDays: 1, oldest: [{ id: "T-0008", title: "T-0008 title", days: 1 }], tasks: [{ id: "T-0008", title: "T-0008 title", days: 1 }] },
@@ -49,7 +49,7 @@ test("insights: unchecked results by machine, oldest first, and only experiments
   // reopened and delivered again: the old dismissal does not cover the new delivery
   const f = join(root, "tasks/done/T-0003.md");
   writeFileSync(f, readFileSync(f, "utf8").replace(/^finished: .*$/m, `finished: ${new Date(NOW - 3600_000).toISOString()}`));
-  expect(computeInsights(root, NOW).verify.find((g) => g.key === "macos")?.ids).toEqual(["T-0001", "T-0003"]);
+  expect(computeInsights(root, NOW).verify.find((g) => g.key === "macos")?.ids).toEqual(["T-0003", "T-0001"]);
 });
 
 test("verifyKey: phone checks win over the Mac they run on, and an unnamed machine is dropped", () => {

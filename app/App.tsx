@@ -2187,7 +2187,7 @@ function InsightsPane(props: { hub: Hub; wide: boolean; onTask: (id: string) => 
   const data = signal<InsightData | null>(null);
   const error = signal("");
   const sent = signal<Record<string, boolean>>({});
-  const open = signal<Record<string, boolean>>({}); // groups showing every task, not just the 3 oldest
+  const open = signal<Record<string, boolean>>({}); // groups showing every task, not just the 3 newest
   const gone = signal<Record<string, boolean>>({}); // ignored here, before the main machine's next push
   // a task the owner ignored leaves its group (and the group leaves when it empties), so "Verify" never sends it
   const groups = () => (data()?.verify ?? []).map((g) => ({ ...g, ids: g.ids.filter((id) => !gone()[id]),
@@ -2234,7 +2234,8 @@ function InsightsPane(props: { hub: Hub; wide: boolean; onTask: (id: string) => 
             {heading(L("To verify", "待验收"), L("Delivered in the last 14 days but not checked yet, by the machine the check needs. Ignore the ones you know are finished.", "近 14 天交付了、但还没验收的任务，按验收需要的机器分组。确定已经完成的点「忽略」，不再派去验收。"))}
             <Each of={groups()} key={(g) => g.key}>
               {(g) => {
-                const all = () => g().tasks ?? g().oldest ?? [];
+                // newest first, also when a main machine on an older version sends them oldest first
+                const all = () => [...(g().tasks ?? g().oldest ?? [])].sort((a, b) => a.days - b.days);
                 const rows = () => (open()[g().key] ? all() : all().slice(0, 3));
                 const more = () => g().ids.length - rows().length;
                 return (
