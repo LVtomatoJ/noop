@@ -2665,6 +2665,7 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
         </If>
         <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 8, paddingLeft: 16, paddingRight: 8, paddingVertical: 8, ...composerGlass() }}>
           <Input
+            autoComplete="off"
             testID="task-composer"
             ref={(r) => (taskComposer = r)}
             onSelectionChange={({ start, end }) => (taskCaret = { start, end })}
@@ -3553,6 +3554,7 @@ function HostTagRows(props: { hosts: HostRow[]; save: (patch: Record<string, unk
               <Each of={hostAbilities(h())}>{(t) => <Badge label={t()} variant="neutral" size="sm" />}</Each>
             </View>
             <Input
+              autoComplete="off"
               testID={`tags-${h().host}`}
               accessibilityLabel={L(`Tags of ${h().host}`, `${h().host} 的标签`)}
               value={draft()[h().host] ?? tagsText(h().tags)}
@@ -4493,6 +4495,7 @@ function CommandEditor(props: { settings: Settings }) {
       <View style={{ gap: 6 }}>
         <FieldLabel label={L("Message to the team", "发给团队的话")} />
         <Input
+          autoComplete="off"
           testID="command-text"
           multiline
           value={text()}
@@ -5084,6 +5087,7 @@ function PairsField(props: { label: string; value: string; onChange: (v: string)
     <View style={{ gap: 6 }}>
       <FieldLabel label={props.label} />
       <Input
+        autoComplete="off"
         testID={props.testID}
         multiline
         value={props.value}
@@ -7622,6 +7626,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                   {(note) => <Text testID="attach-note" style={{ fontSize: 13, color: colors.danger }}>{note()}</Text>}
                 </If>
                 <Input
+                  autoComplete="off"
                   testID="composer"
                   ref={(r) => (composer = r)}
                   multiline
@@ -8133,7 +8138,7 @@ function Field(props: {
         masked={props.masked}
         autoFocus={props.autoFocus}
         keyboardType={props.keyboardType}
-        autoComplete={props.autoComplete}
+        autoComplete={props.autoComplete ?? "off"}
         maxLength={props.maxLength}
         autoCapitalize="none"
         autoCorrect={false}
@@ -8307,7 +8312,7 @@ function Login(props: { url: string; served: boolean; email: string; notice?: st
                       </View>
                     }
                   >
-                    <Field label={L("Server address", "服务器地址")} value={url()} onChange={(v) => url.set(v)} onSubmit={sendCode} placeholder={L("https://noop.<your-account>.workers.dev", "https://noop.<你的账号>.workers.dev")} keyboardType="url" testID="url" hint={L("Your noop address. It’s shown after install, or run noop status --brief on the host.", "你的 noop 地址：安装完成时显示，也可以在主机上运行 noop status --brief 查看")} />
+                    <Field label={L("Server address", "服务器地址")} value={url()} onChange={(v) => url.set(v)} onSubmit={sendCode} placeholder={L("https://noop.<your-account>.workers.dev", "https://noop.<你的账号>.workers.dev")} keyboardType="url" testID="url" hint={L("Your noop address. It’s shown after install, or run noop status --brief on the host.", "你的 noop 地址：安装完成时显示，也可以在主机上运行 noop status --brief 查看")} autoComplete="url" />
                   </If>
                 </>
               }
