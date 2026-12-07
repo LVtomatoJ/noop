@@ -2778,7 +2778,7 @@ describe("commands", () => {
       { name: "CLAUDE_ACCOUNT_GW_API_KEY", updated: "2026-12-01T00:00:00Z" },
       { name: "CLAUDE_ACCOUNT_GW_BASE_URL", updated: "2026-12-01T00:00:00Z" },
     ];
-    const vals: Record<string, string> = { CLAUDE_ACCOUNT_GW_API_KEY: "sk-ant-api03-abcdefgh-wxyz", CLAUDE_ACCOUNT_GW_BASE_URL: "https://a.example.com" };
+    const vals: Record<string, string> = { CLAUDE_ACCOUNT_GW_API_KEY: "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-wxyz", CLAUDE_ACCOUNT_GW_BASE_URL: "https://a.example.com" };
     const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
       ...server(posts, puts, updates),
       [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
@@ -2797,20 +2797,29 @@ describe("commands", () => {
     await app.press("id:settings");
     await app.press("id:settings-tab-claude");
     await app.waitFor("text:Claude · API Key · Host · priority 0");
+    // the list row shows the key's first and last characters, only the middle hidden, so accounts can be told apart
+    await app.waitFor("id:account-peek-gw");
+    expect(app.shows("text:sk-ant-api03-AbCd••••wxyz")).toBe(true);
+    expect(asked[0]).toEqual(["CLAUDE_ACCOUNT_GW_API_KEY"]);
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/account-peek.png`);
     await app.press("id:account-gw");
     await app.waitFor("id:account-keys");
     // stored values come back as labels: the host in full, the key masked until shown
     await app.waitFor("text:https://a.example.com");
-    expect(asked[0].sort()).toEqual(["CLAUDE_ACCOUNT_GW_API_KEY", "CLAUDE_ACCOUNT_GW_BASE_URL"]);
-    expect(app.shows("text:sk-ant-a••••wxyz")).toBe(true);
-    expect(app.shows("text:sk-ant-api03-abcdefgh-wxyz")).toBe(false);
+    expect(asked.at(-1).sort()).toEqual(["CLAUDE_ACCOUNT_GW_API_KEY", "CLAUDE_ACCOUNT_GW_BASE_URL"]);
+    expect(app.count("text:sk-ant-api03-AbCd••••wxyz")).toBe(2); // the list row and the editor
+    expect(app.shows("text:sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-wxyz")).toBe(false);
     await app.press("id:account-cred-claude_account_gw_api_key-show");
-    await app.waitFor("text:sk-ant-api03-abcdefgh-wxyz");
+    await app.waitFor("text:sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-wxyz");
     // the only key cannot be deleted on its own (Delete removes the account)
     expect(app.count("id:account-cred-claude_account_gw_api_key-delete")).toBe(0);
     // one key and one host per account: nothing to add beside them
     expect(app.count("id:account-add-key")).toBe(0);
     expect(app.count("id:account-add-base")).toBe(0);
+    // Edit turns the key into a field showing the full stored value, not dots
+    await app.press("id:account-cred-claude_account_gw_api_key-edit");
+    expect(app.value("id:account-cred-claude_account_gw_api_key-input")).toBe("sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-wxyz");
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/account-key-edit.png`);
     // Edit turns the host into a field holding its old value
     await app.press("id:account-cred-claude_account_gw_base_url-edit");
     expect(app.value("id:account-cred-claude_account_gw_base_url-input")).toBe("https://a.example.com");

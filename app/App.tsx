@@ -4576,6 +4576,21 @@ function AccountRows(props: { settings: Settings }) {
     return rows.map((r, i) => ({ r, i })).sort((x, y) => codex(x.r) - codex(y.r) || prioOf(y.r) - prioOf(x.r) || api(x.r) - api(y.r) || x.i - y.i).map((x) => x.r);
   };
   const shown = (r: AccountRow) => pref(r.pref).label || r.fallback;
+  /** The credential (token or API key, not the host) an account uses: the plain name, else the lowest numbered one. */
+  const keyOf = (r: AccountRow) => r.keys.filter((k) => !/BASE_URL/.test(k)).sort((a, b) => a.length - b.length || a.localeCompare(b))[0];
+  /** Every Claude account's key, read once per change of the stored list, so each row can show its first and last
+   *  characters and two accounts can be told apart without opening them. */
+  const peek = signal<Record<string, string>>({});
+  let peeked = "";
+  effect(() => {
+    const names = list().map(keyOf).filter((k): k is string => !!k);
+    const stamp = names.map((n) => `${n}@${(st.secrets() ?? []).find((k) => k.name === n)?.updated ?? ""}`).join(",");
+    if (stamp === peeked) return;
+    peeked = stamp;
+    // an empty answer (offline, a failed read) is tried again on the next change instead of being kept
+    void st.revealSecrets(names).then((v) => { if (peeked !== stamp) return; peek.set(v); if (names.length && !Object.keys(v).length) peeked = ""; });
+  });
+  const peekOf = (r: AccountRow) => { const k = keyOf(r), v = k ? peek()[k] : undefined; return v ? maskSecret(v) : ""; };
   const kindText = (r: AccountRow) => r.cli === "codex" ? L("Codex · each machine's own login", "Codex · 各机器自己的登录")
     : r.cli === "agy" ? L("Antigravity · each machine's own sign-in", "Antigravity · 各机器自己的登录")
     : r.kind === "oauth" ? L("Claude · subscription token", "Claude · 订阅令牌") : apiKindText(r);
@@ -4715,7 +4730,12 @@ function AccountRows(props: { settings: Settings }) {
           <SettingsItem testID={`account-${r().pref}`} onPress={() => edit(r())} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
             <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
               <Text style={{ fontSize: 14.5, color: on(r()) ? colors.text : colors.muted, numberOfLines: 1 }}>{shown(r())}</Text>
-              <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>{[kindText(r()), L(`priority ${prioOf(r())}`, `优先级 ${prioOf(r())}`)].join(" · ")}</Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
+                <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 1, flexShrink: 1 }}>{[kindText(r()), L(`priority ${prioOf(r())}`, `优先级 ${prioOf(r())}`)].join(" · ")}</Text>
+                <If when={peekOf(r())}>
+                  <Text testID={`account-peek-${r().pref}`} style={{ fontFamily: MONO, fontSize: 12, color: colors.faint, numberOfLines: 1, flexShrink: 0, userSelect: "none" }}>{peekOf(r())}</Text>
+                </If>
+              </View>
             </View>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
               <Each of={statusOf(r())} key={(b) => b.testID}>
@@ -4751,11 +4771,11 @@ function AccountRows(props: { settings: Settings }) {
         <Segmented value={kind()} onChange={(v) => kind.set(v)} fill
           options={[{ value: "oauth", label: L("Claude subscription", "Claude 订阅") }, { value: "api", label: "Claude API Key" }] as const} />
         <If when={kind() === "oauth"}>
-          <Field label={L("Token", "令牌")} value={token()} onChange={token.set} masked testID="account-token"
+          <Field label={L("Token", "令牌")} value={token()} onChange={token.set} testID="account-token"
             hint={L("Run `claude setup-token` and paste what it prints", "运行 `claude setup-token`，粘贴输出的令牌")} />
         </If>
         <If when={kind() === "api"}>
-          <Field label="API Key" value={key()} onChange={key.set} masked testID="account-key"
+          <Field label="API Key" value={key()} onChange={key.set} testID="account-key"
             hint={L("For another key, add another account.", "另一个 Key 请另建一个账号。")} />
           <Field label="Host" value={base()} onChange={base.set} placeholder="https://api.anthropic.com" testID="account-base"
             hint={L("Optional, for a gateway or proxy", "可选，用于网关或代理")} />
@@ -4813,8 +4833,13 @@ function AccountRows(props: { settings: Settings }) {
   );
 }
 
-/** A stored key as "sk-ant-a••••wxyz": enough to tell keys apart, not enough to use one. */
-const maskSecret = (v: string) => (v.length <= 12 ? "•".repeat(8) : `${v.slice(0, 8)}••••${v.slice(-4)}`);
+/** A stored key with only its middle hidden, "sk-ant-api03-AbCd••••wxyz": the shared prefix (sk-ant-oat01-, sk-) plus
+ *  four characters, then the last four, so keys that all start alike can still be told apart. At least half stays hidden. */
+const maskSecret = (v: string) => {
+  const pre = v.match(/^sk-ant-[a-z]+\d*-|^sk-/i)?.[0].length ?? 0;
+  const head = pre + 4, tail = 4;
+  return head + tail > v.length / 2 ? "•".repeat(8) : `${v.slice(0, head)}••••${v.slice(-tail)}`;
+};
 
 /** One stored credential in the account editor. As a label it shows the value (a key masked, with a toggle to show it);
  *  Edit turns it into a field that starts with the old value. `value` is undefined while loading, null when unreadable. */
@@ -4826,7 +4851,7 @@ function CredentialRow(props: { title: string; masked: boolean; value: string | 
     : props.masked && !show() ? maskSecret(props.value) : props.value;
   return (
     <If when={props.draft === undefined} else={
-      <Field label={props.title} value={props.draft ?? ""} onChange={props.onDraft} masked={props.masked} autoFocus testID={`${props.testID}-input`}
+      <Field label={props.title} value={props.draft ?? ""} onChange={props.onDraft} autoFocus testID={`${props.testID}-input`}
         hint={L("Saved when you press Save; left empty, the stored value stays.", "点保存后生效；清空则保持原值。")} />
     }>
       <View testID={props.testID} style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 30 }}>
