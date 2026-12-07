@@ -223,3 +223,76 @@ test("chosenOptions quotes the picked option text (D-1180)", () => {
   expect(chosenOptions(opts, "随便改改")).toBe("");
   expect(chosenOptions("1: x | 2: y | 3: z", "1,3")).toContain("> 3: z");
 });
+
+test("amendDecision updates the closed decision record, shadow score, and precedents", async () => {
+  judgeReply = { verdict: "hold", answer: "A", reason: "scope call" };
+  core.writeDoc(core.P("tasks", "blocked", "T-0501.md"), { id: "T-0501", agent: "lead" }, "ship acme/core-api change");
+  const id = dec.openDecision(
+    { id: "T-0501", agent: "lead" },
+    { status: "needs_decision", summary: "ctx", question: "Ship approach A or B for acme/core-api?", recommendation: "A", options: ["A: keep simple path", "B: full rewrite"] } as any,
+    "h",
+  );
+  await dec.routeDecision(id, cfg, "h");
+  dec.closeDecision(id, "B", "owner(chat)");
+  expect(closed(id).answer).toBe("B");
+  expect(closed(id).shadow_agree).toBe("no");
+  expect(closed(id).overrode_recommendation).toBe("yes");
+  expect(core.precedents()).toContain(`${id} [lead] Q: Ship approach A or B for acme/core-api?\n  → **B**`);
+
+  const tid = dec.amendDecision(id, "A", "owner(chat)");
+  expect(tid).toBe("T-0501");
+  expect(closed(id).answer).toBe("A");
+  expect(closed(id).shadow_agree).toBe("yes");
+  expect(closed(id).overrode_recommendation).toBeUndefined();
+  expect(closed(id).amended).toBe("yes");
+  const closedBody = core.readDoc(core.P("decisions", "closed", `${id}.md`)).body;
+  expect(closedBody).toContain("## Answer (owner(chat))\nB");
+  expect(closedBody).toContain("## Owner correction (owner(chat))\nA");
+  expect(core.precedents()).toContain(`${id} [lead] Q: Ship approach A or B for acme/core-api?\n  → **A**`);
+  expect(core.precedents()).not.toContain(`${id} [lead] Q: Ship approach A or B for acme/core-api?\n  → **B**`);
+  const taskBody = core.readDoc(core.P("tasks", "inbox", "T-0501.md")).body;
+  expect(taskBody).toContain("> A: keep simple path");
+
+  // Amending from recommendation A to non-recommendation B flips shadow_agree and overrode_recommendation back
+  expect(dec.amendDecision(id, "B", "owner(chat)")).toBe("T-0501");
+  expect(closed(id).answer).toBe("B");
+  expect(closed(id).shadow_agree).toBe("no");
+  expect(closed(id).overrode_recommendation).toBe("yes");
+
+  // Non-owner amendment clears stale owner scoring fields instead of leaving retracted values
+  expect(dec.amendDecision(id, "A", "system")).toBe("T-0501");
+  expect(closed(id).answer).toBe("A");
+  expect(closed(id).shadow_agree).toBeUndefined();
+  expect(closed(id).overrode_recommendation).toBeUndefined();
+});
+
+test("amendDecision clears ignored flag and updates closed card when task is active", () => {
+  core.writeDoc(core.P("tasks", "blocked", "T-0503.md"), { id: "T-0503", agent: "lead" }, "check api");
+  const id = dec.openDecision(
+    { id: "T-0503", agent: "lead" },
+    { status: "needs_decision", summary: "ctx", question: "Proceed?", recommendation: "A", options: ["A: go", "B: stop"] } as any,
+    "h",
+  );
+  dec.ignoreDecision(id, "owner(chat)");
+  expect(closed(id).ignored).toBe("yes");
+  // Simulate task already claimed into active when owner corrects
+  core.writeDoc(core.P("tasks", "active", "T-0503.md"), { id: "T-0503", agent: "lead" }, "running");
+  rmSync(core.P("tasks", "inbox", "T-0503.md"));
+  expect(dec.amendDecision(id, "A", "owner(chat)")).toBe("T-0503");
+  expect(closed(id).answer).toBe("A");
+  expect(closed(id).ignored).toBeUndefined();
+  expect(closed(id).amended).toBe("yes");
+  expect(core.readDoc(core.P("tasks", "active", "T-0503.md")).body).toContain("> A: go");
+});
+
+test("amendDecision leaves closed card untouched when the task is missing", () => {
+  const id = dec.openDecision(
+    { id: "T-0502", agent: "lead" },
+    { status: "needs_decision", summary: "ctx", question: "Missing task?", recommendation: "A", options: ["A: yes", "B: no"] } as any,
+    "h",
+  );
+  dec.closeDecision(id, "A", "owner(chat)");
+  expect(dec.amendDecision(id, "B", "owner(chat)")).toBeNull();
+  expect(closed(id).answer).toBe("A");
+  expect(closed(id).amended).toBeUndefined();
+});
