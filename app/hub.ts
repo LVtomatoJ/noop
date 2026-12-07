@@ -399,7 +399,7 @@ export function settingsShown(v: SettingsView): SettingsView {
     routines?: Record<string, { enabled?: boolean; every?: string }>;
     host?: { max_parallel?: number };
     media_days?: number;
-    fleet?: { host_priority?: Record<string, number> };
+    fleet?: { host_priority?: Record<string, number>; host_tags?: Record<string, string[]> };
     slack?: Partial<SlackRules>;
   };
   const e = v.effective;
@@ -413,7 +413,8 @@ export function settingsShown(v: SettingsView): SettingsView {
     routines: e.routines.map((r) => ({ ...r, ...current.routines?.[r.name] })),
     max_parallel: current.host?.max_parallel ?? e.max_parallel,
     media_days: current.media_days ?? e.media_days,
-    hosts: e.hosts?.map((h) => ({ ...h, priority: current.fleet?.host_priority?.[h.host] ?? h.priority })),
+    // the cloud answers a save with the saved `current` but the previous `effective` until the primary pushes again
+    hosts: e.hosts?.map((h) => ({ ...h, priority: current.fleet?.host_priority?.[h.host] ?? h.priority, tags: current.fleet?.host_tags?.[h.host] ?? h.tags })),
     slack: e.slack && { ...e.slack, state: state!, rules: { ...e.slack.rules, ...rules } },
   } };
 }
