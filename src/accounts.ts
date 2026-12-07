@@ -15,21 +15,13 @@ const HOME = join(HOME_DIR, "accounts");
 const STATE = join(HOME, "state.json");
 
 export type Account = { cli: string; name: string; dir: string; default?: boolean; auth?: "oauth" | "api";
-  /** A named account from Settings → Keys: the <NAME> of its CLAUDE_ACCOUNT_<NAME>_* keys. */ shared?: string;
-  /** A shared API account with several keys or hosts runs as one account per (key, host): their 0-based indexes.
-   *  Each keeps its own limit, so a spent key hands over to the next one and an unreachable host to the next host. */
-  slot?: [number, number] };
+  /** A named account from Settings → Keys: the <NAME> of its CLAUDE_ACCOUNT_<NAME>_* keys. */ shared?: string };
 type AState = { cooldown_until?: string; needs_login?: boolean; last_error?: string; login_id?: string; token?: string; cred?: number; told?: string; login_fails?: number; login_tried?: number; key?: string };
 type State = { accounts: Record<string, AState>; seq: number; alerted?: Record<string, string>; modes?: Record<string, AuthMode> };
 
 const load = (): State => (existsSync(STATE) ? JSON.parse(readFileSync(STATE, "utf8")) : { accounts: {}, seq: 0 });
 const save = (s: State) => { mkdirSync(HOME, { recursive: true }); writeFileSync(STATE, JSON.stringify(s, null, 2), { mode: 0o600 }); };
-/** "#k2" for an account's second key, "@h2" for its second host; "" for the first of both (the state a single-key
- *  account had keeps applying when a second key is added). */
-const slotTag = (a: Account) => (a.slot ? (a.slot[0] ? `#k${a.slot[0] + 1}` : "") + (a.slot[1] ? `@h${a.slot[1] + 1}` : "") : "");
-const key = (a: Account) => `${a.cli}-${a.name}${slotTag(a)}`;
-/** An account as journals and notices name it: "claude/api", "claude/api#k2". */
-export const accountLabel = (a: Account) => `${a.cli}/${a.name}${slotTag(a)}`;
+const key = (a: Account) => `${a.cli}-${a.name}`;
 
 /** How a machine signs in to a CLI, chosen by the owner on the machine page: "auto" fails over between the
  *  subscription and the API key; "oauth" / "api" pin one, so a run never silently lands on the other. */
@@ -73,7 +65,7 @@ export const enabled = (a: Pick<Account, "cli" | "name">, cfg: Cfg) => accountPr
 
 /** Every account this machine has for a CLI, whatever the owner pinned. */
 export function allAccounts(cfg: Cfg, cli: string): Account[] {
-  return cli === "claude" ? byPriority([...baseAccounts(cfg, cli), ...namedAccounts()], cfg).flatMap((a) => expandSlots(a)) : byPriority(baseAccounts(cfg, cli), cfg);
+  return cli === "claude" ? byPriority([...baseAccounts(cfg, cli), ...namedAccounts()], cfg) : byPriority(baseAccounts(cfg, cli), cfg);
 }
 
 /** The owner's per-account settings (settings.json `claude_accounts`, keyed by account name: "default" is the
@@ -100,6 +92,15 @@ export function byPriority(list: Account[], cfg: Cfg): Account[] {
  *  CLAUDE_ACCOUNT_<NAME>_TOKEN (a `claude setup-token` subscription token), or
  *  CLAUDE_ACCOUNT_<NAME>_API_KEY with an optional CLAUDE_ACCOUNT_<NAME>_BASE_URL (an API key, at a gateway or not). */
 export const NAMED = /^CLAUDE_ACCOUNT_([A-Z0-9]+(?:_[A-Z0-9]+)*?)_(TOKEN|API_KEY|BASE_URL)(?:_([2-9]|[1-9]\d))?$/;
+/** A shared credential by name. One account holds one API key and one host. Noop 1.2.11 could store extra ones as
+ *  numbered siblings (NAME_2, NAME_3 …), and an account may still have only those (its first one deleted): the
+ *  lowest-numbered one stands in until the owner saves the account again in Settings, which tidies them up. */
+export function sharedValue(shared: Record<string, string>, name: string): string {
+  if (shared[name]) return shared[name];
+  const re = new RegExp(`^${name}_([2-9]|[1-9]\\d)$`);
+  const legacy = Object.keys(shared).flatMap((k) => { const m = k.match(re); return m && shared[k] ? [{ n: +m[1], v: shared[k] }] : []; });
+  return legacy.sort((x, y) => x.n - y.n)[0]?.v ?? "";
+}
 export function namedAccounts(shared: Record<string, string> = cachedSecrets()): Account[] {
   const names = new Map<string, "oauth" | "api">();
   for (const k of Object.keys(shared)) {
@@ -113,38 +114,10 @@ export function namedAccounts(shared: Record<string, string> = cachedSecrets()):
 }
 /** The env a named account runs with, from the shared keys. */
 export function namedEnv(a: Account, shared: Record<string, string> = cachedSecrets()): Record<string, string> {
-  const v = (k: string) => shared[`CLAUDE_ACCOUNT_${a.shared}_${k}`] ?? "";
-  if (a.auth !== "api") return { NOOP_CLAUDE_AUTH: "oauth", CLAUDE_CODE_OAUTH_TOKEN: v("TOKEN"), ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_BASE_URL: "" };
-  const c = apiCreds(a, shared)!, [k, h] = a.slot ?? [0, 0];
-  return { NOOP_CLAUDE_AUTH: "api", ANTHROPIC_API_KEY: c.keys[k] ?? "", ANTHROPIC_BASE_URL: c.hosts[h] ?? "", ANTHROPIC_AUTH_TOKEN: "", CLAUDE_CODE_OAUTH_TOKEN: "" };
-}
-
-/** The values of a shared key and its numbered siblings, in use order: NAME, NAME_2, NAME_3 … (gaps allowed, empty
- *  values skipped). Settings → Accounts stores an API account's extra keys and hosts this way; older machines see
- *  only NAME and keep working with the first one. */
-export function numbered(shared: Record<string, string>, name: string): string[] {
-  const re = new RegExp(`^${name}(?:_([2-9]|[1-9]\\d))?$`);
-  return Object.keys(shared).flatMap((k) => { const m = k.match(re); return m && shared[k] ? [{ n: m[1] ? +m[1] : 1, v: shared[k] }] : []; })
-    .sort((x, y) => x.n - y.n).map((x) => x.v);
-}
-/** The shared keys and hosts of a Claude API account (the team's ANTHROPIC_API_KEY* / ANTHROPIC_BASE_URL*, or a named
- *  account's CLAUDE_ACCOUNT_<NAME>_API_KEY* / _BASE_URL*); null when it runs with this machine's own settings. */
-export function apiCreds(a: Account, shared: Record<string, string> = cachedSecrets()): { keys: string[]; hosts: string[] } | null {
-  if (a.cli !== "claude" || a.auth !== "api") return null;
-  if (a.shared) return { keys: numbered(shared, `CLAUDE_ACCOUNT_${a.shared}_API_KEY`), hosts: numbered(shared, `CLAUDE_ACCOUNT_${a.shared}_BASE_URL`) };
-  const keys = numbered(shared, "ANTHROPIC_API_KEY");
-  return keys.length ? { keys, hosts: numbered(shared, "ANTHROPIC_BASE_URL") } : null;
-}
-/** One account per (key, host) of a shared API account with several of either: key 1 on every host, then key 2 … */
-function expandSlots(a: Account, shared: Record<string, string> = cachedSecrets()): Account[] {
-  const c = apiCreds(a, shared);
-  if (!c || (c.keys.length < 2 && c.hosts.length < 2)) return [a];
-  const hosts = Math.max(1, c.hosts.length);
-  return c.keys.flatMap((_, k) => Array.from({ length: hosts }, (_, h): Account => ({ ...a, slot: [k, h] })));
-}
-/** How many hosts an account can fail over between. */
-export function hostCount(a: Account, shared: Record<string, string> = cachedSecrets()): number {
-  return apiCreds(a, shared)?.hosts.length ?? 0;
+  const v = (k: string) => sharedValue(shared, `CLAUDE_ACCOUNT_${a.shared}_${k}`);
+  return a.auth === "api"
+    ? { NOOP_CLAUDE_AUTH: "api", ANTHROPIC_API_KEY: v("API_KEY"), ANTHROPIC_BASE_URL: v("BASE_URL"), ANTHROPIC_AUTH_TOKEN: "", CLAUDE_CODE_OAUTH_TOKEN: "" }
+    : { NOOP_CLAUDE_AUTH: "oauth", CLAUDE_CODE_OAUTH_TOKEN: v("TOKEN"), ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_BASE_URL: "" };
 }
 
 function baseAccounts(cfg: Cfg, cli: string): Account[] {
@@ -164,9 +137,9 @@ function baseAccounts(cfg: Cfg, cli: string): Account[] {
  *  this machine's ~/.claude/settings.json, where underscore-prefixed entries are the owner's parked fallback.
  *  A shared key always comes with its own base URL (or none): a machine's gateway URL never pairs with a shared key. */
 export const CLAUDE_KEYS = ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN"] as const;
-export function claudeApiEnv(dir = join(homedir(), ".claude"), shared: Record<string, string> = cachedSecrets(), slot: [number, number] = [0, 0]): Record<string, string> {
-  const keys = numbered(shared, "ANTHROPIC_API_KEY"), hosts = numbered(shared, "ANTHROPIC_BASE_URL");
-  if (keys.length) return Object.fromEntries([["ANTHROPIC_API_KEY", keys[slot[0]] ?? keys[0]], ...(hosts.length ? [["ANTHROPIC_BASE_URL", hosts[slot[1]] ?? hosts[0]]] : [])]);
+export function claudeApiEnv(dir = join(homedir(), ".claude"), shared: Record<string, string> = cachedSecrets()): Record<string, string> {
+  const key = sharedValue(shared, "ANTHROPIC_API_KEY"), base = sharedValue(shared, "ANTHROPIC_BASE_URL");
+  if (key) return Object.fromEntries([["ANTHROPIC_API_KEY", key], ...(base ? [["ANTHROPIC_BASE_URL", base]] : [])]);
   try {
     const env = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"))?.env ?? {};
     return Object.fromEntries(["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"]
@@ -260,9 +233,8 @@ export function parseKeychainMdat(out: string): number {
  *  When it changes (the owner added or replaced a shared token or key), an old login flag or limit no longer applies. */
 export function sharedKeyId(a: Account, shared: Record<string, string> = cachedSecrets()): string {
   if (a.cli !== "claude") return "";
-  const api = apiCreds(a, shared);
-  const v = api ? api.keys[a.slot?.[0] ?? 0] : a.shared ? shared[`CLAUDE_ACCOUNT_${a.shared}_TOKEN`]
-    : a.auth === "api" ? undefined : shared.CLAUDE_CODE_OAUTH_TOKEN;
+  const v = a.shared ? (a.auth === "api" ? sharedValue(shared, `CLAUDE_ACCOUNT_${a.shared}_API_KEY`) : shared[`CLAUDE_ACCOUNT_${a.shared}_TOKEN`])
+    : a.auth === "api" ? sharedValue(shared, "ANTHROPIC_API_KEY") : shared.CLAUDE_CODE_OAUTH_TOKEN;
   return v ? Bun.hash(v).toString(36) : "";
 }
 
@@ -324,7 +296,7 @@ export async function onAccounts<T>(cfg: Cfg, cli: string, attempt: (a: Account)
   for (const a of tries.length ? tries : list.slice(0, 1)) {
     const { result, output } = await attempt(a);
     if (result !== null) return result;
-    const kind = classifyFor(a, output);
+    const kind = classify(output);
     if (!kind) break;
     await reportFailure(a, kind, output, cfg);
   }
@@ -335,7 +307,7 @@ export function accountEnv(a: Account): Record<string, string> {
   if (a.shared) return namedEnv(a);
   const env: Record<string, string> = {};
   if (a.auth === "oauth") Object.assign(env, { NOOP_CLAUDE_AUTH: "oauth", ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_BASE_URL: "" });
-  if (a.auth === "api") Object.assign(env, claudeApiEnv(a.default ? undefined : a.dir, undefined, a.slot), { NOOP_CLAUDE_AUTH: "api", CLAUDE_CODE_OAUTH_TOKEN: "" });
+  if (a.auth === "api") Object.assign(env, claudeApiEnv(a.default ? undefined : a.dir), { NOOP_CLAUDE_AUTH: "api", CLAUDE_CODE_OAUTH_TOKEN: "" });
   // setup-token is saved in Noop's account state, including the default account.
   if (a.cli === "claude" && a.auth !== "api") {
     const tok = claudeOAuthToken(a);
@@ -360,12 +332,7 @@ const QUOTA = /usage limit|rate[ -]?limit|limit reached|quota|credit balance is 
 // Unrecognised, it is not an auth failure: the account is never parked and chat never fails over to the next account.
 const AUTH = /not logged in|please run \/login|invalid api key|authentication[_ ]error|\b401\b|oauth (token|session) (has )?expired|login reached its time limit|login required|unauthorized|codex login|no valid authentication found|please sign in|matches no signed-in account/i;
 
-/** The API host could not be reached at all (DNS, refused or dropped connection, no answer): another host of the same
- *  account may work. Only an account with several hosts treats it as a failure (classifyFor); elsewhere it stays a
- *  plain failed run, as before. */
-const HOST_DOWN = /API Error: (?:Connection error|Unable to connect|Request timed out)|\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT)\b|getaddrinfo/i;
-
-export type Failure = "quota" | "auth" | "host" | null;
+export type Failure = "quota" | "auth" | null;
 
 /** Anthropic's edge refusing this machine's egress IP: a VPN, proxy or hosting network, or an unsupported
  *  region. It is not an account problem — "signing in again won't change this" — so it must never park the
@@ -381,14 +348,7 @@ export function classify(output: string): Failure {
   if (NETWORK.test(tail)) return null; // the same network carries every account: no login, cooldown or failover helps
   if (AUTH.test(tail)) return "auth";
   if (QUOTA.test(tail)) return "quota";
-  if (HOST_DOWN.test(tail)) return "host";
   return null;
-}
-
-/** classify() for a run on `a`: an unreachable host is a failure only when the account has another host to try. */
-export function classifyFor(a: Account, output: string): Failure {
-  const kind = classify(output);
-  return kind === "host" && hostCount(a) < 2 ? null : kind;
 }
 
 /** Try to read the reset time from messages like "resets at 3pm", "try again in 2h 13m". */
@@ -434,24 +394,12 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
   const agy = kind === "auth" && a.cli === "agy";
   // A shared setup-token outranks anything a login on this machine saves: only replacing it in Settings → Keys helps.
   const sharedToken = kind === "auth" && !gateway && !!st.key;
-  if (kind === "host") {
-    // The next host of this account takes over; this one is tried again in 10 minutes.
-    if (hostCount(a) < 2) return;
-    st.cooldown_until = new Date(Date.now() + 10 * 60_000).toISOString();
-    journal(host, `🌐 ${key(a)} host unreachable → next host, retry in 10 min`);
-  } else if (kind === "quota") {
+  if (kind === "quota") {
     st.cooldown_until = quotaCooldownUntil(st.cooldown_until, output);
     journal(host, `${key(a)} hit usage limit → cooldown until ${hm(st.cooldown_until)}`);
-    // The limit belongs to the key, not the host: the same key on the account's other hosts is spent too.
-    const siblings = a.slot ? allAccounts(cfg, a.cli).filter((o) => o.name === a.name && o.slot?.[0] === a.slot![0] && key(o) !== key(a)) : [];
-    for (const o of siblings) s.accounts[key(o)] = { ...s.accounts[key(o)], cooldown_until: st.cooldown_until, told: st.cooldown_until, last_error: st.last_error, key: sharedKeyId(o) };
-    save(s);
-    // Another key of the same account takes over without the owner doing anything: no notice for that.
-    const nextKey = a.slot && allAccounts(cfg, a.cli).some((o) => o.name === a.name && o.slot?.[0] !== a.slot![0] && usable(o));
-    if (nextKey) st.told = st.cooldown_until;
     if (st.told !== st.cooldown_until) {
       st.told = st.cooldown_until;
-      const same = accounts(cfg, a.cli).filter((other) => key(other) !== key(a) && usable(other)).map(accountLabel);
+      const same = accounts(cfg, a.cli).filter((other) => key(other) !== key(a) && usable(other)).map((other) => `${other.cli}/${other.name}`);
       const others = [...same, ...(cfg.clis?.preference ?? ["claude", "codex"]).filter((c: string) => c !== a.cli && Bun.which(c) && accounts(cfg, c).some(usable))];
       const at = new Date(st.cooldown_until).toLocaleTimeString(L("en-US", "zh-CN"), { hour: "2-digit", minute: "2-digit" });
       void notify([L(`${cliName(a.cli)} (${host}) is out of quota, back around ${at}.`, `${cliName(a.cli)}（${host}）额度用完了，约 ${at} 恢复。`),
@@ -669,14 +617,10 @@ export async function retryLogins(cfg: Cfg) {
 /** Who an account signs in as, without any secret: the subscription's email, or the API host it calls. */
 export function accountIdentity(a: Account, shared: Record<string, string> = cachedSecrets()): string | undefined {
   const dir = a.default ? homedir() : a.dir;
-  const api = apiCreds(a, shared);
-  if (api) {
-    const base = api.hosts[a.slot?.[1] ?? 0];
-    const where = base ? (() => { try { return new URL(base).host; } catch { return base; } })() : "api.anthropic.com";
-    const n = api.keys.length > 1 ? L(` · key ${(a.slot?.[0] ?? 0) + 1}/${api.keys.length}`, ` · Key ${(a.slot?.[0] ?? 0) + 1}/${api.keys.length}`) : "";
-    return `${where}${n}`;
+  if (a.shared) {
+    const base = sharedValue(shared, `CLAUDE_ACCOUNT_${a.shared}_BASE_URL`);
+    return a.auth === "api" ? (base ? (() => { try { return new URL(base).host; } catch { return base; } })() : "api.anthropic.com") : L("Subscription token", "订阅令牌");
   }
-  if (a.shared) return L("Subscription token", "订阅令牌");
   if (a.cli === "claude" && a.auth === "api") {
     const env = claudeApiEnv(a.default ? undefined : a.dir, shared);
     const base = env.ANTHROPIC_BASE_URL;
@@ -712,13 +656,7 @@ export function accountsInfo(cfg: Cfg): AccountInfo[] {
   return AGENT_CLIS.filter((c) => Bun.which(c)).flatMap((c) => {
     const mode = authMode(cfg, c, modes);
     const using = accounts(cfg, c).find(usable);
-    // An account with several keys or hosts is one row: the slot in use, else the first one still usable.
-    const all = allAccounts(cfg, c);
-    const shown = all.filter((a, i) => all.findIndex((o) => o.name === a.name) === i).map((a) => {
-      const slots = all.filter((o) => o.name === a.name);
-      return (using && slots.find((o) => key(o) === key(using))) || slots.find(usable) || a;
-    });
-    return shown.map((a): AccountInfo => {
+    return allAccounts(cfg, c).map((a): AccountInfo => {
       const st = s.accounts[key(a)] ?? {};
       const cool = !!st.cooldown_until && Date.parse(st.cooldown_until) > Date.now();
       const pref = accountPrefs(cfg)[prefKey(a)];

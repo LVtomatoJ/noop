@@ -8,7 +8,7 @@
 // owner messages reach this daemon over the existing owner→fleet inbox (long-polled, so within milliseconds), and the
 // reply goes back as a normal feed event.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { type Account, accountEnv, accounts, claudeAuthArgs, classify, classifyFor, reportFailure, sharedKeyId, usable } from "./accounts";
+import { type Account, accountEnv, accounts, claudeAuthArgs, classify, reportFailure, sharedKeyId, usable } from "./accounts";
 import { sharedSecrets } from "./secrets";
 import { channelPrompt } from "./channels";
 import { homedir } from "node:os";
@@ -196,7 +196,7 @@ export class ClaudeModel implements Model {
   }
   private process(a: Account) {
     // The shared token is part of the key: a process spawned with an old (or no) token keeps that env for good.
-    const key = `${a.name}:${a.auth ?? "default"}:${sharedKeyId(a)}:${a.slot?.join(".") ?? ""}`;
+    const key = `${a.name}:${a.auth ?? "default"}:${sharedKeyId(a)}`;
     let model = this.processes.get(key);
     if (!model) {
       model = new ClaudeProcessModel(this.model, this.cli, this.timeoutMs, a);
@@ -219,17 +219,15 @@ export class ClaudeModel implements Model {
         send: async (text: string) => {
           try { return await session.send(text); }
           catch (error) {
-            const kind = classifyFor(a, String(error));
+            const kind = classify(String(error));
             if (kind) await reportFailure(a, kind, String(error), cfg);
-            // an unreachable host moves on only for an account with another host to try (classifyFor)
-            if (kind === "host" && error && typeof error === "object") (error as { hostDown?: boolean }).hostDown = true;
             throw error;
           }
         },
       };
     } }));
     if (!models.length) throw new Error("No Claude account available");
-    return new FallbackModel(models, undefined, (err) => { const k = classify(String(err)); return k === "host" ? !!(err as { hostDown?: boolean } | null)?.hostDown : k !== null; }).open(system);
+    return new FallbackModel(models, undefined, (err) => classify(String(err)) !== null).open(system);
   }
 }
 

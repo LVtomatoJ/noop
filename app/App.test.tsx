@@ -2771,7 +2771,7 @@ describe("commands", () => {
     expect(app.count("id:secret-row-CLAUDE_ACCOUNT_GATEWAY_API_KEY")).toBe(0);
   });
 
-  test("settings keeps several API keys and hosts on one Claude account, each edited in place", async () => {
+  test("settings edits a Claude API account's one key and one host in place", async () => {
     const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
     const sent: any[] = [], asked: any[] = [];
     let keys: { name: string; updated: string }[] = [
@@ -2808,46 +2808,74 @@ describe("commands", () => {
     await app.waitFor("text:sk-ant-api03-abcdefgh-wxyz");
     // the only key cannot be deleted on its own (Delete removes the account)
     expect(app.count("id:account-cred-claude_account_gw_api_key-delete")).toBe(0);
+    // one key and one host per account: nothing to add beside them
+    expect(app.count("id:account-add-key")).toBe(0);
+    expect(app.count("id:account-add-base")).toBe(0);
     // Edit turns the host into a field holding its old value
     await app.press("id:account-cred-claude_account_gw_base_url-edit");
     expect(app.value("id:account-cred-claude_account_gw_base_url-input")).toBe("https://a.example.com");
     await app.clear("id:account-cred-claude_account_gw_base_url-input");
     await app.type("id:account-cred-claude_account_gw_base_url-input", "https://a2.example.com");
-    // new keys and hosts go in their own fields
-    await app.press("id:account-add-key");
-    await app.type("id:account-key", "sk-two, sk-three");
-    await app.press("id:account-add-base");
-    await app.type("id:account-base", "https://b.example.com");
     await app.press("id:account-save");
-    await app.waitUntil(() => sent.length === 4);
-    expect(sent).toEqual([
-      { name: "CLAUDE_ACCOUNT_GW_BASE_URL", value: "https://a2.example.com" },
-      { name: "CLAUDE_ACCOUNT_GW_API_KEY_2", value: "sk-two" },
-      { name: "CLAUDE_ACCOUNT_GW_API_KEY_3", value: "sk-three" },
-      { name: "CLAUDE_ACCOUNT_GW_BASE_URL_2", value: "https://b.example.com" },
-    ]);
-    await app.waitFor("text:Claude · 3 API Keys · 2 Hosts · priority 0");
-    // none of them shows up as an MCP key
-    await app.press("id:settings-tab-mcp");
-    expect(app.count("id:secret-row-CLAUDE_ACCOUNT_GW_API_KEY_2")).toBe(0);
-    await app.press("id:settings-tab-claude");
-    await app.press("id:account-gw");
-    await app.waitFor("id:account-cred-claude_account_gw_api_key_2-delete");
-    await app.waitFor("text:https://a2.example.com");
-    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/multi-key-editor.png`);
-    expect(app.shows("text:sk-two")).toBe(false);
-    expect(app.count("id:account-cred-claude_account_gw_base_url_2-delete")).toBe(1);
+    await app.waitUntil(() => sent.length === 1);
+    expect(sent).toEqual([{ name: "CLAUDE_ACCOUNT_GW_BASE_URL", value: "https://a2.example.com" }]);
+    await app.waitUntil(() => app.count("id:account-editor") === 0);
     // an untouched editor writes no credential
+    await app.press("id:account-gw");
+    await app.waitFor("text:https://a2.example.com");
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/one-key-editor.png`);
     await app.press("id:account-save");
     await app.waitUntil(() => app.count("id:account-editor") === 0);
-    expect(sent.length).toBe(4);
+    expect(sent.length).toBe(1);
+  });
+
+  test("saving an account left with numbered keys from 1.2.11 keeps one key under the plain name", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    const sent: any[] = [];
+    let keys: { name: string; updated: string }[] = [
+      { name: "CLAUDE_ACCOUNT_SE_API_KEY_2", updated: "2026-12-07T00:00:00Z" },
+      { name: "CLAUDE_ACCOUNT_SE_API_KEY_3", updated: "2026-12-07T00:00:00Z" },
+      { name: "CLAUDE_ACCOUNT_SE_BASE_URL", updated: "2026-12-07T00:00:00Z" },
+    ];
+    const vals: Record<string, string> = { CLAUDE_ACCOUNT_SE_API_KEY_2: "sk-two", CLAUDE_ACCOUNT_SE_API_KEY_3: "sk-three", CLAUDE_ACCOUNT_SE_BASE_URL: "https://gw.example.com" };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
+      [`POST ${URL}/api/secrets/reveal`]: (r: { body?: string | null }) => {
+        const b = JSON.parse(r.body!);
+        return { body: { values: Object.fromEntries((b.names as string[]).filter((n) => vals[n]).map((n) => [n, vals[n]])) } };
+      },
+      [`PUT ${URL}/api/secrets`]: (r: { body?: string | null }) => {
+        const b = JSON.parse(r.body!); sent.push(b);
+        keys = keys.filter((k) => k.name !== b.name);
+        if (b.value) { keys.push({ name: b.name, updated: "2026-12-07T00:00:00Z" }); vals[b.name] = b.value; }
+        return { body: { secrets: keys } };
+      },
+    } });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-claude");
+    await app.waitFor("text:Claude · API Key · Host · priority 0");
+    await app.press("id:account-se");
+    // the key in use (the lowest number) is the one shown
+    await app.waitFor("id:account-cred-claude_account_se_api_key_2-show");
+    expect(app.count("id:account-cred-claude_account_se_api_key_3-show")).toBe(0);
+    await app.waitFor("text:https://gw.example.com");
+    await app.press("id:account-save");
+    await app.waitUntil(() => sent.length === 3);
+    expect(sent).toEqual([
+      { name: "CLAUDE_ACCOUNT_SE_API_KEY", value: "sk-two" },
+      { name: "CLAUDE_ACCOUNT_SE_API_KEY_2", value: null },
+      { name: "CLAUDE_ACCOUNT_SE_API_KEY_3", value: null },
+    ]);
+    expect(keys.map((k) => k.name).sort()).toEqual(["CLAUDE_ACCOUNT_SE_API_KEY", "CLAUDE_ACCOUNT_SE_BASE_URL"]);
   });
 
   test("AI accounts show what the machines report, and a machine lists its accounts by the same names", async () => {
     const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
     const keys = [{ name: "CLAUDE_ACCOUNT_GW_API_KEY", updated: "2026-12-01T00:00:00Z" }];
     const st = { ...status, hosts: [{ ...status.hosts[0], accounts: [
-      { cli: "claude", name: "gw", label: "Gateway", auth: "api", mode: "auto", identity: "gw.example.com · Key 2/2", state: "cooldown", until: ts(90) },
+      { cli: "claude", name: "gw", label: "Gateway", auth: "api", mode: "auto", identity: "gw.example.com", state: "cooldown", until: ts(90) },
       { cli: "codex", name: "default", auth: "oauth", mode: "auto", state: "ok", active: true },
     ] }] };
     const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
@@ -2859,7 +2887,7 @@ describe("commands", () => {
     await app.waitFor("id:auth-row-claude-gw");
     // the name from Settings, then how it signs in; no "Available" badge on every idle row
     expect(app.shows("text:Gateway")).toBe(true);
-    expect(app.shows("text:API Key · gw.example.com · Key 2/2")).toBe(true);
+    expect(app.shows("text:API Key · gw.example.com")).toBe(true);
     expect(app.shows("text:Available")).toBe(false);
     await app.press("id:user-menu");
     await app.press("id:settings");

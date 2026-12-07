@@ -4533,14 +4533,15 @@ type AccountRow = { pref: string; cli: "claude" | "codex" | "agy"; kind: "oauth"
 /** Named Claude accounts, each stored as shared keys CLAUDE_ACCOUNT_<NAME>_TOKEN, or _API_KEY with an optional
  *  _BASE_URL (src/accounts.ts namedAccounts). Every machine can use them; the machine page picks one or Auto. */
 const ACCOUNT_KEY = /^CLAUDE_ACCOUNT_([A-Z0-9]+(?:_[A-Z0-9]+)*?)_(TOKEN|API_KEY|BASE_URL)(?:_([2-9]|[1-9]\d))?$/;
-/** The team API account's extra keys and hosts: ANTHROPIC_API_KEY_2, ANTHROPIC_BASE_URL_2 … */
+/** The team API account's key and host, plus numbered extras Noop 1.2.11 could store (ANTHROPIC_API_KEY_2 …). */
 const TEAM_API_KEY = /^ANTHROPIC_(API_KEY|BASE_URL)(?:_([2-9]|[1-9]\d))?$/;
-/** A secret and its numbered siblings (NAME, NAME_2 …), in use order: an API account's keys or hosts. */
+/** A secret and its numbered siblings (NAME, NAME_2 …), in use order. An account holds one API key and one host;
+ *  Noop 1.2.11 could store extra ones as numbered siblings, which the first one stands for until the account is saved. */
 const numberedNames = (all: { name: string }[], base: string) =>
   all.flatMap((k) => { const m = k.name.match(new RegExp(`^${base}(?:_([2-9]|[1-9]\\d))?$`)); return m ? [{ name: k.name, n: m[1] ? +m[1] : 1 }] : []; })
     .sort((a, b) => a.n - b.n);
-/** Several keys or hosts pasted at once: split on commas, spaces or new lines. */
-const splitValues = (v: string) => v.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
+/** The plain name of a possibly numbered secret: ANTHROPIC_API_KEY_2 → ANTHROPIC_API_KEY. */
+const unnumbered = (name: string) => name.replace(/_(?:[2-9]|[1-9]\d)$/, "");
 /** Settings → Accounts: every AI account in one list, each with its own name, priority and credentials. */
 function AccountRows(props: { settings: Settings }) {
   const st = props.settings;
@@ -4578,12 +4579,8 @@ function AccountRows(props: { settings: Settings }) {
   const kindText = (r: AccountRow) => r.cli === "codex" ? L("Codex · each machine's own login", "Codex · 各机器自己的登录")
     : r.cli === "agy" ? L("Antigravity · each machine's own sign-in", "Antigravity · 各机器自己的登录")
     : r.kind === "oauth" ? L("Claude · subscription token", "Claude · 订阅令牌") : apiKindText(r);
-  /** "Claude · 2 API Keys · 3 Hosts" for an API account; one of each reads as before. */
-  const apiKindText = (r: AccountRow) => {
-    const all = st.secrets() ?? [], n = names(r);
-    const k = numberedNames(all, n.key).length, h = numberedNames(all, n.base).length;
-    return ["Claude", k > 1 ? L(`${k} API Keys`, `${k} 个 API Key`) : "API Key", ...(h > 1 ? [L(`${h} Hosts`, `${h} 个 Host`)] : h ? ["Host"] : [])].join(" · ");
-  };
+  /** "Claude · API Key · Host" for an API account with its own host. */
+  const apiKindText = (r: AccountRow) => ["Claude", "API Key", ...(r.host ? ["Host"] : [])].join(" · ");
 
   /** What the machines report about an account: in use where, cooling down until when, or needing a sign-in. */
   const statusOf = (r: AccountRow): { label: string; variant: "neutral" | "info" | "warn" | "danger"; testID: string }[] => {
@@ -4614,14 +4611,15 @@ function AccountRows(props: { settings: Settings }) {
   const values = signal<Record<string, string> | null>(null);
   /** Credentials switched to a text field (secret name → new text); the others show as labels. */
   const drafts = signal<Record<string, string>>({});
-  const adding = signal<{ key: boolean; base: boolean }>({ key: false, base: false });
+  /** Set while a host is being added to an API account that has none. */
+  const addingHost = signal(false);
   const cur = () => list().find((r) => r.pref === editing());
   const prioOk = () => !prio().trim() || /^-?\d{1,2}$/.test(prio().trim());
   const clean = () => name().trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "");
-  const ok = () => prioOk() && (editing() ? true : !!clean() && (kind() === "oauth" ? !!token().trim() : splitValues(key()).length > 0));
+  const ok = () => prioOk() && (editing() ? true : !!clean() && (kind() === "oauth" ? !!token().trim() : !!key().trim()));
   const reset = () => {
     editing.set(""); name.set(""); kind.set("oauth"); token.set(""); key.set(""); base.set(""); note.set(""); label.set(""); prio.set("");
-    enabledDraft.set(true); values.set(null); drafts.set({}); adding.set({ key: false, base: false });
+    enabledDraft.set(true); values.set(null); drafts.set({}); addingHost.set(false);
   };
   const edit = (r: AccountRow) => {
     reset();
@@ -4649,12 +4647,13 @@ function AccountRows(props: { settings: Settings }) {
       // only credentials opened for editing and actually changed are written; an emptied field keeps the stored value
       const n = names(r);
       let done = true;
+      // a value shown from an old numbered name (NAME_2) is saved under the plain name
       for (const [secret, v] of Object.entries(drafts())) {
-        const t = v.trim();
-        if (done && t && t !== values()?.[secret]) { done = await st.putSecret(secret, t); if (done) values.update((v) => ({ ...v, [secret]: t })); }
+        const t = v.trim(), to = unnumbered(secret);
+        if (done && t && (t !== values()?.[secret] || to !== secret)) { done = await st.putSecret(to, t); if (done) values.update((v) => ({ ...v, [to]: t })); }
       }
-      if (r.kind === "api" && done) done = await addNumbered(n.key, splitValues(key()));
-      if (r.kind === "api" && done) done = await addNumbered(n.base, splitValues(base()));
+      if (r.kind === "api" && done && base().trim()) { done = await st.putSecret(n.base, base().trim()); if (done) values.update((v) => ({ ...v, [n.base]: base().trim() })); }
+      if (r.kind === "api" && done) done = (await tidy(n.key)) && (await tidy(n.base));
       if (done) { open.set(false); await savePref(r.pref, enabledDraft() === on(r) ? undefined : enabledDraft()); }
       return;
     }
@@ -4663,29 +4662,37 @@ function AccountRows(props: { settings: Settings }) {
     if (list().some((a) => a.prefix === `CLAUDE_ACCOUNT_${n}_`)) return note.set(L(`“${n.toLowerCase()}” already exists`, `已经有「${n.toLowerCase()}」了`));
     const p = `CLAUDE_ACCOUNT_${n}_`;
     const done = kind() === "oauth" ? await st.putSecret(p + "TOKEN", token().trim())
-      : (await addNumbered(p + "API_KEY", splitValues(key()))) && (await addNumbered(p + "BASE_URL", splitValues(base())));
+      : (await st.putSecret(p + "API_KEY", key().trim())) && (!base().trim() || (await st.putSecret(p + "BASE_URL", base().trim())));
     // a new account starts switched on, even when a deleted one of the same name had been switched off
     if (done) { await st.save({ claude_accounts: { [n.toLowerCase()]: { enabled: true } } }); if (label().trim() || prio().trim()) await savePref(n.toLowerCase()); open.set(false); reset(); }
   };
-  /** Store new keys or hosts after the ones already there: NAME first, then NAME_2, NAME_3 … */
-  const addNumbered = async (base: string, values: string[]) => {
-    let next = Math.max(0, ...numberedNames(st.secrets() ?? [], base).map((x) => x.n));
-    for (const v of values) {
-      next++;
-      if (next > 99 || !(await st.putSecret(next === 1 ? base : `${base}_${next}`, v))) return false;
+  /** Leave one stored value under the plain name and delete the numbered extras Noop 1.2.11 could add: the one in use
+   *  (the plain name, else the lowest number) stays, the others go. Without the revealed value nothing is moved. */
+  const tidy = async (plain: string) => {
+    const stored = numberedNames(st.secrets() ?? [], plain), extra = stored.filter((x) => x.name !== plain);
+    if (!extra.length) return true;
+    if (!stored.some((x) => x.name === plain) && !values()?.[plain]) {
+      const v = values()?.[extra[0].name];
+      if (!v || !(await st.putSecret(plain, v))) return !v;
+      values.update((m) => ({ ...m, [plain]: v }));
     }
+    for (const x of extra) if (!(await st.putSecret(x.name, null))) return false;
     return true;
   };
-  /** The stored keys (or hosts) of the account being edited, in use order. */
-  const storedOf = (which: "key" | "base") => { const r = cur(); return r ? numberedNames(st.secrets() ?? [], names(r)[which]) : []; };
-  const removeOne = async (which: "key" | "base", name: string, i: number) => {
-    const what = which === "key" ? `API Key ${i + 1}` : `Host ${i + 1}`;
+  /** The stored secret name of the edited account's key (or host): the plain name, else an old numbered one. */
+  const storedOf = (which: "key" | "base") => { const r = cur(); return r ? numberedNames(st.secrets() ?? [], names(r)[which])[0]?.name : undefined; };
+  const removeHost = async () => {
+    const r = cur();
+    if (!r) return;
     const res = await AlertDialog.show({
-      title: L(`Delete ${what}?`, `删除 ${what}？`),
-      description: L("Machines stop using it within a minute; the others keep their order.", "各机器一分钟内停止使用它，其余的按原顺序继续使用。"),
+      title: L("Delete Host?", "删除 Host？"),
+      description: L("Machines call the official Anthropic API with this key within a minute.", "各机器一分钟内改用这个 Key 直连 Anthropic 官方 API。"),
       actions: [{ id: "cancel", label: L("Cancel", "取消"), role: "cancel" }, { id: "delete", label: L("Delete", "删除"), role: "destructive" }],
     });
-    if (res.action === "delete") { drafts.update((d) => { const { [name]: _, ...rest } = d; return rest; }); await st.putSecret(name, null); }
+    if (res.action !== "delete") return;
+    const hosts = numberedNames(st.secrets() ?? [], names(r).base);
+    drafts.update((d) => Object.fromEntries(Object.entries(d).filter(([k]) => !hosts.some((h) => h.name === k))));
+    for (const h of hosts) if (!(await st.putSecret(h.name, null))) return;
   };
   const remove = async (r: AccountRow) => {
     const res = await AlertDialog.show({
@@ -4749,9 +4756,9 @@ function AccountRows(props: { settings: Settings }) {
         </If>
         <If when={kind() === "api"}>
           <Field label="API Key" value={key()} onChange={key.set} masked testID="account-key"
-            hint={L("Several at once: separate with commas or spaces. Used in order; when one runs out of quota the next takes over.", "可一次填多个，用逗号或空格分隔。按顺序使用，一个额度用完自动换下一个。")} />
+            hint={L("For another key, add another account.", "另一个 Key 请另建一个账号。")} />
           <Field label="Host" value={base()} onChange={base.set} placeholder="https://api.anthropic.com" testID="account-base"
-            hint={L("Optional, for a gateway or proxy. Several at once: separate with commas or spaces; when one cannot be reached the next is used with the same key.", "可选，用于网关或代理。可一次填多个，用逗号或空格分隔；一个连不上时，用同一个 Key 换下一个 Host。")} />
+            hint={L("Optional, for a gateway or proxy", "可选，用于网关或代理")} />
         </If>
         </>
         }>
@@ -4764,26 +4771,21 @@ function AccountRows(props: { settings: Settings }) {
           </If>
           <If when={cur()?.kind === "api"}>
             <View testID="account-keys" style={{ gap: 6 }}>
-              {heading("API Keys")}
-              <Each of={storedOf("key")} key={(x) => x.name}>
-                {(x, i) => credential(x().name, `API Key ${i() + 1}`, true, storedOf("key").length > 1 ? () => void removeOne("key", x().name, i()) : undefined)}
-              </Each>
-              <If when={adding().key} else={<Button size="sm" variant="ghost" label={L("Add API Key", "添加 API Key")} onPress={() => adding.update((a) => ({ ...a, key: true }))} testID="account-add-key" />}>
-                <Field label={L("New API Keys", "新的 API Key")} value={key()} onChange={key.set} masked testID="account-key" autoFocus
-                  hint={L("Several at once: separate with commas or spaces. Used in order; when one runs out of quota the next takes over.", "可一次填多个，用逗号或空格分隔。按顺序使用，一个额度用完自动换下一个。")} />
-              </If>
+              {heading("API Key")}
+              {credential(storedOf("key") ?? names(cur()!).key, "API Key", true)}
             </View>
             <View testID="account-hosts" style={{ gap: 6 }}>
-              {heading("Hosts")}
-              <Each of={storedOf("base")} key={(x) => x.name}>
-                {(x, i) => credential(x().name, `Host ${i() + 1}`, false, () => void removeOne("base", x().name, i()))}
-              </Each>
-              <If when={!storedOf("base").length && !adding().base}>
-                <Text style={{ fontSize: 13, color: colors.faint }}>{L("None: the official Anthropic API", "未设置：使用 Anthropic 官方 API")}</Text>
+              {heading("Host")}
+              <If when={storedOf("base")}>
+                {credential(storedOf("base")!, "Host", false, () => void removeHost())}
               </If>
-              <If when={adding().base} else={<Button size="sm" variant="ghost" label={L("Add Host", "添加 Host")} onPress={() => adding.update((a) => ({ ...a, base: true }))} testID="account-add-base" />}>
-                <Field label={L("New Hosts", "新的 Host")} value={base()} onChange={base.set} placeholder="https://api.anthropic.com" testID="account-base" autoFocus
-                  hint={L("For a gateway or proxy. Several at once: separate with commas or spaces; when one cannot be reached the next is used with the same key.", "用于网关或代理。可一次填多个，用逗号或空格分隔；一个连不上时，用同一个 Key 换下一个 Host。")} />
+              <If when={!storedOf("base") && !addingHost()}>
+                <Text style={{ fontSize: 13, color: colors.faint }}>{L("None: the official Anthropic API", "未设置：使用 Anthropic 官方 API")}</Text>
+                <Button size="sm" variant="ghost" label={L("Set Host", "设置 Host")} onPress={() => addingHost.set(true)} testID="account-add-base" />
+              </If>
+              <If when={!storedOf("base") && addingHost()}>
+                <Field label="Host" value={base()} onChange={base.set} placeholder="https://api.anthropic.com" testID="account-base" autoFocus
+                  hint={L("For a gateway or proxy", "用于网关或代理")} />
               </If>
             </View>
           </If>
