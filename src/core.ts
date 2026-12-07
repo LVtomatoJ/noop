@@ -249,7 +249,7 @@ export function detectedTags(): string[] {
  *  and the owner's tags for it; "-tag" in the owner's list removes a detected one that is wrong. */
 export function hostCaps(cfg: Cfg): string[] {
   const os = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
-  const clis = ["claude", "codex", "gh", "cargo", "bun", "node"].filter((c) => Bun.which(c)).map((c) => `cli:${c}`);
+  const clis = [...AGENT_CLIS, "gh", "cargo", "bun", "node"].filter((c) => Bun.which(c)).map((c) => `cli:${c}`);
   const owner = ownerTags(cfg, hostName(cfg));
   const hidden = owner.filter((t) => t.startsWith("-")).map((t) => t.slice(1));
   const extra = [...detectedTags(), ...(cfg.host?.caps ?? []), ...owner.filter((t) => !t.startsWith("-"))].filter((t) => !hidden.includes(t));
@@ -348,9 +348,15 @@ export function cliHintPatch(meta: Record<string, string>, per: unknown, suggest
   return { cli_hint: hint };
 }
 
-/** The agent CLIs (claude, codex) installed on at least one of these hosts, read from their `cli:*` caps. */
+/** The agent CLIs Noop can run tasks with. Antigravity (`agy`) is opt-in: a task uses it only when the owner names it
+ *  (a member's CLIs in Settings or `noop add --cli agy`); the default stays Claude, then Codex. */
+export const AGENT_CLIS = ["claude", "codex", "agy"];
+/** How a CLI is called in the app and in notices. */
+export const cliName = (cli: string) => (cli === "claude" ? "Claude" : cli === "codex" ? "Codex" : cli === "agy" ? "Antigravity" : cli);
+
+/** The agent CLIs installed on at least one of these hosts, read from their `cli:*` caps. */
 export function fleetClis(caps: string[][]): string[] {
-  return ["claude", "codex"].filter((c) => caps.some((cs) => cs.includes(`cli:${c}`)));
+  return AGENT_CLIS.filter((c) => caps.some((cs) => cs.includes(`cli:${c}`)));
 }
 
 /** May quota/login failover switch this task to `cli`? Not when the owner's per-member config (`clis.agents`) leaves

@@ -3,6 +3,7 @@ import { stallCheck } from "./stall";
 import { FLAGS_PER_DAY } from "./briefing";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { codexMessage, codexTurnError } from "./codex-output";
+import { agyError, agyPrompt, agyResult } from "./agy-output";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -193,6 +194,15 @@ export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs:
     cmd.push(...mcpArgs);
     return [...cmd, "-"];
   }
+  if (cli === "agy") {
+    // Antigravity: print mode, every tool call auto-approved (as Claude's bypassPermissions), the same writable dirs
+    // as Codex. The prompt is appended by runAgent (`-p=…`, see agyPrompt). MCP servers come from agy's own config.
+    const cmd = ["agy", "--output-format", "stream-json", "--dangerously-skip-permissions"];
+    for (const dir of codexWritableDirs(homedir(), [...(cfg.resources?.work_dirs ?? []), ...(cfg.resources?.workspace_dir ? [cfg.resources.workspace_dir] : [])])) cmd.push("--add-dir", dir);
+    if (c.model) cmd.push("--model", c.model);
+    if (c.effort) cmd.push("--effort", String(c.effort));
+    return cmd;
+  }
   throw new Error(`unknown cli ${cli}`);
 }
 
@@ -260,6 +270,7 @@ export async function mcpLaunch(cli: string, cfg: Cfg, secrets?: Record<string, 
   const list = sharedMcp(cfg, env);
   if (!list.length) return { args: [], env: {} };
   if (cli === "codex") return codexMcpLaunch(list, env);
+  if (cli === "agy") return { args: [], env: {} }; // agy has no per-run MCP flag; it uses `agy mcp add` on each machine
   const dir = join(HOME_DIR, "run");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   // a file left by a daemon that died mid-run: older than any run can last
@@ -274,6 +285,14 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   extraEnv: Record<string, string> = {}, retryEmpty = true): Promise<string> {
   const mcp = await mcpLaunch(cli, cfg).catch(() => ({ args: [] as string[], env: {} as Record<string, string>, file: undefined }));
   const cmd = cliCommand(cli, cfg, gateOverride, [...mcp.args, ...(cli === "claude" ? claudeAuthArgs(extraEnv) : [])]);
+  // agy takes its prompt only as an argument: point it at a private copy that lives until the run ends
+  let agyFile: string | undefined;
+  if (cli === "agy" && !Array.isArray(cfg.clis?.agy?.command)) {
+    mkdirSync(join(HOME_DIR, "run"), { recursive: true, mode: 0o700 });
+    agyFile = join(HOME_DIR, "run", `agy-prompt-${crypto.randomUUID()}.md`);
+    writeFileSync(agyFile, prompt, { mode: 0o600 });
+    cmd.push("--add-dir", join(HOME_DIR, "run"), `-p=${agyPrompt(agyFile)}`);
+  }
   const timeoutMs = (cfg.clis?.timeout_minutes ?? 60) * 60_000;
   const stallMs = (cfg.clis?.stall_minutes ?? 20) * 60_000;
   const dir = cwd.replace(/^~/, homedir());
@@ -288,12 +307,14 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   });
   input.done();
   if (mcp.file) void proc.exited.finally(() => { try { rmSync(mcp.file!, { force: true }); } catch {} });
+  if (agyFile) void proc.exited.finally(() => { try { rmSync(agyFile!, { force: true }); } catch {} });
   const tid = logFile.split("/").pop()!.match(/^([A-Z]-[\w]*?\d{4})-\d{10,}/)?.[1];
   if (tid) agentProcs.set(tid, proc);
   void proc.exited.then(() => { if (tid && agentProcs.get(tid) === proc) agentProcs.delete(tid); });
 
   // what the agent is doing: every chunk of output is a sign of life; Claude's stream also names each step
   const codexJson = cli === "codex" && cmd.includes("--json");
+  const agyJson = cli === "agy" && cmd.includes("stream-json");
   const json = cmd.includes("stream-json") || codexJson;
   const act = { at: Date.now(), step: undefined as string | undefined, steps: 0, model: startModel(cli, cmd, extraEnv.CODEX_HOME) };
   const inFlight = new Map<string, string>(); // tool_use id → tool name, until its result comes back
@@ -313,6 +334,14 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
       // empty run can still be retried, but put them in the text classify reads.
       const failure = codexTurnError(e);
       if (failure && failure !== seenTurnError) { seenTurnError = failure; turnErrors += `ERROR: ${failure}\n`; }
+      return;
+    }
+    if (agyJson) {
+      const text = agyResult(e);
+      if (text) resultText = resultText === undefined ? text : `${resultText}\n\n${text}`;
+      const failure = agyError(e);
+      if (failure && failure !== seenTurnError) { seenTurnError = failure; turnErrors += `ERROR: ${failure}\n`; }
+      if (e?.event && e.event !== "result") { act.step = String(e.event); act.steps++; }
       return;
     }
     if (e.type === "system" && e.subtype === "init" && e.model) act.model = String(e.model);
@@ -473,7 +502,8 @@ const ROUTERS = [{ cli: "claude", model: "claude-haiku-5-5" }, { cli: "codex", m
 /** One quick structured call for routing (the fastest model available); null when none answered.
  * Uses `onAccounts` so shared keys (Settings → Claude) and account failover apply here just as in chat and judge. */
 export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
-  const own = cfg.router?.cli ? [{ cli: String(cfg.router.cli), model: String(cfg.router.model ?? "") }] : [];
+  // the router and judge are one-shot calls built for claude/codex; an agy setting there would spawn codex under agy's account
+  const own = cfg.router?.cli === "claude" || cfg.router?.cli === "codex" ? [{ cli: String(cfg.router.cli), model: String(cfg.router.model ?? "") }] : [];
   let log = "";
   let result: any = null;
   for (const r of [...own, ...ROUTERS.filter((x) => x.cli !== own[0]?.cli)]) {
@@ -507,7 +537,7 @@ export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promi
  * returned nothing and each card reached the owner as a judge "error" (D-J0079 onward, 2026-11-27). When every account
  * of the configured CLI fails or hits quota, it falls back to another installed CLI rather than dropping the ruling. */
 export async function ask(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
-  const primary = cfg.judge?.cli ?? "claude";
+  const primary = cfg.judge?.cli === "codex" ? "codex" : "claude";
   const fallbacks = ["claude", "codex"].filter((c) => c !== primary && Bun.which(c));
   const clis = Bun.which(primary) || !fallbacks.length ? [primary, ...fallbacks] : fallbacks;
   let log = "";

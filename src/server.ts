@@ -349,7 +349,7 @@ export function settingsView() {
       hosts: knownHosts().map((host) => ({ host, priority: hostPriority(cfg, host), primary: host === primaryHost(cfg), tags: ownerTags(cfg, host), caps: beatCaps(host) })),
       tag_glossary: TAG_GLOSSARY,
     },
-    options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"]], autonomy: ["onboarding", "assisted", "autonomous"] },
+    options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"], ["agy", "claude"], ["claude", "agy"], ["agy"]], autonomy: ["onboarding", "assisted", "autonomous"] },
   };
 }
 
@@ -438,7 +438,7 @@ export async function updateFleet(): Promise<string> {
  *  reads before picking an account, so the switch reaches it with its next pull. */
 export async function setHostAuth(host: unknown, cli: unknown, mode: unknown): Promise<string> {
   if (typeof host !== "string" || !/^[\w.-]{1,64}$/.test(host)) return "host required";
-  if (cli !== "claude" && cli !== "codex") return "cli must be claude or codex";
+  if (cli !== "claude" && cli !== "codex" && cli !== "agy") return "cli must be claude, codex or agy";
   if (!validMode(mode)) return "mode must be auto, oauth, api or an account name";
   await locked(async () => {
     await _pull().catch(() => {});

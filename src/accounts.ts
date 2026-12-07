@@ -1,11 +1,13 @@
-// Multi-account rotation for Claude Code / Codex + remote-assisted login via Slack/Discord.
+// Multi-account rotation for Claude Code / Codex / Antigravity + remote-assisted login via Slack/Discord.
+// Antigravity (`agy`) keeps every signed-in account in its own store and picks one with AGY_ACCOUNT=<name>; it has
+// no headless login, so an agy account that needs signing in is parked for an hour and the owner is told once a day.
 // Accounts are per machine (credentials never enter the shared data repo):
 //   ~/.noop/accounts/<cli>-<name>/   → CLAUDE_CONFIG_DIR or CODEX_HOME for that account
 //   ~/.noop/accounts/state.json      → cooldowns, auth status, pending logins
 import { existsSync, statSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { type Cfg, L, P, hm, hostName, journal, setBeatAccounts, HOME_DIR } from "./core";
+import { type Cfg, AGENT_CLIS, L, P, cliName, hm, hostName, journal, setBeatAccounts, HOME_DIR } from "./core";
 import { notify } from "./notify";
 import { cachedSecrets, sharedSecrets } from "./secrets";
 
@@ -180,6 +182,7 @@ export function codexGatewayAuth(dir: string): string | null {
 
 function usesGateway(a: Account): boolean {
   if (a.auth) return a.auth === "api";
+  if (a.cli === "agy") return false;
   const dir = a.default ? join(homedir(), a.cli === "claude" ? ".claude" : ".codex") : a.dir;
   if (a.cli === "claude") return !!gatewayAuth(dir);
   if (a.cli === "codex") return !!codexGatewayAuth(dir);
@@ -188,6 +191,7 @@ function usesGateway(a: Account): boolean {
 
 /** When the CLI's login was last written: a new login (another account) changes it. */
 function credStamp(a: Account): number {
+  if (a.cli === "agy") return 0; // agy's sign-in store is internal; its parking is a timed cooldown instead
   const dir = a.default ? join(homedir(), a.cli === "claude" ? ".claude" : ".codex") : a.dir;
   const f = join(dir, a.cli === "claude" ? ".credentials.json" : "auth.json");
   try { return statSync(f).mtimeMs; } catch {}
@@ -246,13 +250,17 @@ export function usable(a: Account): boolean {
   return !s.cooldown_until || Date.parse(s.cooldown_until) < Date.now();
 }
 
+/** The command that signs a CLI in on a machine, for notices. */
+export const loginHint = (cli: string) => (cli === "claude" ? "claude /login" : cli === "codex" ? "codex login" : cli === "agy" ? "agy" : `${cli} login`);
+
 /** Pick an available (cli, account) honoring preference order. */
 export function pickAccount(cfg: Cfg, clis: string[]): Account | null {
   for (const cli of clis) for (const a of accounts(cfg, cli)) if (usable(a)) return a;
   return null;
 }
 
-const OTHER_CLI: Record<string, string> = { claude: "codex", codex: "claude" };
+// agy falls back to Claude; Claude and Codex never fall over to agy, which runs only where the owner asked for it.
+const OTHER_CLI: Record<string, string> = { claude: "codex", codex: "claude", agy: "claude" };
 
 /** After `failed` hit a quota/login wall (or nothing in `wanted` is usable when failed is null):
  *  another usable account of the same CLI first, else the other CLI (codex <-> claude) when `crossOk` allows it. */
@@ -292,6 +300,7 @@ export function accountEnv(a: Account): Record<string, string> {
     if (tok) env.CLAUDE_CODE_OAUTH_TOKEN = tok;
   }
   if (a.default) return env;
+  if (a.cli === "agy") return { ...env, AGY_ACCOUNT: a.name }; // one of agy's signed-in accounts, by name
   mkdirSync(a.dir, { recursive: true });
   if (a.cli === "claude") {
     env.CLAUDE_CONFIG_DIR = a.dir;
@@ -307,14 +316,14 @@ export function accountEnv(a: Account): Record<string, string> {
 const QUOTA = /usage limit|rate[ -]?limit|limit reached|quota|credit balance is too low|no credits remaining|insufficient credits|purchase more credits|out of credits|\b402\b|add credits to continue|payment is past due|too many requests|\b429\b|overloaded|hit your .*limit|try again (at|in)(?! (?:a|a few|some) (?:moments?|bit|while|seconds?|minutes?)\b)/i;
 // "login reached its time limit" is Claude Code's wording for a subscription login that expired and cannot be renewed.
 // Unrecognised, it is not an auth failure: the account is never parked and chat never fails over to the next account.
-const AUTH = /not logged in|please run \/login|invalid api key|authentication[_ ]error|\b401\b|oauth (token|session) (has )?expired|login reached its time limit|login required|unauthorized|codex login/i;
+const AUTH = /not logged in|please run \/login|invalid api key|authentication[_ ]error|\b401\b|oauth (token|session) (has )?expired|login reached its time limit|login required|unauthorized|codex login|no valid authentication found|please sign in|matches no signed-in account/i;
 
 export type Failure = "quota" | "auth" | null;
 
 /** Anthropic's edge refusing this machine's egress IP: a VPN, proxy or hosting network, or an unsupported
  *  region. It is not an account problem — "signing in again won't change this" — so it must never park the
  *  account behind a login link, and the medic cannot repair it either: only the owner's network can. */
-const NETWORK = /blocked before it reached [^.\n]*API|network this request came from isn't allowed|supported-countries/i;
+const NETWORK = /blocked before it reached [^.\n]*API|network this request came from isn't allowed|supported-countries|not eligible for Antigravity|not currently available in your location/i;
 
 export function networkBlocked(output: string): boolean {
   return NETWORK.test(output.slice(-4000));
@@ -368,6 +377,7 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
   st.cred = credStamp(a);
   st.key = sharedKeyId(a);
   const gateway = kind === "auth" && usesGateway(a);
+  const agy = kind === "auth" && a.cli === "agy";
   // A shared setup-token outranks anything a login on this machine saves: only replacing it in Settings → Keys helps.
   const sharedToken = kind === "auth" && !gateway && !!st.key;
   if (kind === "quota") {
@@ -378,10 +388,21 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
       const same = accounts(cfg, a.cli).filter((other) => key(other) !== key(a) && usable(other)).map((other) => `${other.cli}/${other.name}`);
       const others = [...same, ...(cfg.clis?.preference ?? ["claude", "codex"]).filter((c: string) => c !== a.cli && Bun.which(c) && accounts(cfg, c).some(usable))];
       const at = new Date(st.cooldown_until).toLocaleTimeString(L("en-US", "zh-CN"), { hour: "2-digit", minute: "2-digit" });
-      void notify([L(`${a.cli === "claude" ? "Claude" : "Codex"} (${host}) is out of quota, back around ${at}.`, `${a.cli === "claude" ? "Claude" : "Codex"}（${host}）额度用完了，约 ${at} 恢复。`),
+      void notify([L(`${cliName(a.cli)} (${host}) is out of quota, back around ${at}.`, `${cliName(a.cli)}（${host}）额度用完了，约 ${at} 恢复。`),
         others.length ? L(`Until then tasks go to ${others.join(", ")}.`, `这期间任务先交给 ${others.join("、")} 做。`) : L("No AI is available until then, tasks will queue.", "这期间没有可用的 AI，任务会排队等着。"),
-        L(`To recover now: run ${a.cli === "claude" ? "claude /login" : "codex login"} on this machine to switch account; it is picked up automatically.`, `想马上恢复：在这台机器上运行 ${a.cli === "claude" ? "claude /login" : "codex login"} 换个账号，登录后会自动接着用，不用等。`)].join("\n"),
+        L(`To recover now: run ${loginHint(a.cli)} on this machine to switch account; it is picked up automatically.`, `想马上恢复：在这台机器上运行 ${loginHint(a.cli)} 换个账号，登录后会自动接着用，不用等。`)].join("\n"),
         cfg, { kind: "notice" });
+    }
+  } else if (agy) {
+    // No headless login exists: retry in an hour (the owner may sign in meanwhile) and say how, once a day.
+    st.needs_login = false;
+    st.cooldown_until = new Date(Date.now() + 60 * 60_000).toISOString();
+    const day = new Date().toISOString().slice(0, 10);
+    if (st.told !== `agy:${day}`) {
+      st.told = `agy:${day}`;
+      journal(host, `🔑 ${key(a)} is not signed in → cooldown 1h`);
+      void notify(L(`Antigravity (${host}) is not signed in${a.default ? "" : ` as "${a.name}"`}. Run \`agy\` on that machine once and sign in; tasks retry within an hour.`,
+        `Antigravity（${host}）${a.default ? "" : `的账号「${a.name}」`}没有登录。请在那台机器上运行一次 \`agy\` 完成登录，任务会在一小时内重试。`), cfg, { kind: "notice" });
     }
   } else if (gateway) {
     // Gateway/API-key auth has no OAuth login to refresh. Retrying `claude setup-token` / `codex login --device-auth`
@@ -393,10 +414,10 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
     if (st.told !== `gateway:${day}`) {
       st.told = `gateway:${day}`;
       journal(host, `${key(a)} gateway auth failed → cooldown 1h (no OAuth login for gateway accounts)`);
-      const other = a.cli === "claude" ? "Codex" : "Claude";
+      const other = cliName(OTHER_CLI[a.cli] ?? "claude");
       const where = a.cli === "claude" ? "~/.claude/settings.json (ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN)" : "~/.codex/config.toml ([model_providers.*]: experimental_bearer_token / env_key / base_url)";
-      void notify([L(`${a.cli === "claude" ? "Claude" : "Codex"} (${host}) authenticates through an API gateway and the gateway rejected the token. Tasks go to ${other} for now. No login link will be sent: replace the token in ${where}.`,
-        `${a.cli === "claude" ? "Claude" : "Codex"}（${host}）使用 API 网关鉴权，网关拒绝了令牌，任务暂时交给 ${other}。这里不适用 OAuth 登录，不会再发登录链接；请更换 ${where} 里的令牌。`)].join("\n"), cfg, { kind: "notice" });
+      void notify([L(`${cliName(a.cli)} (${host}) authenticates through an API gateway and the gateway rejected the token. Tasks go to ${other} for now. No login link will be sent: replace the token in ${where}.`,
+        `${cliName(a.cli)}（${host}）使用 API 网关鉴权，网关拒绝了令牌，任务暂时交给 ${other}。这里不适用 OAuth 登录，不会再发登录链接；请更换 ${where} 里的令牌。`)].join("\n"), cfg, { kind: "notice" });
     }
   } else if (sharedToken) {
     st.needs_login = true;
@@ -412,7 +433,7 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
     journal(host, `🔑 ${key(a)} needs login`);
   }
   save(s);
-  if (kind === "auth" && !gateway && !sharedToken) await startLogin(a, cfg);
+  if (kind === "auth" && !gateway && !sharedToken && !agy) await startLogin(a, cfg);
   await alertIfAllExhausted(cfg);
 }
 
@@ -553,7 +574,7 @@ export function loginBackoffMs(fails: number): number {
 const lastLoginTry = new Map<string, number>();
 export async function retryLogins(cfg: Cfg) {
   const s = load();
-  for (const cli of ["claude", "codex"]) for (const a of accounts(cfg, cli)) {
+  for (const cli of ["claude", "codex"]) for (const a of accounts(cfg, cli)) { // agy has no headless login to retry
     const st = s.accounts[key(a)];
     if (!st?.needs_login || pending.size || !Bun.which(cli)) continue;
     if (sharedKeyId(a)) continue; // a shared token is replaced in Settings → Keys, a login here cannot
@@ -596,6 +617,7 @@ export function accountIdentity(a: Account, shared: Record<string, string> = cac
       return j?.oauthAccount?.emailAddress || undefined;
     } catch { return undefined; }
   }
+  if (a.cli === "agy") return a.default ? undefined : a.name;
   if (a.cli === "codex") {
     try {
       const tok = JSON.parse(readFileSync(join(a.default ? join(dir, ".codex") : a.dir, "auth.json"), "utf8"))?.tokens?.id_token;
@@ -614,7 +636,7 @@ export type AccountInfo = { cli: string; name: string; label?: string; priority?
 export function accountsInfo(cfg: Cfg): AccountInfo[] {
   const s = load();
   const modes = authModes();
-  return ["claude", "codex"].filter((c) => Bun.which(c)).flatMap((c) => {
+  return AGENT_CLIS.filter((c) => Bun.which(c)).flatMap((c) => {
     const mode = authMode(cfg, c, modes);
     const using = accounts(cfg, c).find(usable);
     return allAccounts(cfg, c).map((a): AccountInfo => {
@@ -639,7 +661,7 @@ export function clearCooldown(cfg: Cfg, cli: string, mode: AuthMode) {
 
 export function accountsStatus(cfg: Cfg): string[] {
   const s = load();
-  return ["claude", "codex"].filter((c) => Bun.which(c)).flatMap((c) => accounts(cfg, c)).map((a) => {
+  return AGENT_CLIS.filter((c) => Bun.which(c)).flatMap((c) => accounts(cfg, c)).map((a) => {
     const st = s.accounts[key(a)] ?? {};
     const state = st.needs_login ? "needs login" : st.cooldown_until && Date.parse(st.cooldown_until) > Date.now()
       ? `cooldown → ${new Date(st.cooldown_until).toLocaleTimeString()}` : "ok";
