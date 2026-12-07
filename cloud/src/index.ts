@@ -91,21 +91,23 @@ export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     setLang(env.HUB_LANG);
     const url = new URL(req.url);
-    // Moved: machines still pointing here keep working (and pick up the new [cloud] url from the shared config).
-    // IP allow-list (HUB_ALLOW_IPS): checked before anything else, static assets included
-    if (env.HUB_ALLOW_IPS?.trim()) {
-      const { nets, bad } = parseAllowList(env.HUB_ALLOW_IPS);
-      if (bad.length) console.error(`HUB_ALLOW_IPS: ignored ${bad.join(" ")}`);
-      const ip = req.headers.get("cf-connecting-ip") ?? "";
-      if (!ipAllowed(ip, nets)) return ipBlocked(req, ip);
-    }
-    if (env.HUB_MOVED_TO) return fetch(new Request(env.HUB_MOVED_TO.replace(/\/$/, "") + url.pathname + url.search, req));
+    // The release channel is public (a redirect to the GitHub release assets, never hub data) and stays outside the
+    // IP allow-list: installed apps check for updates from whatever network they happen to run on.
     // NSH requests the signature and relative assets beside the channel manifest.
     const direct = /^\/api\/updates\/direct\/(latest\.json(?:\.sig)?|noop-[a-z0-9_.-]+)$/.exec(url.pathname);
     if (direct && (req.method === "GET" || req.method === "HEAD")) {
       const name = direct[1].startsWith("latest.") ? "direct-" + direct[1] : direct[1];
       return Response.redirect("https://github.com/huacnlee/noop/releases/latest/download/" + name, 302);
     }
+    // IP allow-list (HUB_ALLOW_IPS): everything else, static assets included
+    if (env.HUB_ALLOW_IPS?.trim()) {
+      const { nets, bad } = parseAllowList(env.HUB_ALLOW_IPS);
+      if (bad.length) console.error(`HUB_ALLOW_IPS: ignored ${bad.join(" ")}`);
+      const ip = req.headers.get("cf-connecting-ip") ?? "";
+      if (!ipAllowed(ip, nets)) return ipBlocked(req, ip);
+    }
+    // Moved: machines still pointing here keep working (and pick up the new [cloud] url from the shared config).
+    if (env.HUB_MOVED_TO) return fetch(new Request(env.HUB_MOVED_TO.replace(/\/$/, "") + url.pathname + url.search, req));
     const mcp = isMcpPath(url.pathname);
     if (mcp && req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     if (!mcp && HASHED.test(url.pathname) && req.method === "GET") return hashedAsset(req, env, url);
