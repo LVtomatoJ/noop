@@ -58,6 +58,7 @@ interface Env {
   HUB_LANG?: string;        // [owner] language: "en" gives English text, otherwise Simplified Chinese
   HUB_ALLOW_IPS?: string;   // optional source-IP allow-list (IPs / CIDRs, comma or space separated); set → everyone else gets 403
   HUB_TELEMETRY?: string;   // "off": no daily usage report (telemetry.ts); from [telemetry] enabled
+  HUB_DAILY_WRITE_BUDGET?: string; // optional deployment-specific SQLite row allowance for throttling
   NOOP_BUILD?: string;      // the Noop build date the primary deployed (a --var of noop cloud deploy)
 }
 
@@ -353,10 +354,14 @@ export class Hub extends DurableObject<Env> {
     }
   }
   /** The tightest of today's allowances, as a fraction of the free plan. */
-  used() { const u = this.today(); return Math.max(u.requests / FREE.requests, u.rowsRead / FREE.rowsRead, u.rowsWritten / FREE.rowsWritten); }
+  writeBudget() {
+    const n = Number(this.env.HUB_DAILY_WRITE_BUDGET);
+    return Number.isSafeInteger(n) && n > 0 ? n : FREE.rowsWritten;
+  }
+  used() { const u = this.today(); return Math.max(u.requests / FREE.requests, u.rowsRead / FREE.rowsRead, u.rowsWritten / this.writeBudget()); }
   level(): "ok" | "lean" | "shed" { const f = this.used(); return f < LEAN ? "ok" : f < SHED ? "lean" : "shed"; }
   usageView() {
-    return { ...this.today(), level: this.level(), dbBytes: this.ctx.storage.sql.databaseSize, free: FREE, target: TARGET,
+    return { ...this.today(), level: this.level(), dailyWriteBudget: this.writeBudget(), dbBytes: this.ctx.storage.sql.databaseSize, free: FREE, target: TARGET,
       sockets: { owner: this.ctx.getWebSockets("owner").length, host: this.ctx.getWebSockets("host").length } };
   }
 
