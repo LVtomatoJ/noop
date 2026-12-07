@@ -32,6 +32,7 @@ const marked = (text: string) => text.includes(MARK) || text.includes(OLD_MARK);
  *  for @owner", the owner as a Slack mention. A signature set in Settings → Slack replaces it. */
 export function signature(cfg: Cfg, self: string, agent = "lead", model?: string): string {
   const own = cfg.slack?.signature?.trim();
+  if (own === "none") return ""; // Settings → Slack "none": the reply is the text alone
   if (own && own !== OLD_MARK) return own;
   return `🤖 ${MARK} (${agent}) · ${modelLabel(model)} acting for ${self ? `<@${self}>` : "the owner"}`;
 }
@@ -248,7 +249,7 @@ export function ownerAnswered(k: string, s: SlackState): boolean {
 }
 
 /** Returns why the reply may not be sent, or null when it may. Pure, so the rules are tested directly. */
-export function checkReply(r: ReplyReq, s: SlackState, cfg: Cfg, today: string, decision?: { answer?: string; task?: string }): string | null {
+export function checkReply(r: ReplyReq, s: SlackState, cfg: Cfg, today: string, decision?: { answer?: string; task?: string; by?: string }): string | null {
   const t = s.threads[`${r.channel}:${r.thread}`];
   if (!t) return "this thread did not come in through the Slack listener; Noop only replies where it was asked";
   if (t.replied) return `Noop already replied in this thread (${t.replied}); one reply per thread`;
@@ -257,6 +258,8 @@ export function checkReply(r: ReplyReq, s: SlackState, cfg: Cfg, today: string, 
   if (r.decision) {
     // the owner chose this reply on a card: only the card's own task may send it
     if (!decision?.answer) return `${r.decision} has no owner answer yet`;
+    // replies post under the owner's name: a judge or system answer never sends one (T-13840)
+    if (!/^owner/.test(decision.by ?? "")) return `${r.decision} was answered by ${decision.by || "nobody"}, not the owner; only the owner picks a Slack reply`;
     if (decision.task && t.task && decision.task !== t.task) return `${r.decision} belongs to another task`;
     if (/^C\b/i.test(decision.answer.trim())) return "the owner chose not to reply";
     return null;
@@ -322,10 +325,10 @@ export async function replyCmd(cfg: Cfg, r: ReplyReq, host: string): Promise<str
   await sharedSecrets(cfg);
   const s = readState();
   const today = new Date().toISOString().slice(0, 10);
-  let decision: { answer?: string; task?: string } | undefined;
+  let decision: { answer?: string; task?: string; by?: string } | undefined;
   if (r.decision) {
     const f = P("decisions", "closed", `${r.decision}.md`);
-    decision = existsSync(f) ? (({ meta }) => ({ answer: meta.answer, task: meta.task }))(readDoc(f)) : {};
+    decision = existsSync(f) ? (({ meta }) => ({ answer: meta.answer, task: meta.task, by: meta.answered_by }))(readDoc(f)) : {};
   }
   const t = s.threads[`${r.channel}:${r.thread}`];
   // re-read the thread right before sending: if the owner answered meanwhile, Noop stays quiet

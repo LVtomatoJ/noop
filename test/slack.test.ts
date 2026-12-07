@@ -74,9 +74,12 @@ test("a reply the owner chose on a card goes out only after the answer, from tha
   const s = st({ "C2:1.1": { task: "T-1" } }); // C2 is not allowlisted: an owner-approved reply may still go there
   const r = { channel: "C2", thread: "1.1", text: "Yes, ship it on Friday.", decision: "D-1" };
   expect(checkReply(r, s, cfg, today, {})).toContain("no owner answer");
-  expect(checkReply(r, s, cfg, today, { answer: "A", task: "T-2" })).toContain("another task");
-  expect(checkReply(r, s, cfg, today, { answer: "C: 不回复" })).toContain("chose not to reply");
-  expect(checkReply(r, s, cfg, today, { answer: "A", task: "T-1" })).toBeNull();
+  expect(checkReply(r, s, cfg, today, { answer: "A", task: "T-2", by: "owner(chat)" })).toContain("another task");
+  expect(checkReply(r, s, cfg, today, { answer: "C: 不回复", by: "owner" })).toContain("chose not to reply");
+  expect(checkReply(r, s, cfg, today, { answer: "A", task: "T-1", by: "owner(chat)" })).toBeNull();
+  // the judge never picks a reply that goes out under the owner's name (T-13840)
+  expect(checkReply(r, s, cfg, today, { answer: "A", task: "T-1", by: "judge" })).toContain("not the owner");
+  expect(checkReply(r, s, cfg, today, { answer: "A", task: "T-1" })).toContain("not the owner");
 });
 
 test("the batch task tells the agent to post only through noop slack reply", () => {
@@ -131,6 +134,7 @@ test("replies are signed like Noop's GitHub comments, in muted text under the re
   expect(sig).toBe("🤖 <https://huacnlee.github.io/noop|Noop> (lead) · Opus 5.5 acting for <@U1>");
   expect(signature({ slack: { signature: "— sent by Noop for the owner" } } as Cfg, "U1", "lead", "claude-sonnet-5-5")).toContain("Sonnet 5.5");
   expect(signature({ slack: { signature: "Sent by my assistant" } } as Cfg, "U1")).toBe("Sent by my assistant");
+  expect(signature({ slack: { signature: "none" } } as Cfg, "U1")).toBe("");
   expect(modelLabel("gpt-6-luna")).toBe("gpt-6-luna");
   expect(modelLabel(undefined)).toBe("AI agent");
 
@@ -213,4 +217,10 @@ test("reports name Slack people and mentions once their names are known", () => 
   expect(who("U2", s)).toBe("U2");
   expect(named("hi <@U1> and <@U2>", s)).toBe("hi @Alice and <@U2>");
   expect(SLACK_MANIFEST.oauth_config.scopes.user).toContain("users:read");
+});
+
+test("Slack watch cards are never answered by the judge", async () => {
+  const { isSlackCard } = await import("../src/decisions");
+  expect(isSlackCard({ source: "routine:slack-watch" })).toBe(true);
+  expect(isSlackCard({ source: "owner@chat" })).toBe(false);
 });
