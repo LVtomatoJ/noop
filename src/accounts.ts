@@ -7,7 +7,7 @@
 import { existsSync, statSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { type Cfg, AGENT_CLIS, L, P, cliName, hm, hostName, journal, setBeatAccounts, HOME_DIR } from "./core";
+import { type Cfg, AGENT_CLIS, L, P, allowedClis, cliName, failoverAllowed, hm, hostName, journal, setBeatAccounts, HOME_DIR } from "./core";
 import { notify } from "./notify";
 import { cachedSecrets, sharedSecrets } from "./secrets";
 
@@ -284,6 +284,16 @@ export function failoverAccount(cfg: Cfg, failed: Account | null, wanted: string
   for (const cli of first) for (const a of accounts(cfg, cli)) if (usable(a) && !(failed && key(a) === key(failed))) return a;
   const others = [...new Set(same.map((c) => OTHER_CLI[c]).filter((c) => c && !first.includes(c) && installed(c) && crossOk(c)))];
   return pickAccount(cfg, others);
+}
+
+/** The account a task would start on here right now: a usable account of one of its own CLIs, else the failover
+ *  its member policy allows. The picker asks this before claiming and processTask starts on it, so both follow one
+ *  rule. Before they shared it the picker only checked that the CLI was installed: a Claude-only task with every
+ *  Claude account cooling, on a host whose Codex was usable, was claimed, found unrunnable and put back on every
+ *  tick — T-J0506 went inbox ↔ active over 4,100 times in an evening, ~95% of the Durable Object's rows written. */
+export function taskAccount(cfg: Cfg, meta: Record<string, string>, installed: (cli: string) => boolean = (c) => !!Bun.which(c)): Account | null {
+  const wanted = allowedClis(meta, cfg);
+  return pickAccount(cfg, wanted.filter(installed)) ?? failoverAccount(cfg, null, wanted, installed, failoverAllowed(meta, cfg));
 }
 
 /** Runs `attempt` on the CLI's usable accounts in order, the first configured one when none is usable. An attempt that

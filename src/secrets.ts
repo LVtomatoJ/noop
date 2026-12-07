@@ -46,8 +46,8 @@ const FRESH_MS = 60_000;
 
 /** The shared values, refreshed at most once a minute. A failed fetch keeps the last good set (a short outage must not
  *  drop every MCP server); nothing is ever written to disk on a Worker setup. */
-export async function sharedSecrets(cfg: Cfg, fetcher: typeof fetch = fetch): Promise<Record<string, string>> {
-  if (Date.now() - cache.at < FRESH_MS) return cache.values;
+export async function sharedSecrets(cfg: Cfg, fetcher: typeof fetch = fetch, maxAgeMs = FRESH_MS): Promise<Record<string, string>> {
+  if (Date.now() - cache.at < maxAgeMs) return cache.values;
   const token = String(cfg.server?.token ?? "");
   const url = String(cfg.cloud?.url ?? "").replace(/\/$/, "");
   if (url && token) {
