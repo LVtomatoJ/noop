@@ -2808,8 +2808,13 @@ describe("commands", () => {
     await app.press("id:account-save");
     await app.waitUntil(() => puts.some((p) => p.claude_accounts?.["codex.default"]));
     expect(puts.find((p) => p.claude_accounts?.["codex.default"]).claude_accounts).toEqual({ "codex.default": { label: "", priority: -1 } });
-    // Antigravity sits beside them, signed in on each machine
+    // the switch on a row pauses that account without opening it
     await app.waitUntil(() => app.count("id:account-editor") === 0);
+    await app.press("id:account-enabled-huacnlee_apply");
+    await app.waitUntil(() => puts.some((p) => p.claude_accounts?.huacnlee_apply?.enabled === false));
+    expect(puts.find((p) => p.claude_accounts?.huacnlee_apply?.enabled === false).claude_accounts).toEqual({ huacnlee_apply: { enabled: false } });
+    expect(app.count("id:account-editor")).toBe(0);
+    // Antigravity sits beside them, signed in on each machine
     if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/accounts.png`);
     await app.press("id:account-agy.default");
     await app.waitFor("text:Antigravity · each machine's own sign-in");

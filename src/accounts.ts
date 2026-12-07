@@ -56,8 +56,12 @@ export function accounts(cfg: Cfg, cli: string): Account[] {
     clearCooldown(cfg, cli, mode);
     journal(hostName(cfg), `🔐 ${cli} sign-in switched to ${mode} by the owner`);
   }
-  return applyMode(allAccounts(cfg, cli), mode);
+  return applyMode(allAccounts(cfg, cli).filter((a) => enabled(a, cfg)), mode);
 }
+
+/** The owner's on/off switch for an account (Settings → AI accounts): off parks it on every machine until switched
+ *  back on, whatever its quota. A pin on a switched-off account falls back to the others, like a pin on a missing one. */
+export const enabled = (a: Pick<Account, "cli" | "name">, cfg: Cfg) => accountPrefs(cfg)[prefKey(a)]?.enabled !== false;
 
 /** Every account this machine has for a CLI, whatever the owner pinned. */
 export function allAccounts(cfg: Cfg, cli: string): Account[] {
@@ -66,8 +70,8 @@ export function allAccounts(cfg: Cfg, cli: string): Account[] {
 
 /** The owner's per-account settings (settings.json `claude_accounts`, keyed by account name: "default" is the
  *  subscription login, "api" the API key, a named account its lowercase name; Codex accounts as "codex.<name>"):
- *  a display label and a priority. */
-export type AccountPref = { label?: string; priority?: number };
+ *  a display label, a priority, and whether it is switched on (default on). */
+export type AccountPref = { label?: string; priority?: number; enabled?: boolean };
 export function accountPrefs(cfg: Cfg): Record<string, AccountPref> {
   const t = cfg.claude_accounts;
   return t && typeof t === "object" && !Array.isArray(t) ? t : {};
@@ -455,12 +459,15 @@ async function alertIfAllExhausted(cfg: Cfg) {
   const clis: string[] = cfg.clis?.preference ?? ["claude", "codex"];
   const installed = clis.filter((c) => Bun.which(c));
   if (pickAccount(cfg, installed)) return;
+  // every account switched off is the owner's own pause, not an outage to report
+  const on = installed.flatMap((c) => accounts(cfg, c));
+  if (!on.length) return;
   const s = load();
   const last = s.alerted?.all ? Date.parse(s.alerted.all) : 0;
   if (Date.now() - last < 3 * 3600_000) return;
   (s.alerted ??= {}).all = new Date().toISOString();
   save(s);
-  const lines = installed.flatMap((c) => accounts(cfg, c)).map((a) => {
+  const lines = on.map((a) => {
     const st = load().accounts[key(a)] ?? {};
     return L(`• ${key(a)}: ${st.needs_login ? "needs login" : st.cooldown_until ? `out of quota, back around ${new Date(st.cooldown_until).toLocaleTimeString()}` : "?"}`, `• ${key(a)}：${st.needs_login ? "需要登录" : st.cooldown_until ? `额度用尽，约 ${new Date(st.cooldown_until).toLocaleTimeString()} 恢复` : "?"}`);
   });
@@ -629,7 +636,7 @@ export function accountIdentity(a: Account, shared: Record<string, string> = cac
 }
 
 export type AccountInfo = { cli: string; name: string; label?: string; priority?: number; auth: "oauth" | "api"; mode: AuthMode; identity?: string; active?: boolean;
-  state: "ok" | "cooldown" | "login"; until?: string; model?: string };
+  state: "ok" | "cooldown" | "login" | "off"; until?: string; model?: string };
 
 /** Structured account states for this machine (its heartbeat → the app's machine page): every account, which
  *  mode the owner pinned, and which one the next run uses. */
@@ -644,7 +651,7 @@ export function accountsInfo(cfg: Cfg): AccountInfo[] {
       const cool = !!st.cooldown_until && Date.parse(st.cooldown_until) > Date.now();
       const pref = accountPrefs(cfg)[prefKey(a)];
       return { cli: a.cli, name: a.name, label: pref?.label || undefined, priority: pref?.priority, auth: a.auth ?? (usesGateway(a) ? "api" : "oauth"), mode, identity: accountIdentity(a),
-        active: !!using && key(using) === key(a), state: st.needs_login ? "login" : cool ? "cooldown" : "ok", until: cool ? st.cooldown_until : undefined };
+        active: !!using && key(using) === key(a), state: !enabled(a, cfg) ? "off" : st.needs_login ? "login" : cool ? "cooldown" : "ok", until: cool ? st.cooldown_until : undefined };
     });
   });
 }
@@ -661,9 +668,9 @@ export function clearCooldown(cfg: Cfg, cli: string, mode: AuthMode) {
 
 export function accountsStatus(cfg: Cfg): string[] {
   const s = load();
-  return AGENT_CLIS.filter((c) => Bun.which(c)).flatMap((c) => accounts(cfg, c)).map((a) => {
+  return AGENT_CLIS.filter((c) => Bun.which(c)).flatMap((c) => allAccounts(cfg, c)).map((a) => {
     const st = s.accounts[key(a)] ?? {};
-    const state = st.needs_login ? "needs login" : st.cooldown_until && Date.parse(st.cooldown_until) > Date.now()
+    const state = !enabled(a, cfg) ? "off" : st.needs_login ? "needs login" : st.cooldown_until && Date.parse(st.cooldown_until) > Date.now()
       ? `cooldown → ${new Date(st.cooldown_until).toLocaleTimeString()}` : "ok";
     return `${key(a).padEnd(20)} ${state}`;
   });

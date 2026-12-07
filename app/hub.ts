@@ -37,7 +37,7 @@ export type HostInfo = {
   /** Its private IPv4 address on the local network, when the machine found one. */
   lan?: string;
   clis?: string[];
-  accounts?: { cli: string; name: string; state: "ok" | "cooldown" | "login"; until?: string; model?: string;
+  accounts?: { cli: string; name: string; state: "ok" | "cooldown" | "login" | "off"; until?: string; model?: string;
     /** How it signs in, as whom (email or API host, never a secret), the owner's pinned mode, and whether the next run uses it. */
     auth?: "oauth" | "api"; identity?: string; mode?: "auto" | "oauth" | "api"; active?: boolean }[];
   running?: { id: string; title: string; agent: string; started?: string; activity?: Activity }[];

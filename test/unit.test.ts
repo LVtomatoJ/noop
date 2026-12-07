@@ -249,6 +249,26 @@ test("quota/auth failover: same CLI's other account, then the other CLI, else no
   expect(failoverAccount(solo, { cli: "codex", name: "zz-test-c", dir: "" }, ["codex", "claude"], all)?.cli).toBe("claude");
 });
 
+test("a switched-off account is skipped by every pick and by failover, and comes back when switched on", async () => {
+  const { accounts, allAccounts, failoverAccount, pickAccount } = await import("../src/accounts");
+  const all = () => true;
+  const base = { accounts: [{ cli: "claude", name: "zz-test-a" }, { cli: "claude", name: "zz-test-b" }, { cli: "codex", name: "zz-test-c" }] } as any;
+  const off = { ...base, claude_accounts: { "zz-test-a": { enabled: false } } };
+  expect(accounts(off, "claude").map((a) => a.name)).toEqual(["zz-test-b"]);
+  expect(allAccounts(off, "claude").map((a) => a.name)).toEqual(["zz-test-a", "zz-test-b"]); // still listed on the machine page
+  expect(pickAccount(off, ["claude"])?.name).toBe("zz-test-b");
+  // failover from b never lands on the switched-off a
+  expect(failoverAccount(off, { cli: "claude", name: "zz-test-b", dir: "" }, ["claude"], all)?.cli).toBe("codex");
+  // every Claude account off: the CLI has none, a Claude-only member waits instead of running on one
+  const allOff = { ...base, claude_accounts: { "zz-test-a": { enabled: false }, "zz-test-b": { enabled: false } } };
+  expect(accounts(allOff, "claude")).toEqual([]);
+  expect(pickAccount(allOff, ["claude"])).toBeNull();
+  // Codex keys its switch as "codex.<name>", never a Claude account's same name
+  expect(accounts({ ...base, claude_accounts: { "zz-test-c": { enabled: false } } }, "codex").map((a) => a.name)).toEqual(["zz-test-c"]);
+  expect(accounts({ ...base, claude_accounts: { "codex.zz-test-c": { enabled: false } } }, "codex")).toEqual([]);
+  expect(pickAccount({ ...base, claude_accounts: { "zz-test-a": { enabled: true } } }, ["claude"])?.name).toBe("zz-test-a");
+});
+
 test("classify: OpenAI 'no credits remaining' is a quota wall, so codex work falls back", async () => {
   const { classify } = await import("../src/accounts");
   expect(classify("ERROR: stream disconnected before completion: You have no credits remaining. Add credits to continue using the API at https://platform.openai.com/settings/organization/billing/.")).toBe("quota");

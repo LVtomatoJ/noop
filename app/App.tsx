@@ -2700,7 +2700,7 @@ function Meter(props: { pct: number; tone?: "up" | "warn" | "danger" }) {
   );
 }
 
-const ACCOUNT_STATE = (): Record<string, [string, "neutral" | "warn" | "danger"]> => ({ ok: [L("Available", "可用"), "neutral"], cooldown: [L("Cooling down", "冷却中"), "warn"], login: [L("Sign-in needed", "需要登录"), "danger"] });
+const ACCOUNT_STATE = (): Record<string, [string, "neutral" | "warn" | "danger"]> => ({ ok: [L("Available", "可用"), "neutral"], cooldown: [L("Cooling down", "冷却中"), "warn"], login: [L("Sign-in needed", "需要登录"), "danger"], off: [L("Switched off", "已停用"), "neutral"] });
 
 const ago = (iso?: string) => { const s = since(iso); return s === L("just now", "刚刚") || !s ? s : L(`${s} ago`, `${s}前`); };
 
@@ -2786,7 +2786,8 @@ function MachineDetail(props: { hub: Hub; host: string; wide: boolean; onTask: (
                   const mode = () => (pending() === c() ? wanted()!.mode : list()[0]?.mode) ?? "auto";
                   // the built-in pair is pinned by kind (subscription login / settings.json key), named accounts by name
                   const pinOf = (a: { name: string; auth?: string }) => a.name === "default" || a.name === "api" ? (a.auth ?? "oauth") : a.name;
-                  const pinned = (a: { name: string; auth?: string }) => mode() !== "auto" && pinOf(a) === mode();
+                  // a switched-off account is skipped even when pinned (the machine falls back to the others), so it never shows as pinned
+                  const pinned = (a: { name: string; auth?: string; state?: string }) => mode() !== "auto" && a.state !== "off" && pinOf(a) === mode();
                   // a pin on an account that cannot run leaves the machine without this CLI: say so instead of looking idle
                   const stuck = () => mode() !== "auto" && pending() !== c() && !list().some((a) => a.active);
                   return (
@@ -2808,7 +2809,7 @@ function MachineDetail(props: { hub: Hub; host: string; wide: boolean; onTask: (
                               </Text>
                               <Text style={{ userSelect: "text", fontSize: 12.5, color: colors.muted, numberOfLines: 1 }}>{a().identity ? (a().identity!.includes("@") ? priv(a().identity!) : a().identity) : L("Account unknown", "账号未知")}</Text>
                             </View>
-                            <If when={a().active || pinned(a())} else={<If when={list().length > 1}>
+                            <If when={a().active || pinned(a())} else={<If when={list().length > 1 && a().state !== "off"}>
                               <Button size="sm" variant="secondary" label={L("Use", "使用")} disabled={pending() === c()} onPress={() => void switchAuth(c(), pinOf(a()))} testID={`auth-use-${c()}-${a().name}`} />
                             </If>}><View testID={`auth-badge-${c()}-${a().name}`}><Badge label={pinned(a()) ? L("Pinned", "已固定") : L("In use", "使用中")} variant="info" /></View></If>
                             <Badge label={`${ACCOUNT_STATE()[a().state]?.[0] ?? a().state}${a().until ? L(` until ${dateTimeOf(a().until!)}`, ` 至 ${dateTimeOf(a().until!)}`) : ""}`} variant={ACCOUNT_STATE()[a().state]?.[1] ?? "neutral"} />
@@ -4507,8 +4508,8 @@ const CLAUDE_KEYS = [
   { name: "ANTHROPIC_BASE_URL", label: () => "Base URL", hint: () => L("Optional, for a gateway or proxy", "可选，用于网关或代理") },
 ];
 const ACCOUNTS_HINT = () => L(
-  "Every AI account the machines can use: Claude, Codex and Antigravity alike. Higher priority is used first; when one runs out of quota the next takes over, and it is used again as soon as it resets. Claude accounts are entered once here and shared by every machine (get a subscription token with `claude setup-token`); Codex uses each machine's own `codex login`, Antigravity each machine's own sign-in (run `agy` once). A task that does not ask for a CLI uses Claude accounts before Codex; Antigravity runs only for members set to it under Members.",
-  "这里管理各机器能用的所有 AI 账号，Claude、Codex 与 Antigravity 同级。优先级数字大的先用，额度用完换下一个，恢复后立即切回。Claude 账号在这里填一次，所有机器共用（订阅令牌用 `claude setup-token` 获取）；Codex 使用各机器自己的 `codex login`，Antigravity 使用各机器自己的登录（运行一次 `agy`）。任务未指定 CLI 时，先用 Claude 账号，再用 Codex；Antigravity 只给在「成员」里设为使用它的成员。",
+  "Every AI account the machines can use: Claude, Codex and Antigravity alike. Higher priority is used first; when one runs out of quota the next takes over, and it is used again as soon as it resets. Switch an account off to pause it on every machine. Claude accounts are entered once here and shared by every machine (get a subscription token with `claude setup-token`); Codex uses each machine's own `codex login`, Antigravity each machine's own sign-in (run `agy` once). A task that does not ask for a CLI uses Claude accounts before Codex; Antigravity runs only for members set to it under Members.",
+  "这里管理各机器能用的所有 AI 账号，Claude、Codex 与 Antigravity 同级。优先级数字大的先用，额度用完换下一个，恢复后立即切回。关掉开关可临时停用某个账号，所有机器都不再用它。Claude 账号在这里填一次，所有机器共用（订阅令牌用 `claude setup-token` 获取）；Codex 使用各机器自己的 `codex login`，Antigravity 使用各机器自己的登录（运行一次 `agy`）。任务未指定 CLI 时，先用 Claude 账号，再用 Codex；Antigravity 只给在「成员」里设为使用它的成员。",
 );
 
 /** One row of the Accounts list. `pref` is its key in settings.json (claude_accounts): "default" / "api" for the
@@ -4522,9 +4523,10 @@ const ACCOUNT_KEY = /^CLAUDE_ACCOUNT_([A-Z0-9]+(?:_[A-Z0-9]+)*?)_(TOKEN|API_KEY|
 function AccountRows(props: { settings: Settings }) {
   const st = props.settings;
   void st.loadSecrets();
-  const prefs = () => ((st.view()?.current as { claude_accounts?: Record<string, { label?: string; priority?: number }> } | undefined)?.claude_accounts ?? {});
+  const prefs = () => ((st.view()?.current as { claude_accounts?: Record<string, { label?: string; priority?: number; enabled?: boolean }> } | undefined)?.claude_accounts ?? {});
   const pref = (k: string) => prefs()[k] ?? {};
   const prioOf = (r: AccountRow) => Number(pref(r.pref).priority) || 0;
+  const on = (r: AccountRow) => pref(r.pref).enabled !== false;
   const list = (): AccountRow[] => {
     const secrets = st.secrets() ?? [];
     const has = (n: string) => secrets.some((k) => k.name === n);
@@ -4604,7 +4606,8 @@ function AccountRows(props: { settings: Settings }) {
     const p = `CLAUDE_ACCOUNT_${n}_`;
     const done = kind() === "oauth" ? await st.putSecret(p + "TOKEN", token().trim())
       : (await st.putSecret(p + "API_KEY", key().trim())) && (!base().trim() || (await st.putSecret(p + "BASE_URL", base().trim())));
-    if (done) { if (label().trim() || prio().trim()) await savePref(n.toLowerCase()); open.set(false); reset(); }
+    // a new account starts switched on, even when a deleted one of the same name had been switched off
+    if (done) { await st.save({ claude_accounts: { [n.toLowerCase()]: { enabled: true } } }); if (label().trim() || prio().trim()) await savePref(n.toLowerCase()); open.set(false); reset(); }
   };
   const remove = async (r: AccountRow) => {
     const res = await AlertDialog.show({
@@ -4621,8 +4624,10 @@ function AccountRows(props: { settings: Settings }) {
           <SettingsItem testID={`account-${r().pref}`} onPress={() => edit(r())} style={{ flexDirection: "row", alignItems: "center" }}>
             <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
               <Text style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{shown(r())}</Text>
-              <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>{[kindText(r()), L(`priority ${prioOf(r())}`, `优先级 ${prioOf(r())}`)].join(" · ")}</Text>
+              <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>{[kindText(r()), on(r()) ? L(`priority ${prioOf(r())}`, `优先级 ${prioOf(r())}`) : L("switched off", "已停用")].join(" · ")}</Text>
             </View>
+            <Switch testID={`account-enabled-${r().pref}`} label={shown(r())} checked={on(r())}
+              onChange={(v) => void st.save({ claude_accounts: { [r().pref]: { enabled: v } } })} />
             <Icon name="chevron" size={14} tint={colors.faint} />
           </SettingsItem>
         )}
