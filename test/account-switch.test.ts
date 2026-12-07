@@ -7,6 +7,14 @@ test("a weekly limit's dated reset is honoured, not a 1h cooldown", () => {
   expect([d.getMonth(), d.getDate(), d.getHours(), d.getMinutes()]).toEqual([11, 1, 16, 2]);
 });
 
+test("the gateway's daily budget waits until midnight, not 1h", () => {
+  const now = new Date(2026, 11, 7, 15, 49);
+  const d = resetTime("API Error: Request rejected (429) · 今日 Claude 模型的用量已达上限 $600（分组 vip），明天 0 点恢复 (request id: 2026120707)", now);
+  expect([d.getMonth(), d.getDate(), d.getHours(), d.getMinutes()]).toEqual([11, 8, 0, 2]);
+  const today = resetTime("用量已达上限，今天 18 点 30 分恢复", now);
+  expect([d.getDate(), today.getDate(), today.getHours(), today.getMinutes()]).toEqual([8, 7, 18, 32]);
+});
+
 test("a short reset hint still works", () => {
   const d = resetTime("try again in 2h 13m");
   expect(d.getTime() - Date.now()).toBeGreaterThan(2 * 3600_000);

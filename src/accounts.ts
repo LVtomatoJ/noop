@@ -364,6 +364,14 @@ export function resetTime(output: string, now = new Date()): Date {
     if (d.getTime() < now.getTime() - 86_400_000) d.setFullYear(d.getFullYear() + 1);
     if (d > now) return d;
   }
+  // The API gateway's daily budget: "今日 Claude 模型的用量已达上限 $600（分组 vip），明天 0 点恢复". Unparsed it fell to a 1h
+  // cooldown, so every machine spent another run on a key that stays refused until midnight (T-13928).
+  const cn = output.match(/(今天|明天)\s*(\d{1,2})\s*[点時时](?:\s*(\d{1,2})\s*分)?\s*恢复/);
+  if (cn) {
+    const d = new Date(now); d.setHours(+cn[2], +(cn[3] ?? 0) + 2, 0, 0);
+    if (cn[1] === "明天") d.setDate(d.getDate() + 1);
+    if (d > now) return d;
+  }
   const m = output.match(/\bin\s+(?=\d)(?:(\d+)\s*h(?:ours?)?)?\s*(?:(\d+)\s*m(?:in(?:utes?)?)?)?/i);
   if (m && (m[1] || m[2])) return new Date(Date.now() + ((+m[1] || 0) * 60 + (+m[2] || 0) + 2) * 60_000);
   const at = output.match(/(?:resets?|again) at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i);
