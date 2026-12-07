@@ -210,20 +210,40 @@ export function ignoreDecision(id: string, by: string): boolean {
   return true;
 }
 
-/** Owner corrected an answer they just gave: put the task back in the queue with the correction on top. */
+/** Owner corrected an answer they just gave: update the closed card and put the task back in the queue with the correction on top. */
 export function amendDecision(id: string, text: string, by: string): string | null {
   const d = P("decisions", "closed", `${id}.md`);
   if (!existsSync(d)) return null;
-  const tid = readDoc(d).meta.task;
+  const { meta: dm, body: db } = readDoc(d);
+  const tid = dm.task;
   if (!tid) return null;
   for (const dir of ["inbox", "active", "blocked", "done"]) {
     const t = P("tasks", dir, `${tid}.md`);
     if (!existsSync(t)) continue;
     const { meta, body } = readDoc(t);
-    const note = `\n\n## Owner correction to ${id} (${by}) — overrides the answer above\n${text}\nDo not act on the earlier answer where this contradicts it.\n`;
-    if (dir === "active") { writeDoc(t, meta, body + note); return tid; }
-    writeDoc(P("tasks", "inbox", `${tid}.md`), { ...meta, claimed_by: undefined, status: undefined, gate_override: undefined }, body + note);
-    if (dir !== "inbox") unlinkSync(t);
+    const note = `\n\n## Owner correction to ${id} (${by}) — overrides the answer above\n${text}\n${chosenOptions(dm.options, text)}Do not act on the earlier answer where this contradicts it.\n`;
+    if (dir === "active") writeDoc(t, meta, body + note);
+    else {
+      writeDoc(P("tasks", "inbox", `${tid}.md`), { ...meta, claimed_by: undefined, status: undefined, gate_override: undefined }, body + note);
+      if (dir !== "inbox") unlinkSync(t);
+    }
+    const nextMeta: Record<string, string | undefined> = {
+      ...dm,
+      answer: text,
+      answered_by: by,
+      answered: now(),
+      amended: "yes",
+      ignored: undefined,
+      shadow_agree: undefined,
+      overrode_recommendation: undefined,
+    };
+    if (/^owner/.test(by)) {
+      if (dm.shadow_verdict && dm.shadow_answer) nextMeta.shadow_agree = choice(dm.shadow_answer) === choice(text) ? "yes" : "no";
+      if (dm.recommendation && dm.kind !== "proposals" && choice(dm.recommendation) !== choice(text)) {
+        nextMeta.overrode_recommendation = "yes";
+      }
+    }
+    writeDoc(d, nextMeta, `${db}\n## Owner correction (${by})\n${text}\n`);
     return tid;
   }
   return null;
