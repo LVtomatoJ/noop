@@ -28,7 +28,7 @@ import { loginCodeMail, mimeBody } from "./codemail";
 import { EmailMessage } from "cloudflare:email";
 
 import { GUEST_TOKEN, guestApi, guestJoin, guestWho, guestsAdmin, initGuestSchema } from "./guests";
-import { seal, secretProblem, unseal } from "./secrets";
+import { ACCOUNT_SECRET, seal, secretProblem, unseal } from "./secrets";
 import { type OAuthState, PENDING_TTL_MS, authorizeUrl, callbackPage, discover, freshTokens, oauthVar, pkceChallenge, randomToken, register, tokenRequest } from "./mcp-oauth";
 import { mcpServers } from "../../app/mcp-servers";
 
@@ -935,6 +935,20 @@ export class Hub extends DurableObject<Env> {
       if (value === null || value === "") this.sql.exec("DELETE FROM secrets WHERE name = ?", name as string);
       else this.sql.exec("INSERT OR REPLACE INTO secrets (name, sealed, updated) VALUES (?, ?, ?)", name as string, await seal(this.env.HUB_TOKEN, name as string, value as string), new Date().toISOString());
       return json({ secrets: this.sql.exec("SELECT name, updated FROM secrets ORDER BY name").toArray() });
+    }
+    // the owner's AI-account editor shows the stored keys (masked until asked) and hosts, so they can be edited in place;
+    // only AI-account credentials come back this way, never other shared secrets
+    if (p === "/api/secrets/reveal" && m === "POST") {
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const { names } = (await req.json().catch(() => ({}))) as { names?: unknown };
+      if (!Array.isArray(names) || names.length > 200 || !names.every((n) => typeof n === "string" && ACCOUNT_SECRET.test(n))) return json({ error: "AI account credential names only" }, 400);
+      const out: Record<string, string> = {};
+      for (const n of new Set(names as string[])) {
+        const r = this.sql.exec("SELECT sealed FROM secrets WHERE name = ?", n).toArray()[0];
+        const v = r ? await unseal(this.env.HUB_TOKEN, n, r.sealed as string) : null;
+        if (v !== null) out[n] = v;
+      }
+      return Response.json({ values: out }, { headers: { "Cache-Control": "no-store" } });
     }
     if (p === "/api/secrets/values" && m === "GET") {
       if (who !== "machine") return json({ error: "forbidden" }, 403);

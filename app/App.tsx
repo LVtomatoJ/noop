@@ -2700,7 +2700,10 @@ function Meter(props: { pct: number; tone?: "up" | "warn" | "danger" }) {
   );
 }
 
-const ACCOUNT_STATE = (): Record<string, [string, "neutral" | "warn" | "danger"]> => ({ ok: [L("Available", "可用"), "neutral"], cooldown: [L("Cooling down", "冷却中"), "warn"], login: [L("Sign-in needed", "需要登录"), "danger"], off: [L("Switched off", "已停用"), "neutral"] });
+const ACCOUNT_STATE = (): Record<string, [string, "neutral" | "warn" | "danger"]> => ({ ok: [L("Available", "可用"), "neutral"], cooldown: [L("Cooling down", "冷却中"), "warn"], login: [L("Sign-in needed", "需要登录"), "danger"], off: [L("Paused", "已暂停"), "neutral"] });
+/** An account's name as Settings → AI accounts shows it: the owner's label, else the built-in name. */
+const accountTitle = (a: { cli: string; name: string; label?: string }) => a.label || (a.name !== "default" && a.name !== "api" ? a.name
+  : a.cli === "claude" ? (a.name === "api" ? "claude-api" : "claude") : a.cli === "agy" ? "antigravity" : a.cli);
 
 const ago = (iso?: string) => { const s = since(iso); return s === L("just now", "刚刚") || !s ? s : L(`${s} ago`, `${s}前`); };
 
@@ -2802,17 +2805,19 @@ function MachineDetail(props: { hub: Hub; host: string; wide: boolean; onTask: (
                       </View>
                       <Each of={list()}>
                         {(a) => (
-                          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                          <View testID={`auth-row-${c()}-${a().name}`} style={{ flexDirection: "row", alignItems: "center", gap: 10, minHeight: 40 }}>
                             <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                              <Text style={{ fontSize: 14, color: colors.text, numberOfLines: 1 }}>
-                                {[a().auth === "api" ? L("API key", "API Key") : L("Subscription", "订阅"), a().name === "default" || a().name === "api" ? "" : a().name, a().model].filter(Boolean).join(" · ")}
+                              <Text style={{ fontSize: 14, color: a().state === "off" ? colors.muted : colors.text, numberOfLines: 1 }}>{accountTitle(a())}</Text>
+                              <Text style={{ userSelect: "text", fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>
+                                {[a().auth === "api" ? "API Key" : L("Subscription", "订阅"), a().identity ? (a().identity!.includes("@") ? priv(a().identity!) : a().identity) : "", a().model].filter(Boolean).join(" · ")}
                               </Text>
-                              <Text style={{ userSelect: "text", fontSize: 12.5, color: colors.muted, numberOfLines: 1 }}>{a().identity ? (a().identity!.includes("@") ? priv(a().identity!) : a().identity) : L("Account unknown", "账号未知")}</Text>
                             </View>
+                            <If when={a().state !== "ok"}>
+                              <Badge label={`${ACCOUNT_STATE()[a().state]?.[0] ?? a().state}${a().until ? L(` until ${dateTimeOf(a().until!)}`, ` 至 ${dateTimeOf(a().until!)}`) : ""}`} variant={ACCOUNT_STATE()[a().state]?.[1] ?? "neutral"} />
+                            </If>
                             <If when={a().active || pinned(a())} else={<If when={list().length > 1 && a().state !== "off"}>
                               <Button size="sm" variant="secondary" label={L("Use", "使用")} disabled={pending() === c()} onPress={() => void switchAuth(c(), pinOf(a()))} testID={`auth-use-${c()}-${a().name}`} />
                             </If>}><View testID={`auth-badge-${c()}-${a().name}`}><Badge label={pinned(a()) ? L("Pinned", "已固定") : L("In use", "使用中")} variant="info" /></View></If>
-                            <Badge label={`${ACCOUNT_STATE()[a().state]?.[0] ?? a().state}${a().until ? L(` until ${dateTimeOf(a().until!)}`, ` 至 ${dateTimeOf(a().until!)}`) : ""}`} variant={ACCOUNT_STATE()[a().state]?.[1] ?? "neutral"} />
                           </View>
                         )}
                       </Each>
@@ -3931,6 +3936,14 @@ function createSettings(hub: Hub) {
     error.set(String(r.data.error ?? L(`Couldn’t save the key (${r.status})`, `密钥保存失败（${r.status}）`)));
     return false;
   };
+  /** The stored values of AI-account credentials (keys, tokens, hosts), for the account editor; other secrets never come back. */
+  const revealSecrets = async (names: string[]): Promise<Record<string, string>> => {
+    if (!names.length) return {};
+    const r = await hub.api("POST", "/api/secrets/reveal", { names }).catch(() => null);
+    return r?.ok && r.data.values && typeof r.data.values === "object" ? (r.data.values as Record<string, string>) : {};
+  };
+  /** Every online machine's AI accounts as it last reported them (state, cooldown, which one is in use). */
+  const hostAccounts = () => (hub.status()?.hosts ?? []).flatMap((h) => (h.accounts ?? []).map((a) => ({ ...a, host: h.host })));
   const secretDraft = { editing: signal<string | undefined>(undefined), name: signal(""), value: signal(""), note: signal("") };
   /** Remote MCP servers signed in once for every machine (the Worker keeps and renews the tokens; none come here). */
   const oauth = signal<{ name: string; signed_in: boolean; expires_at?: number; renewable: boolean }[] | null>(null);
@@ -3957,7 +3970,7 @@ function createSettings(hub: Hub) {
     const r = await hub.api("DELETE", `/api/mcp-oauth?name=${encodeURIComponent(name)}`);
     if (r.ok && Array.isArray(r.data.servers)) { oauth.set(r.data.servers as never); toast.show(L("Signed out", "已退出登录")); }
   };
-  return { view, error, toast, saving, load, save, commandDraft, mcpDraft, tab, secrets, loadSecrets, putSecret, secretDraft, oauth, oauthBusy, loadOAuth, signIn, signOut };
+  return { view, error, toast, saving, load, save, commandDraft, mcpDraft, tab, secrets, loadSecrets, putSecret, revealSecrets, hostAccounts, secretDraft, oauth, oauthBusy, loadOAuth, signIn, signOut };
 }
 type Settings = ReturnType<typeof createSettings>;
 
@@ -4508,8 +4521,8 @@ const CLAUDE_KEYS = [
   { name: "ANTHROPIC_BASE_URL", label: () => "Base URL", hint: () => L("Optional, for a gateway or proxy", "可选，用于网关或代理") },
 ];
 const ACCOUNTS_HINT = () => L(
-  "Every AI account the machines can use: Claude, Codex and Antigravity alike. Higher priority is used first; when one runs out of quota the next takes over, and it is used again as soon as it resets. Switch an account off to pause it on every machine. Claude accounts are entered once here and shared by every machine (get a subscription token with `claude setup-token`); Codex uses each machine's own `codex login`, Antigravity each machine's own sign-in (run `agy` once). A task that does not ask for a CLI uses Claude accounts before Codex; Antigravity runs only for members set to it under Members.",
-  "这里管理各机器能用的所有 AI 账号，Claude、Codex 与 Antigravity 同级。优先级数字大的先用，额度用完换下一个，恢复后立即切回。关掉开关可临时停用某个账号，所有机器都不再用它。Claude 账号在这里填一次，所有机器共用（订阅令牌用 `claude setup-token` 获取）；Codex 使用各机器自己的 `codex login`，Antigravity 使用各机器自己的登录（运行一次 `agy`）。任务未指定 CLI 时，先用 Claude 账号，再用 Codex；Antigravity 只给在「成员」里设为使用它的成员。",
+  "Every AI account the machines can use: Claude, Codex and Antigravity alike. Higher priority is used first; when one runs out of quota the next takes over, and it is used again as soon as it resets. Turn off “Use this account” in its editor to pause it on every machine. Claude accounts are entered once here and shared by every machine (get a subscription token with `claude setup-token`); Codex uses each machine's own `codex login`, Antigravity each machine's own sign-in (run `agy` once). A task that does not ask for a CLI uses Claude accounts before Codex; Antigravity runs only for members set to it under Members.",
+  "这里管理各机器能用的所有 AI 账号，Claude、Codex 与 Antigravity 同级。优先级数字大的先用，额度用完换下一个，恢复后立即切回。在账号的编辑框里关闭「使用这个账号」可暂停它，所有机器都不再用它。Claude 账号在这里填一次，所有机器共用（订阅令牌用 `claude setup-token` 获取）；Codex 使用各机器自己的 `codex login`，Antigravity 使用各机器自己的登录（运行一次 `agy`）。任务未指定 CLI 时，先用 Claude 账号，再用 Codex；Antigravity 只给在「成员」里设为使用它的成员。",
 );
 
 /** One row of the Accounts list. `pref` is its key in settings.json (claude_accounts): "default" / "api" for the
@@ -4571,48 +4584,77 @@ function AccountRows(props: { settings: Settings }) {
     return ["Claude", k > 1 ? L(`${k} API Keys`, `${k} 个 API Key`) : "API Key", ...(h > 1 ? [L(`${h} Hosts`, `${h} 个 Host`)] : h ? ["Host"] : [])].join(" · ");
   };
 
+  /** What the machines report about an account: in use where, cooling down until when, or needing a sign-in. */
+  const statusOf = (r: AccountRow): { label: string; variant: "neutral" | "info" | "warn" | "danger"; testID: string }[] => {
+    if (!on(r)) return [{ label: L("Paused", "已暂停"), variant: "neutral", testID: "paused" }];
+    const xs = st.hostAccounts().filter((a) => a.cli === r.cli && (a.cli === "claude" ? a.name : `${a.cli}.${a.name}`) === r.pref);
+    const where = (hs: string[]) => (hs.length === 1 ? hs[0] : L(`${hs.length} machines`, `${hs.length} 台`));
+    const hostsOf = (f: (a: (typeof xs)[number]) => boolean) => [...new Set(xs.filter(f).map((a) => a.host))];
+    const out: { label: string; variant: "neutral" | "info" | "warn" | "danger"; testID: string }[] = [];
+    const login = hostsOf((a) => a.state === "login");
+    if (login.length) out.push({ label: L(`Sign-in needed · ${where(login)}`, `需要登录 · ${where(login)}`), variant: "danger", testID: "login" });
+    const cool = xs.filter((a) => a.state === "cooldown");
+    if (cool.length) {
+      const until = cool.map((a) => a.until ?? "").filter(Boolean).sort()[0];
+      out.push({ label: until ? L(`Cooling down until ${dateTimeOf(until)}`, `冷却中 至 ${dateTimeOf(until)}`) : L("Cooling down", "冷却中"), variant: "warn", testID: "cooldown" });
+    }
+    const using = hostsOf((a) => !!a.active);
+    if (using.length) out.unshift({ label: L(`In use · ${where(using)}`, `使用中 · ${where(using)}`), variant: "info", testID: "active" });
+    if (!out.length && xs.length) out.push({ label: L("Available", "可用"), variant: "neutral", testID: "ok" });
+    return out;
+  };
+
   const open = signal(false);
   /** The row being edited (its pref key), "" while adding a new account. */
   const editing = signal("");
   const name = signal(""), kind = signal<"oauth" | "api">("oauth"), token = signal(""), key = signal(""), base = signal(""), note = signal("");
-  const label = signal(""), prio = signal("");
+  const label = signal(""), prio = signal(""), enabledDraft = signal(true);
+  /** The edited account's stored credentials (secret name → value), read when the editor opens; null while loading. */
+  const values = signal<Record<string, string> | null>(null);
+  /** Credentials switched to a text field (secret name → new text); the others show as labels. */
+  const drafts = signal<Record<string, string>>({});
+  const adding = signal<{ key: boolean; base: boolean }>({ key: false, base: false });
   const cur = () => list().find((r) => r.pref === editing());
   const prioOk = () => !prio().trim() || /^-?\d{1,2}$/.test(prio().trim());
   const clean = () => name().trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "");
   const ok = () => prioOk() && (editing() ? true : !!clean() && (kind() === "oauth" ? !!token().trim() : splitValues(key()).length > 0));
-  const reset = () => { editing.set(""); name.set(""); kind.set("oauth"); token.set(""); key.set(""); base.set(""); note.set(""); label.set(""); prio.set(""); };
+  const reset = () => {
+    editing.set(""); name.set(""); kind.set("oauth"); token.set(""); key.set(""); base.set(""); note.set(""); label.set(""); prio.set("");
+    enabledDraft.set(true); values.set(null); drafts.set({}); adding.set({ key: false, base: false });
+  };
   const edit = (r: AccountRow) => {
     reset();
     editing.set(r.pref);
     // show what is in effect now, not just placeholders
     label.set(pref(r.pref).label || r.fallback);
     prio.set(String(Number(pref(r.pref).priority) || 0));
+    enabledDraft.set(on(r));
+    if (r.keys.length) void st.revealSecrets(r.keys).then((v) => { if (editing() === r.pref) values.set(v); });
+    else values.set({});
     open.set(true);
   };
-  const savePref = (k: string) => {
+  const savePref = (k: string, enabled?: boolean) => {
     const p = prio().trim();
     const l = label().trim(), fb = cur()?.fallback;
-    return st.save({ claude_accounts: { [k]: { label: l === fb ? "" : l, priority: p ? Number(p) : null } } });
+    return st.save({ claude_accounts: { [k]: { label: l === fb ? "" : l, priority: p ? Number(p) : null, ...(enabled === undefined ? {} : { enabled }) } } });
   };
   /** Secret names of a Claude row's credentials. */
   const names = (r: AccountRow) => r.prefix ? { token: r.prefix + "TOKEN", key: r.prefix + "API_KEY", base: r.prefix + "BASE_URL" }
     : { token: "CLAUDE_CODE_OAUTH_TOKEN", key: "ANTHROPIC_API_KEY", base: "ANTHROPIC_BASE_URL" };
-  /** "Saved on <date>" for a stored credential: its value never comes back to the app, so say it is there. */
-  const stored = (n: string) => {
-    const at = (st.secrets() ?? []).find((k) => k.name === n)?.updated?.slice(0, 10);
-    return at ? L(`Saved ${at} · type to replace`, `已配置（${at} 保存）· 输入新值可替换`) : L("Saved · type to replace", "已配置 · 输入新值可替换");
-  };
-  const storedHint = () => L("Stored encrypted and never shown again; leave empty to keep it.", "已加密保存，出于安全不再显示；留空则保持不变。");
+  const savedAt = (n: string) => (st.secrets() ?? []).find((k) => k.name === n)?.updated?.slice(0, 10);
   const submit = async () => {
     const r = cur();
     if (r) {
-      // a credential field left empty keeps the stored one
+      // only credentials opened for editing and actually changed are written; an emptied field keeps the stored value
       const n = names(r);
       let done = true;
-      if (r.kind === "oauth" && token().trim()) done = await st.putSecret(n.token, token().trim());
+      for (const [secret, v] of Object.entries(drafts())) {
+        const t = v.trim();
+        if (done && t && t !== values()?.[secret]) { done = await st.putSecret(secret, t); if (done) values.update((v) => ({ ...v, [secret]: t })); }
+      }
       if (r.kind === "api" && done) done = await addNumbered(n.key, splitValues(key()));
       if (r.kind === "api" && done) done = await addNumbered(n.base, splitValues(base()));
-      if (done) { open.set(false); await savePref(r.pref); }
+      if (done) { open.set(false); await savePref(r.pref, enabledDraft() === on(r) ? undefined : enabledDraft()); }
       return;
     }
     const n = clean();
@@ -4633,7 +4675,7 @@ function AccountRows(props: { settings: Settings }) {
     }
     return true;
   };
-  /** The stored keys (or hosts) of the account being edited, as rows with their own delete. */
+  /** The stored keys (or hosts) of the account being edited, in use order. */
   const storedOf = (which: "key" | "base") => { const r = cur(); return r ? numberedNames(st.secrets() ?? [], names(r)[which]) : []; };
   const removeOne = async (which: "key" | "base", name: string, i: number) => {
     const what = which === "key" ? `API Key ${i + 1}` : `Host ${i + 1}`;
@@ -4642,7 +4684,7 @@ function AccountRows(props: { settings: Settings }) {
       description: L("Machines stop using it within a minute; the others keep their order.", "各机器一分钟内停止使用它，其余的按原顺序继续使用。"),
       actions: [{ id: "cancel", label: L("Cancel", "取消"), role: "cancel" }, { id: "delete", label: L("Delete", "删除"), role: "destructive" }],
     });
-    if (res.action === "delete") await st.putSecret(name, null);
+    if (res.action === "delete") { drafts.update((d) => { const { [name]: _, ...rest } = d; return rest; }); await st.putSecret(name, null); }
   };
   const remove = async (r: AccountRow) => {
     const res = await AlertDialog.show({
@@ -4652,17 +4694,26 @@ function AccountRows(props: { settings: Settings }) {
     });
     if (res.action === "delete") { open.set(false); for (const k of r.keys) await st.putSecret(k, null); }
   };
+  /** One stored credential in the editor: a label (keys masked) until Edit turns it into a field holding the old value. */
+  const credential = (secret: string, title: string, masked: boolean, del?: () => void) => (
+    <CredentialRow title={title} masked={masked} value={values() ? values()![secret] ?? null : undefined} at={savedAt(secret)}
+      draft={drafts()[secret]} onDraft={(v) => drafts.update((d) => ({ ...d, [secret]: v }))} onDelete={del} testID={`account-cred-${secret.toLowerCase()}`} />
+  );
+  const heading = (t: string) => <Text style={{ fontSize: 13, fontWeight: "600", color: colors.text }}>{t}</Text>;
   return (
     <>
       <Each of={list()} key={(r) => r.pref}>
         {(r) => (
-          <SettingsItem testID={`account-${r().pref}`} onPress={() => edit(r())} style={{ flexDirection: "row", alignItems: "center" }}>
+          <SettingsItem testID={`account-${r().pref}`} onPress={() => edit(r())} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
             <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-              <Text style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{shown(r())}</Text>
-              <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>{[kindText(r()), on(r()) ? L(`priority ${prioOf(r())}`, `优先级 ${prioOf(r())}`) : L("switched off", "已停用")].join(" · ")}</Text>
+              <Text style={{ fontSize: 14.5, color: on(r()) ? colors.text : colors.muted, numberOfLines: 1 }}>{shown(r())}</Text>
+              <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>{[kindText(r()), L(`priority ${prioOf(r())}`, `优先级 ${prioOf(r())}`)].join(" · ")}</Text>
             </View>
-            <Switch testID={`account-enabled-${r().pref}`} label={shown(r())} checked={on(r())}
-              onChange={(v) => void st.save({ claude_accounts: { [r().pref]: { enabled: v } } })} />
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
+              <Each of={statusOf(r())} key={(b) => b.testID}>
+                {(b) => <View testID={`account-status-${r().pref}-${b().testID}`}><Badge label={b().label} variant={b().variant} /></View>}
+              </Each>
+            </View>
             <Icon name="chevron" size={14} tint={colors.faint} />
           </SettingsItem>
         )}
@@ -4670,10 +4721,11 @@ function AccountRows(props: { settings: Settings }) {
       <SetRow label={L("Add account", "添加账号")} tone="accent" leading={<Icon name="plus" size={16} tint={colors.info} />} onPress={() => { reset(); open.set(true); }} testID="account-new" />
       <FormDialog
         testID="account-editor"
+        scroll
         open={open()}
         onClose={() => open.set(false)}
         title={editing() ? L("Edit account", "编辑账号") : L("Add account", "添加账号")}
-        subtitle={cur() ? kindText(cur()!) : L("Every machine can use it; pick it on a machine's page. Keys are never shown again.", "所有机器都能使用，在机器详情页选择。保存后密钥不再显示。")}
+        subtitle={cur() ? kindText(cur()!) : L("Every machine can use it; pick it on a machine's page.", "所有机器都能使用，在机器详情页选择。")}
         footer={
           <>
             <If when={cur()?.keys.length}>
@@ -4690,63 +4742,103 @@ function AccountRows(props: { settings: Settings }) {
         <Field label={L("Name", "名称")} value={name()} onChange={(v) => { name.set(v); note.set(""); }} placeholder="work" testID="account-name" autoFocus />
         <Segmented value={kind()} onChange={(v) => kind.set(v)} fill
           options={[{ value: "oauth", label: L("Claude subscription", "Claude 订阅") }, { value: "api", label: "Claude API Key" }] as const} />
-        </>
-        }>
-          <Field label={L("Display name", "显示名称")} value={label()} onChange={label.set} placeholder={cur()?.fallback ?? ""} testID="account-label" autoFocus maxLength={40} />
-        </If>
-        <If when={(editing() ? cur()?.kind : kind()) === "oauth"}>
+        <If when={kind() === "oauth"}>
           <Field label={L("Token", "令牌")} value={token()} onChange={token.set} masked testID="account-token"
-            placeholder={cur() ? stored(names(cur()!).token) : undefined}
-            hint={editing() ? storedHint() : L("Run `claude setup-token` and paste what it prints", "运行 `claude setup-token`，粘贴输出的令牌")} />
+            hint={L("Run `claude setup-token` and paste what it prints", "运行 `claude setup-token`，粘贴输出的令牌")} />
         </If>
-        <If when={(editing() ? cur()?.kind : kind()) === "api"}>
-          <If when={editing()}>
-            <StoredList title="API Keys" items={storedOf("key")} label={(i) => `API Key ${i + 1}`} at={(n) => (st.secrets() ?? []).find((k) => k.name === n)?.updated?.slice(0, 10)}
-              canDelete={storedOf("key").length > 1} onDelete={(n, i) => void removeOne("key", n, i)} testID="account-keys" />
-          </If>
-          <Field label={editing() ? L("Add API Keys", "添加 API Key") : "API Key"} value={key()} onChange={key.set} masked testID="account-key"
+        <If when={kind() === "api"}>
+          <Field label="API Key" value={key()} onChange={key.set} masked testID="account-key"
             hint={L("Several at once: separate with commas or spaces. Used in order; when one runs out of quota the next takes over.", "可一次填多个，用逗号或空格分隔。按顺序使用，一个额度用完自动换下一个。")} />
-          <If when={editing() && storedOf("base").length}>
-            <StoredList title="Hosts" items={storedOf("base")} label={(i) => `Host ${i + 1}`} at={(n) => (st.secrets() ?? []).find((k) => k.name === n)?.updated?.slice(0, 10)}
-              canDelete onDelete={(n, i) => void removeOne("base", n, i)} testID="account-hosts" />
-          </If>
-          <Field label={editing() ? L("Add Hosts", "添加 Host") : "Host"} value={base()} onChange={base.set} placeholder="https://api.anthropic.com" testID="account-base"
+          <Field label="Host" value={base()} onChange={base.set} placeholder="https://api.anthropic.com" testID="account-base"
             hint={L("Optional, for a gateway or proxy. Several at once: separate with commas or spaces; when one cannot be reached the next is used with the same key.", "可选，用于网关或代理。可一次填多个，用逗号或空格分隔；一个连不上时，用同一个 Key 换下一个 Host。")} />
         </If>
-        <If when={cur()?.cli === "codex"}>
-          <Text style={{ fontSize: 13, color: colors.faint }}>{L("Codex signs in on each machine with `codex login`; nothing to paste here.", "Codex 在各机器上用 `codex login` 登录，这里不需要填写令牌。")}</Text>
-        </If>
-        <If when={cur()?.cli === "agy"}>
-          <Text style={{ fontSize: 13, color: colors.faint }}>{L("Antigravity signs in on each machine: run `agy` there once. A machine with several signed-in accounts lists them under [[accounts]] (cli = \"agy\") and picks one on its page; nothing to paste here.", "Antigravity 在各机器上登录：在那台机器上运行一次 `agy`。同一台机器登录了多个账号时，在 [[accounts]] 里按名称列出（cli = \"agy\"），再在机器详情页选择；这里不需要填写令牌。")}</Text>
+        </>
+        }>
+          <Field label={L("Display name", "显示名称")} value={label()} onChange={label.set} placeholder={cur()?.fallback ?? ""} testID="account-label" maxLength={40} />
+          <If when={cur()?.kind === "oauth" && cur()?.cli === "claude"}>
+            <View style={{ gap: 6 }}>
+              {heading(L("Token", "令牌"))}
+              {credential(names(cur()!).token, L("Token", "令牌"), true)}
+            </View>
+          </If>
+          <If when={cur()?.kind === "api"}>
+            <View testID="account-keys" style={{ gap: 6 }}>
+              {heading("API Keys")}
+              <Each of={storedOf("key")} key={(x) => x.name}>
+                {(x, i) => credential(x().name, `API Key ${i() + 1}`, true, storedOf("key").length > 1 ? () => void removeOne("key", x().name, i()) : undefined)}
+              </Each>
+              <If when={adding().key} else={<Button size="sm" variant="ghost" label={L("Add API Key", "添加 API Key")} onPress={() => adding.update((a) => ({ ...a, key: true }))} testID="account-add-key" />}>
+                <Field label={L("New API Keys", "新的 API Key")} value={key()} onChange={key.set} masked testID="account-key" autoFocus
+                  hint={L("Several at once: separate with commas or spaces. Used in order; when one runs out of quota the next takes over.", "可一次填多个，用逗号或空格分隔。按顺序使用，一个额度用完自动换下一个。")} />
+              </If>
+            </View>
+            <View testID="account-hosts" style={{ gap: 6 }}>
+              {heading("Hosts")}
+              <Each of={storedOf("base")} key={(x) => x.name}>
+                {(x, i) => credential(x().name, `Host ${i() + 1}`, false, () => void removeOne("base", x().name, i()))}
+              </Each>
+              <If when={!storedOf("base").length && !adding().base}>
+                <Text style={{ fontSize: 13, color: colors.faint }}>{L("None: the official Anthropic API", "未设置：使用 Anthropic 官方 API")}</Text>
+              </If>
+              <If when={adding().base} else={<Button size="sm" variant="ghost" label={L("Add Host", "添加 Host")} onPress={() => adding.update((a) => ({ ...a, base: true }))} testID="account-add-base" />}>
+                <Field label={L("New Hosts", "新的 Host")} value={base()} onChange={base.set} placeholder="https://api.anthropic.com" testID="account-base" autoFocus
+                  hint={L("For a gateway or proxy. Several at once: separate with commas or spaces; when one cannot be reached the next is used with the same key.", "用于网关或代理。可一次填多个，用逗号或空格分隔；一个连不上时，用同一个 Key 换下一个 Host。")} />
+              </If>
+            </View>
+          </If>
+          <If when={cur()?.cli === "codex"}>
+            <Text style={{ fontSize: 13, color: colors.faint }}>{L("Codex signs in on each machine with `codex login`; nothing to paste here.", "Codex 在各机器上用 `codex login` 登录，这里不需要填写令牌。")}</Text>
+          </If>
+          <If when={cur()?.cli === "agy"}>
+            <Text style={{ fontSize: 13, color: colors.faint }}>{L("Antigravity signs in on each machine: run `agy` there once. A machine with several signed-in accounts lists them under [[accounts]] (cli = \"agy\") and picks one on its page; nothing to paste here.", "Antigravity 在各机器上登录：在那台机器上运行一次 `agy`。同一台机器登录了多个账号时，在 [[accounts]] 里按名称列出（cli = \"agy\"），再在机器详情页选择；这里不需要填写令牌。")}</Text>
+          </If>
         </If>
         <Field label={L("Priority", "优先级")} value={prio()} onChange={(v) => { prio.set(v); note.set(""); }} placeholder="0" keyboardType="number-pad" maxLength={3} testID="account-priority"
           hint={prioOk() ? L("Higher is used first while it has quota (-99 to 99). Equal: subscriptions before API keys.", "数字大的先用，额度用完才换下一个，恢复后立即切回（-99 到 99）。相同时订阅先于 API Key。") : L("Enter a whole number from -99 to 99", "请输入 -99 到 99 的整数")} />
+        <If when={editing()}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <Text style={{ fontSize: 13.5, color: colors.text }}>{L("Use this account", "使用这个账号")}</Text>
+              <Text style={{ fontSize: 12.5, color: colors.faint }}>{L("Off pauses it on every machine until switched back on.", "关闭后所有机器暂停使用，直到重新打开。")}</Text>
+            </View>
+            <Switch testID="account-enabled" label={L("Use this account", "使用这个账号")} checked={enabledDraft()} onChange={enabledDraft.set} />
+          </View>
+        </If>
         <If when={note()}><Text style={{ fontSize: 13, color: colors.danger }}>{note()}</Text></If>
       </FormDialog>
     </>
   );
 }
 
-/** An API account's stored keys or hosts inside its editor: values never come back, so each row says when it was saved. */
-function StoredList(props: { title: string; items: { name: string }[]; label: (i: number) => string; at: (name: string) => string | undefined;
-  canDelete?: boolean; onDelete: (name: string, i: number) => void; testID: string }) {
+/** A stored key as "sk-ant-a••••wxyz": enough to tell keys apart, not enough to use one. */
+const maskSecret = (v: string) => (v.length <= 12 ? "•".repeat(8) : `${v.slice(0, 8)}••••${v.slice(-4)}`);
+
+/** One stored credential in the account editor. As a label it shows the value (a key masked, with a toggle to show it);
+ *  Edit turns it into a field that starts with the old value. `value` is undefined while loading, null when unreadable. */
+function CredentialRow(props: { title: string; masked: boolean; value: string | null | undefined; at?: string; draft: string | undefined;
+  onDraft: (v: string) => void; onDelete?: () => void; testID: string }) {
+  const show = signal(false);
+  const text = () => props.value === undefined ? L("Loading…", "读取中…")
+    : props.value === null ? (props.at ? L(`saved ${props.at}`, `${props.at} 保存`) : L("saved", "已保存"))
+    : props.masked && !show() ? maskSecret(props.value) : props.value;
   return (
-    <View testID={props.testID} style={{ gap: 6 }}>
-      <Text style={{ fontSize: 13, fontWeight: "600", color: colors.text }}>{props.title}</Text>
-      <Each of={props.items} key={(x) => x.name}>
-        {(x, i) => (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 28 }}>
-            <Text style={{ fontSize: 13.5, color: colors.text }}>{props.label(i())}</Text>
-            <Text style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>
-              {props.at(x().name) ? L(`saved ${props.at(x().name)}`, `${props.at(x().name)} 保存`) : L("saved", "已保存")}
-            </Text>
-            <If when={props.canDelete}>
-              <IconButton icon="close" size="sm" label={L(`Delete ${props.label(i())}`, `删除 ${props.label(i())}`)} onPress={() => props.onDelete(x().name, i())} testID={`${props.testID}-delete-${i()}`} />
-            </If>
-          </View>
-        )}
-      </Each>
-    </View>
+    <If when={props.draft === undefined} else={
+      <Field label={props.title} value={props.draft ?? ""} onChange={props.onDraft} masked={props.masked} autoFocus testID={`${props.testID}-input`}
+        hint={L("Saved when you press Save; left empty, the stored value stays.", "点保存后生效；清空则保持原值。")} />
+    }>
+      <View testID={props.testID} style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 30 }}>
+        <Text style={{ fontSize: 13.5, color: colors.text }}>{props.title}</Text>
+        <Text testID={`${props.testID}-value`} style={{ flex: 1, minWidth: 0, fontFamily: MONO, fontSize: 12.5, color: colors.muted, numberOfLines: 1, userSelect: show() || !props.masked ? "text" : "none" }}>{text()}</Text>
+        <If when={props.masked && typeof props.value === "string"}>
+          <IconButton icon={show() ? "eye-off" : "eye"} size="sm" label={show() ? L(`Hide ${props.title}`, `隐藏 ${props.title}`) : L(`Show ${props.title}`, `显示 ${props.title}`)}
+            onPress={() => show.update((x) => !x)} testID={`${props.testID}-show`} />
+        </If>
+        <Button size="sm" variant="ghost" label={L("Edit", "编辑")} disabled={props.value === undefined} onPress={() => props.onDraft(props.value ?? "")} testID={`${props.testID}-edit`} />
+        <If when={props.onDelete}>
+          <IconButton icon="close" size="sm" label={L(`Delete ${props.title}`, `删除 ${props.title}`)} onPress={() => props.onDelete?.()} testID={`${props.testID}-delete`} />
+        </If>
+      </View>
+    </If>
   );
 }
 

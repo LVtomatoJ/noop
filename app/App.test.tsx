@@ -2770,20 +2770,25 @@ describe("commands", () => {
     expect(app.count("id:secret-row-CLAUDE_ACCOUNT_GATEWAY_API_KEY")).toBe(0);
   });
 
-  test("settings keeps several API keys and hosts on one Claude account", async () => {
+  test("settings keeps several API keys and hosts on one Claude account, each edited in place", async () => {
     const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
-    const sent: any[] = [];
+    const sent: any[] = [], asked: any[] = [];
     let keys: { name: string; updated: string }[] = [
       { name: "CLAUDE_ACCOUNT_GW_API_KEY", updated: "2026-12-01T00:00:00Z" },
       { name: "CLAUDE_ACCOUNT_GW_BASE_URL", updated: "2026-12-01T00:00:00Z" },
     ];
+    const vals: Record<string, string> = { CLAUDE_ACCOUNT_GW_API_KEY: "sk-ant-api03-abcdefgh-wxyz", CLAUDE_ACCOUNT_GW_BASE_URL: "https://a.example.com" };
     const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
       ...server(posts, puts, updates),
       [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
+      [`POST ${URL}/api/secrets/reveal`]: (r: { body?: string | null }) => {
+        const b = JSON.parse(r.body!); asked.push(b.names);
+        return { body: { values: Object.fromEntries((b.names as string[]).filter((n) => vals[n]).map((n) => [n, vals[n]])) } };
+      },
       [`PUT ${URL}/api/secrets`]: (r: { body?: string | null }) => {
         const b = JSON.parse(r.body!); sent.push(b);
         keys = keys.filter((k) => k.name !== b.name);
-        if (b.value) keys.push({ name: b.name, updated: "2026-12-07T00:00:00Z" });
+        if (b.value) { keys.push({ name: b.name, updated: "2026-12-07T00:00:00Z" }); vals[b.name] = b.value; }
         return { body: { secrets: keys } };
       },
     } });
@@ -2793,13 +2798,29 @@ describe("commands", () => {
     await app.waitFor("text:Claude · API Key · Host · priority 0");
     await app.press("id:account-gw");
     await app.waitFor("id:account-keys");
+    // stored values come back as labels: the host in full, the key masked until shown
+    await app.waitFor("text:https://a.example.com");
+    expect(asked[0].sort()).toEqual(["CLAUDE_ACCOUNT_GW_API_KEY", "CLAUDE_ACCOUNT_GW_BASE_URL"]);
+    expect(app.shows("text:sk-ant-a••••wxyz")).toBe(true);
+    expect(app.shows("text:sk-ant-api03-abcdefgh-wxyz")).toBe(false);
+    await app.press("id:account-cred-claude_account_gw_api_key-show");
+    await app.waitFor("text:sk-ant-api03-abcdefgh-wxyz");
     // the only key cannot be deleted on its own (Delete removes the account)
-    expect(app.count("id:account-keys-delete-0")).toBe(0);
+    expect(app.count("id:account-cred-claude_account_gw_api_key-delete")).toBe(0);
+    // Edit turns the host into a field holding its old value
+    await app.press("id:account-cred-claude_account_gw_base_url-edit");
+    expect(app.value("id:account-cred-claude_account_gw_base_url-input")).toBe("https://a.example.com");
+    await app.clear("id:account-cred-claude_account_gw_base_url-input");
+    await app.type("id:account-cred-claude_account_gw_base_url-input", "https://a2.example.com");
+    // new keys and hosts go in their own fields
+    await app.press("id:account-add-key");
     await app.type("id:account-key", "sk-two, sk-three");
+    await app.press("id:account-add-base");
     await app.type("id:account-base", "https://b.example.com");
     await app.press("id:account-save");
-    await app.waitUntil(() => sent.length === 3);
+    await app.waitUntil(() => sent.length === 4);
     expect(sent).toEqual([
+      { name: "CLAUDE_ACCOUNT_GW_BASE_URL", value: "https://a2.example.com" },
       { name: "CLAUDE_ACCOUNT_GW_API_KEY_2", value: "sk-two" },
       { name: "CLAUDE_ACCOUNT_GW_API_KEY_3", value: "sk-three" },
       { name: "CLAUDE_ACCOUNT_GW_BASE_URL_2", value: "https://b.example.com" },
@@ -2810,10 +2831,43 @@ describe("commands", () => {
     expect(app.count("id:secret-row-CLAUDE_ACCOUNT_GW_API_KEY_2")).toBe(0);
     await app.press("id:settings-tab-claude");
     await app.press("id:account-gw");
-    await app.waitFor("id:account-keys-delete-1");
+    await app.waitFor("id:account-cred-claude_account_gw_api_key_2-delete");
+    await app.waitFor("text:https://a2.example.com");
     if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/multi-key-editor.png`);
     expect(app.shows("text:sk-two")).toBe(false);
-    expect(app.count("id:account-hosts-delete-1")).toBe(1);
+    expect(app.count("id:account-cred-claude_account_gw_base_url_2-delete")).toBe(1);
+    // an untouched editor writes no credential
+    await app.press("id:account-save");
+    await app.waitUntil(() => app.count("id:account-editor") === 0);
+    expect(sent.length).toBe(4);
+  });
+
+  test("AI accounts show what the machines report, and a machine lists its accounts by the same names", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    const keys = [{ name: "CLAUDE_ACCOUNT_GW_API_KEY", updated: "2026-12-01T00:00:00Z" }];
+    const st = { ...status, hosts: [{ ...status.hosts[0], accounts: [
+      { cli: "claude", name: "gw", label: "Gateway", auth: "api", mode: "auto", identity: "gw.example.com · Key 2/2", state: "cooldown", until: ts(90) },
+      { cli: "codex", name: "default", auth: "oauth", mode: "auto", state: "ok", active: true },
+    ] }] };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/status`]: { body: st },
+      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
+    } });
+    await app.press("label:Load 42% · Disk 120 GB free · 1 running");
+    await app.waitFor("id:auth-row-claude-gw");
+    // the name from Settings, then how it signs in; no "Available" badge on every idle row
+    expect(app.shows("text:Gateway")).toBe(true);
+    expect(app.shows("text:API Key · gw.example.com · Key 2/2")).toBe(true);
+    expect(app.shows("text:Available")).toBe(false);
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-claude");
+    await app.waitFor("id:account-status-gw-cooldown");
+    await app.waitFor("id:account-status-codex.default-active");
+    expect(app.shows("text:In use · linux-box")).toBe(true);
+    // no switch on the rows: pausing lives in the editor
+    expect(app.count("id:account-enabled-gw")).toBe(0);
   });
 
   test("settings renames a Claude account and sets its priority", async () => {
@@ -2828,9 +2882,11 @@ describe("commands", () => {
     await app.press("id:settings-tab-claude");
     await app.press("id:account-huacnlee_apply");
     await app.waitFor("id:account-label");
-    expect(app.value("id:account-token")).toBe(""); // the stored token is never shown; empty keeps it
-    // ...but the dialog says it is saved, so it does not look lost
-    expect(app.count("text:Stored encrypted and never shown again; leave empty to keep it.")).toBe(1);
+    // the token shows as a label (masked when its value can be read, else when it was saved), not as an empty field
+    expect(app.count("id:account-token")).toBe(0);
+    await app.waitFor("id:account-cred-claude_account_huacnlee_apply_token");
+    // the on/off switch lives in the editor, not on the list row
+    expect(app.count("id:account-enabled")).toBe(1);
     // the current name and priority are filled in, not only shown as placeholders
     expect(app.value("id:account-label")).toBe("huacnlee_apply");
     expect(app.value("id:account-priority")).toBe("0");
@@ -2854,12 +2910,16 @@ describe("commands", () => {
     await app.press("id:account-save");
     await app.waitUntil(() => puts.some((p) => p.claude_accounts?.["codex.default"]));
     expect(puts.find((p) => p.claude_accounts?.["codex.default"]).claude_accounts).toEqual({ "codex.default": { label: "", priority: -1 } });
-    // the switch on a row pauses that account without opening it
+    // pausing an account is done in its editor and saved with it; the list row only says "Paused"
     await app.waitUntil(() => app.count("id:account-editor") === 0);
-    await app.press("id:account-enabled-huacnlee_apply");
+    expect(app.count("id:account-enabled-huacnlee_apply")).toBe(0);
+    await app.press("id:account-huacnlee_apply");
+    await app.waitFor("id:account-enabled");
+    await app.press("id:account-enabled");
+    await app.press("id:account-save");
     await app.waitUntil(() => puts.some((p) => p.claude_accounts?.huacnlee_apply?.enabled === false));
-    expect(puts.find((p) => p.claude_accounts?.huacnlee_apply?.enabled === false).claude_accounts).toEqual({ huacnlee_apply: { enabled: false } });
-    expect(app.count("id:account-editor")).toBe(0);
+    expect(puts.find((p) => p.claude_accounts?.huacnlee_apply?.enabled === false).claude_accounts.huacnlee_apply.enabled).toBe(false);
+    await app.waitFor("id:account-status-huacnlee_apply-paused");
     // Antigravity sits beside them, signed in on each machine
     if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/accounts.png`);
     await app.press("id:account-agy.default");

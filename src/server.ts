@@ -28,7 +28,7 @@ import { channels, updateChannel } from "./channels";
 import { localStore } from "./brain";
 import { type Brief, briefFeedback } from "./briefing";
 import { ensureWebClient } from "./webclient";
-import { localSecretList, localSecretPut } from "./secrets";
+import { localSecretList, localSecretPut, localSecretReveal } from "./secrets";
 import { checkSlack, OLD_MARK, SLACK_MANIFEST, slackOn, slackStatus } from "./slack";
 import { type McpServer, mcpProblem, mcpServers } from "../app/mcp-servers";
 
@@ -644,6 +644,10 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         const b = (await req.json().catch(() => ({}))) as { name?: unknown; value?: unknown };
         const r = await localSecretPut(loadConfig(), b.name, b.value);
         return "error" in r ? json(r, 400) : json(r);
+      }
+      if (url.pathname === "/api/secrets/reveal" && req.method === "POST") {
+        const r = await localSecretReveal(loadConfig(), ((await req.json().catch(() => ({}))) as { names?: unknown }).names);
+        return "error" in r ? json(r, 400) : Response.json(r, { headers: { "Cache-Control": "no-store" } });
       }
       if (url.pathname === "/api/settings" && req.method === "GET") return json(settingsView());
       if (url.pathname === "/api/settings" && req.method === "PUT") return json(await saveSettings((await req.json()) as Record<string, unknown>));

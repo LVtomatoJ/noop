@@ -674,17 +674,17 @@ export function accountIdentity(a: Account, shared: Record<string, string> = cac
     const base = api.hosts[a.slot?.[1] ?? 0];
     const where = base ? (() => { try { return new URL(base).host; } catch { return base; } })() : "api.anthropic.com";
     const n = api.keys.length > 1 ? L(` · key ${(a.slot?.[0] ?? 0) + 1}/${api.keys.length}`, ` · Key ${(a.slot?.[0] ?? 0) + 1}/${api.keys.length}`) : "";
-    return `${where}${n}${a.shared ? "" : " · shared key"}`;
+    return `${where}${n}`;
   }
   if (a.shared) return L("Subscription token", "订阅令牌");
   if (a.cli === "claude" && a.auth === "api") {
     const env = claudeApiEnv(a.default ? undefined : a.dir, shared);
     const base = env.ANTHROPIC_BASE_URL;
     const where = base ? (() => { try { return new URL(base).host; } catch { return base; } })() : "api.anthropic.com";
-    return `${where}${shared.ANTHROPIC_API_KEY ? " · shared key" : ""}`;
+    return where;
   }
   if (a.cli === "claude") {
-    if (shared.CLAUDE_CODE_OAUTH_TOKEN) return "setup-token (shared)";
+    if (shared.CLAUDE_CODE_OAUTH_TOKEN) return L("Subscription token", "订阅令牌");
     try {
       const j = JSON.parse(readFileSync(join(a.default ? dir : a.dir, ".claude.json"), "utf8"));
       return j?.oauthAccount?.emailAddress || undefined;
