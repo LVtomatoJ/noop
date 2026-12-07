@@ -261,7 +261,8 @@ function cleanupSteps(cfg: Cfg, busyRepos: Set<string>): Step[] {
 
 // ------------------------------------------------------------------ agent scratch checkouts / worktrees
 // Agents put one checkout or `git worktree` per task under ~/.noop/work (formerly ~/.agent-hub/work); nothing ever removed them, so a busy
-// host collected 1000+ directories. Reap the ones whose task is closed, keeping anything that still holds work.
+// host collected 1000+ directories. Reap the ones whose task is closed; loose files and uncommitted edits go after
+// resources.scratch_stale_days (default 3) idle days, unpushed commits never.
 
 /** Task ids a scratch dir name refers to: "t10829-prof", "gf-10648", "nsh-T-H0057" → T-10829, T-10648, T-H0057. */
 export function taskIdsInName(name: string): string[] {
@@ -281,39 +282,77 @@ function openTaskIds(): Set<string> {
   return ids;
 }
 
+const ageDaysMs = (ms: number) => ms ? (Date.now() - ms) / 864e5 : Infinity;
+
 /** Newest mtime among the dir and a few files that move whenever someone works in it. */
 function scratchIdleDays(dir: string): number {
   const probes = [dir, join(dir, ".git"), join(dir, ".git", "index"), join(dir, ".git", "HEAD"), join(dir, "target")];
   return Math.min(...probes.filter(existsSync).map(ageDays));
 }
 
-/** A scratch dir still holding work: not a git checkout at all (its files exist nowhere else, and a checkout nested
- *  inside goes unchecked), uncommitted changes, or commits on a local branch no remote has. */
-async function holdsUnpushedWork(dir: string): Promise<boolean> {
-  if (!existsSync(join(dir, ".git"))) return true;
-  const st = await $`git -C ${dir} status --porcelain --untracked-files=normal`.quiet().nothrow();
-  if (st.exitCode !== 0) return true; // can't tell: keep it
-  if (st.stdout.toString().split("\n").some((l) => l.trim() && !/^\?\? (target|node_modules|dist|build)\/?$/.test(l.trim()))) return true;
+/** What a scratch dir still holds that exists nowhere else: "commits" on a local branch no remote has (or git could
+ *  not tell), "files" when it is not a git checkout at all (logs, screenshots, throwaway apps; a checkout nested inside
+ *  goes unchecked) or has uncommitted changes, otherwise false. */
+export type ScratchWork = false | "files" | "commits";
+async function holdsUnpushedWork(dir: string): Promise<ScratchWork> {
+  // any checkout inside (a wrapper's repo/, an untracked clone in a checkout) with commits no remote has keeps it all
+  for (const sub of scratchTree(dir).checkouts) if (await gitWork(sub) === "commits") return "commits";
+  if (!existsSync(join(dir, ".git"))) return "files";
+  return gitWork(dir);
+}
+
+const SKIP_TREE = new Set(["node_modules", "target", ".git", "dist", "build"]);
+/** Nested git checkouts and the newest file mtime under a scratch dir (bounded walk; build outputs skipped).
+ *  The newest mtime catches edits deep inside a dir whose top level looks idle. */
+export function scratchTree(dir: string, maxDepth = 6, maxEntries = 50_000): { checkouts: string[]; newestMs: number } {
+  const out = { checkouts: [] as string[], newestMs: 0 };
+  let seen = 0;
+  const walk = (d: string, depth: number) => {
+    let names: string[] = [];
+    try { names = readdirSync(d); } catch { return; }
+    for (const name of names) {
+      if (++seen > maxEntries) return;
+      const p = join(d, name);
+      let st; try { st = lstatSync(p); } catch { continue; }
+      if (st.isSymbolicLink() || SKIP_TREE.has(name)) continue; // git's own probes touch .git; build outputs churn
+      out.newestMs = Math.max(out.newestMs, st.mtimeMs);
+      if (!st.isDirectory()) continue;
+      if (existsSync(join(p, ".git"))) out.checkouts.push(p);
+      if (depth < maxDepth) walk(p, depth + 1);
+    }
+  };
+  walk(dir, 1);
+  return out;
+}
+
+async function gitWork(dir: string): Promise<ScratchWork> {
   const head = await $`git -C ${dir} log --oneline -1 HEAD --not --remotes`.quiet().nothrow();
-  if (head.stdout.toString().trim()) return true;
+  if (head.exitCode !== 0 || head.stdout.toString().trim()) return "commits"; // can't tell: treat as commits, keep it
   // only a standalone clone owns its branches; a worktree's other branches belong to the main repo
   if (lstatSync(join(dir, ".git")).isDirectory()) {
     const br = await $`git -C ${dir} log --oneline -1 --branches --not --remotes`.quiet().nothrow();
-    if (br.stdout.toString().trim()) return true;
+    if (br.exitCode !== 0 || br.stdout.toString().trim()) return "commits";
   }
+  const st = await $`git -C ${dir} status --porcelain --untracked-files=normal`.quiet().nothrow();
+  if (st.exitCode !== 0) return "commits"; // can't tell: keep it
+  if (st.stdout.toString().split("\n").some((l) => l.trim() && !/^\?\? (target|node_modules|dist|build)\/?$/.test(l.trim()))) return "files";
   return false;
 }
 
 /** Removes a scratch dir; a linked worktree is unregistered from its main repo too. Returns bytes freed. */
 async function removeScratch(dir: string): Promise<number> {
   const size = await sizeOf(dir);
-  const gitFile = join(dir, ".git");
-  if (existsSync(gitFile) && lstatSync(gitFile).isFile()) {
+  // linked worktrees here or nested inside (a wrapper's repo/) are unregistered from their main repo too
+  const commons = new Set<string>();
+  for (const d of [dir, ...scratchTree(dir).checkouts]) {
+    const gitFile = join(d, ".git");
+    if (!existsSync(gitFile) || !lstatSync(gitFile).isFile()) continue;
     const m = readFileSync(gitFile, "utf8").match(/gitdir:\s*(.+)/);
     const common = m ? m[1].trim().replace(/\/worktrees\/[^/]+\/?$/, "") : "";
-    rmSync(dir, { recursive: true, force: true });
-    if (common && existsSync(common)) await $`git --git-dir=${common} worktree prune`.quiet().nothrow();
-  } else rmSync(dir, { recursive: true, force: true });
+    if (common) commons.add(common);
+  }
+  rmSync(dir, { recursive: true, force: true });
+  for (const common of commons) if (existsSync(common)) await $`git --git-dir=${common} worktree prune`.quiet().nothrow();
   return size;
 }
 
@@ -321,15 +360,20 @@ export type ScratchVerdict = "keep-open-task" | "keep-busy" | "keep-recent" | "k
 
 /** Decide one scratch dir. Pure over its inputs apart from the git probe, so the rules are testable. */
 export async function judgeScratch(dir: string, o: { open: Set<string>; busy: Set<string>; idleDays: number; minIdleDays: number;
-  closedIdleDays: number; hasWork?: (d: string) => Promise<boolean> }): Promise<ScratchVerdict> {
+  closedIdleDays: number; staleDays?: number; treeIdleDays?: (d: string) => number; hasWork?: (d: string) => Promise<ScratchWork | boolean> }): Promise<ScratchVerdict> {
   const name = dir.split("/").pop() ?? "";
   if ([...o.busy].some((b) => b === dir || b.startsWith(dir + "/"))) return "keep-busy";
   const ids = taskIdsInName(name);
   if (ids.some((id) => o.open.has(id))) return "keep-open-task";
   // a dir named after a closed task goes after a short grace; an unnamed one (shared per-repo checkout) must idle longer
   if (o.idleDays < (ids.length ? o.closedIdleDays : o.minIdleDays)) return "keep-recent";
-  if (await (o.hasWork ?? holdsUnpushedWork)(dir)) return "keep-work";
-  return "remove";
+  const work = await (o.hasWork ?? holdsUnpushedWork)(dir);
+  if (!work) return "remove";
+  // Loose files and uncommitted edits of a task closed long ago are leftovers (logs, screenshots, throwaway apps,
+  // abandoned edits): keeping them forever left 800+ such dirs on one host. Commits no remote has are kept for good.
+  if (work === "files" && ids.length && o.idleDays >= (o.staleDays ?? 3)
+    && (o.treeIdleDays ?? ((d: string) => ageDaysMs(scratchTree(d).newestMs)))(dir) >= (o.staleDays ?? 3)) return "remove";
+  return "keep-work";
 }
 
 /** Scratch roots: resources.scratch_dirs, default the workspace root ~/.noop/work plus the old ~/.agent-hub/work.
@@ -352,7 +396,7 @@ export async function reapScratch(cfg: Cfg, busyRepos: Set<string>, force = fals
       // symlinks and loose files are not checkouts; a file here exists nowhere else
       if (name.startsWith(".") || !lstatSync(dir).isDirectory()) continue;
       const v = await judgeScratch(dir, { open, busy: busyRepos, idleDays: scratchIdleDays(dir),
-        minIdleDays: r.scratch_idle_days ?? 7, closedIdleDays: r.scratch_closed_task_days ?? 1 });
+        minIdleDays: r.scratch_idle_days ?? 7, closedIdleDays: r.scratch_closed_task_days ?? 1, staleDays: r.scratch_stale_days ?? 3 });
       if (v !== "remove") { res.kept++; continue; }
       res.bytes += await removeScratch(dir);
       res.removed++;
