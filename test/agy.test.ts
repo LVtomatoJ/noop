@@ -1,22 +1,29 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   AGY_DEFAULT_MODEL, AGY_FAST_FALLBACK_MODEL, AGY_FAST_MODEL,
-  agyInitModel, agyMessages, agyResult, agySettingsJson, agyTextDelta, agyToolStep, agyUserMessage,
+  agyError, agyInitModel, agyMessages, agyResult, agySettingsJson, agyTextDelta, agyToolStep, agyUserMessage,
 } from "../src/agy-output";
 import { agyDenied, toAgyDenyRule } from "../src/gates";
 import { cliCommand, mcpLaunch, parseResult, runAgent, startModel } from "../src/runner";
-import { allowedClis, cliHintPatch, fleetClis } from "../src/core";
-import { classify, failoverAccount } from "../src/accounts";
+import { AGENT_CLIS, HOME_DIR, allowedClis, cliHintPatch, cliName, fleetClis } from "../src/core";
+import { accountEnv, classify, failoverAccount, networkBlocked } from "../src/accounts";
 import { resolveRouterChain } from "../src/brain";
 import { guestCommand } from "../src/guest";
 
-test("toAgyDenyRule translates Claude Bash gates to agy command rules", () => {
+const RESULT_OK = '{"event":"result","result":{"conversation_id":"c1","status":"OK","response":"done ```json\\n{\\"status\\":\\"done\\"}\\n```","error":"","finished_reason":"stop"}}';
+const RESULT_REGION = '{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.","finished_reason":"error"}}';
+
+test("toAgyDenyRule translates Claude Bash gates (including wildcards) to agy command rules", () => {
   expect(toAgyDenyRule("Bash(gh pr merge:*)")).toBe("command(gh pr merge)");
   expect(toAgyDenyRule("Bash(gh api repos/:*)")).toBe("command(regex:gh api repos/.*)");
   expect(toAgyDenyRule("Bash(rm -rf /:*)")).toBe("command(regex:rm -rf /.*)");
+  expect(toAgyDenyRule("Bash(git push * main)")).toBe("command(regex:git push .* main)");
+  expect(toAgyDenyRule("Bash(git push * main *)")).toBe("command(regex:git push .* main)");
+  expect(toAgyDenyRule("Bash(git push * +main)")).toBe("command(regex:git push .* \\+main)");
+  expect(toAgyDenyRule("Bash(git push *:refs/heads/main)")).toBe("command(regex:git push .*:refs/heads/main)");
   expect(toAgyDenyRule("command(kubectl delete)")).toBe("command(kubectl delete)");
   expect(toAgyDenyRule("Write(/etc/*)")).toBeNull();
 });
@@ -26,6 +33,7 @@ test("agyDenied enforces full gates by default and relaxes only approvable gates
   const full = agyDenied(cfg, false);
   expect(full).toContain("command(gh pr merge)");
   expect(full).toContain("command(regex:gh api repos/.*)");
+  expect(full).toContain("command(regex:git push .* main)");
   expect(full).toContain("command(gh repo delete)");
   expect(full).toContain("command(kubectl delete)");
   expect(full).toContain("write_file(/etc)");
@@ -33,6 +41,7 @@ test("agyDenied enforces full gates by default and relaxes only approvable gates
   const relaxed = agyDenied(cfg, true);
   expect(relaxed).not.toContain("command(gh pr merge)");
   expect(relaxed).not.toContain("command(regex:gh api repos/.*)");
+  expect(relaxed).not.toContain("command(regex:git push .* main)");
   expect(relaxed).toContain("command(gh repo delete)");
   expect(relaxed).toContain("command(pkill)");
   expect(relaxed).toContain("command(kubectl delete)");
@@ -46,6 +55,8 @@ test("cliCommand builds official agy stream-json command with session-only setti
   expect(cmd).toContain("--output-format");
   expect(cmd).toContain("stream-json");
   expect(cmd).toContain("--disable-slash-commands");
+  expect(cmd).not.toContain("--dangerously-skip-permissions");
+  expect(cmd.some((c) => c.startsWith("-p"))).toBe(false);
   expect(startModel("agy", cmd)).toBe(AGY_DEFAULT_MODEL);
 
   const si = cmd.indexOf("--settings");
@@ -92,6 +103,11 @@ test("agy stream-json helpers parse init, tool, subagent, delta, and result even
 
   expect(agyTextDelta({ event: "step_update", step_update: { step_type: "agent_response", text_delta: "hi" } })).toBe("hi");
   expect(agyResult({ event: "result", result: { status: "SUCCESS", response: "ok" } })).toEqual({ ok: true, status: "SUCCESS", response: "ok", error: undefined });
+  expect(agyResult(JSON.parse(RESULT_OK))?.ok).toBe(true);
+  expect(agyError(JSON.parse(RESULT_OK))).toBeUndefined();
+  expect(agyResult({ event: "step" })).toBeUndefined();
+  expect(agyError(JSON.parse(RESULT_REGION))).toContain("not eligible for Antigravity");
+  expect(agyMessages(`{"event":"step"}\n${RESULT_REGION}\nnoise`)).toStartWith("ERROR: Eligibility");
 
   const raw = [
     JSON.stringify({ event: "init", init: { model: "gemini-4-carbon-low" } }),
@@ -105,7 +121,7 @@ test("agy stream-json helpers parse init, tool, subagent, delta, and result even
   expect(ro.permissions.deny).toContain("write_file(*)");
 });
 
-test("runAgent encodes agy stream-json stdin and parses stdout result", async () => {
+test("runAgent streams large prompts over agy stream-json stdin with no temp files and parses stdout result", async () => {
   const dir = mkdtempSync(join(tmpdir(), "agy-run-"));
   const log = join(dir, "T-9999-1700000000000-agy.log");
   const script = join(dir, "fake-agy.ts");
@@ -115,20 +131,34 @@ test("runAgent encodes agy stream-json stdin and parses stdout result", async ()
     console.log(JSON.stringify({ event: "init", init: { model: "gemini-4-neon-high" } }));
     console.log(JSON.stringify({ event: "step_update", step_update: { step_index: 1, state: "ACTIVE", step_type: "tool", tool_name: "run_command", tool_info: { parameters: { CommandLine: "echo hi" } } } }));
     console.log(JSON.stringify({ event: "step_update", step_update: { step_index: 1, state: "DONE", step_type: "tool", tool_name: "run_command" } }));
-    const reply = "got: " + msg.message.content.slice(0, 12) + "\\n\\\`\\\`\\\`json\\n{\\"status\\":\\"done\\",\\"summary\\":\\"ok\\"}\\n\\\`\\\`\\\`";
+    const content = msg.message.content;
+    const reply = "len:" + content.length + " tail:" + content.slice(-13) + "\\n\\\`\\\`\\\`json\\n{\\"status\\":\\"done\\",\\"summary\\":\\"ok\\"}\\n\\\`\\\`\\\`";
     console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: reply } }));
   `);
   // Pass --output-format stream-json so runAgent enables agyJson mode on the fake script too
   const cfg = { clis: { agy: { command: [process.execPath, script, "--output-format", "stream-json"] }, timeout_minutes: 1 } } as any;
-  const out = await runAgent("agy", "hello world prompt", dir, cfg, log);
+  const prompt = "x".repeat(200_000) + " END-OF-PROMPT"; // past Linux's 128 KB single-argument limit
+  const out = await runAgent("agy", prompt, dir, cfg, log);
   expect(parseResult(out)).toEqual({ status: "done", summary: "ok" });
-  expect(out).toContain("got: hello world ");
+  expect(out).toContain(`len:${prompt.length} tail:END-OF-PROMPT`);
   expect(readFileSync(log, "utf8")).toContain("gemini-4-neon-high");
+  const run = join(HOME_DIR, "run");
+  expect(existsSync(run) ? readdirSync(run).filter((f) => f.startsWith("agy-prompt-")) : []).toEqual([]);
 });
 
-test("classify and failoverAccount support agy alongside claude and codex", () => {
+test("agy failures, accounts and failover support region block, auth, quota, and named accounts", () => {
+  expect(classify(agyMessages(RESULT_REGION))).toBeNull();
+  expect(networkBlocked(agyMessages(RESULT_REGION))).toBe(true);
   expect(classify("ERROR: authentication required")).toBe("auth");
+  expect(classify("Error: No valid authentication found (none). Starting login...")).toBe("auth");
+  expect(classify('AGY_ACCOUNT="work" matches no signed-in account')).toBe("auth");
   expect(classify("ERROR: RESOURCE_EXHAUSTED: quota exceeded")).toBe("quota");
+  expect(classify("ERROR: quota exhausted, try again in 2h")).toBe("quota");
+
+  expect(accountEnv({ cli: "agy", name: "work", dir: "/nonexistent" })).toEqual({ AGY_ACCOUNT: "work" });
+  expect(accountEnv({ cli: "agy", name: "default", dir: "", default: true })).toEqual({});
+  expect(AGENT_CLIS).toContain("agy");
+  expect(cliName("agy")).toBe("Antigravity");
 
   const solo = { accounts: [{ cli: "claude", name: "zz-agy-test-a" }, { cli: "codex", name: "zz-agy-test-c" }, { cli: "agy", name: "zz-agy-test-b" }] } as any;
   const failedClaude = { cli: "claude", name: "zz-agy-test-a", dir: "" };

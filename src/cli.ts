@@ -27,7 +27,7 @@ import { checkUnrunnable, supervise } from "./supervisor";
 import { collect, LEARN_PROMPT } from "./sessions";
 import { medic } from "./medic";
 import { githubStarved } from "./github";
-import { prMergeCmd } from "./merge";
+import { prMergeCmd, pushCmd } from "./merge";
 import { sharedSecrets } from "./secrets";
 import { doctor, visual } from "./visual";
 import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, handleOwnerMessage, mediaDays, wordsToAnsweredCard, pendingInbound, pruneMedia, recentChat, setApplyOp, setCancelTask, setUpdateFleet, onSettingsSaved, startServer, status as hubStatus } from "./server";
@@ -38,7 +38,7 @@ import { adoptCloudUrl, clockSkewMs, readHubToml } from "./sync";
 import { judgeAccuracy, level, needsApproval, newerParkedCopy, newestParkedCopies, noteStuckRoutine, proposeBatch, resolveProposals, retireParkedCopy, retireUnrunnableCopy, retireUnrunnableProposed, routineParkedOnDecision, routineQueued, routinesAwaitingApproval, supersedeProposed } from "./autonomy";
 import { AGENT_CLIS, CODE, L, UPDATE_REQUEST, type UpdateState, setUpdateState, updateState, allowedClis, failoverAllowed, cliHintPatch, fleetClis, capOk, idTagFor, isAgentCli, isPrimary, isCloudDeployHost, knownHostCaps, runningRev, setApprovalGate, setIdTag, normalizeRequires, TAG_GLOSSARY } from "./core";
 import { AGY_DEFAULT_MODEL } from "./agy-output";
-import { accountEnv, accountsStatus, classify, failoverAccount, networkBlocked, pendingLoginIds, pickAccount, reportFailure, reportNetworkBlock, retryLogins, submitLoginCode } from "./accounts";
+import { accountEnv, accountsStatus, classify, failoverAccount, networkBlocked, pendingLoginIds, pickAccount, reportFailure, reportNetworkBlock, retryLogins, submitLoginCode, taskAccount } from "./accounts";
 import { channelPrompt, channels, resolveChannels, taskChannels, updateChannel } from "./channels";
 import { shellBash } from "./shell";
 import { replyCmd, superviseSlack, threadCmd } from "./slack";
@@ -219,9 +219,9 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   const installed = (c: string) => !!Bun.which(c);
   const crossOk = failoverAllowed(meta, cfg);
   await sharedSecrets(cfg); // shared Claude keys decide which accounts exist
-  const first = pickAccount(cfg, wanted.filter(installed)) ?? failoverAccount(cfg, null, wanted, installed, crossOk);
+  const first = taskAccount(cfg, meta, installed); // the rule the picker checked before claiming
   const agent = meta.agent || "lead";
-  if (!first) { // no usable account right now → put it back, don't fail it
+  if (!first) { // an account parked between the pick and now → put it back, don't fail it
     await locked(async () => {
       writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, claimed_by: undefined }, body);
       if (existsSync(path)) unlinkSync(path);
@@ -236,11 +236,14 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   // a repo task works in its own worktree under ~/.noop/work, never in the owner's checkout
   const cwd = await taskWorkspace(meta, cfg, P(), (line) => journal(host, `⚠️ ${meta.id} ${line}`));
   const promptMeta = { ...meta, workspace: cwd };
+  // the owner may rename it while it runs: every write of this file below takes the title the file has now
+  const keepTitle = () => { const t = existsSync(path) ? readDoc(path).meta.title : ""; if (t) meta.title = t; };
   for (let hop = 0; ; hop++) { // quota / login trouble: switch account or CLI on this host instead of waiting it out
     cli = acct.cli;
     const model = cfg.clis?.[cli]?.model ?? (cli === "claude" ? "claude-opus-5-5" : cli === "agy" ? AGY_DEFAULT_MODEL : "default");
     meta.cli_used = cli; meta.model = model; meta.account = acct.name;
     await locked(async () => {
+      keepTitle();
       if (existsSync(path)) writeDoc(path, meta, body); // the app shows which model runs it
       journal(host, `▶ ${meta.id} ${agentName(agent)}/${cli}: ${meta.title}`);
       await _commitPush(`[${host}] start ${meta.id}`);
@@ -305,6 +308,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
       if (stalls <= 2) {
         await locked(async () => {
           await _pull();
+          keepTitle();
           writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, claimed_by: undefined, stalls: String(stalls),
             requeue_note: `Your previous run was stopped: ${why}. Continue from where it got to: first check what is already done (branch agent/${meta.id}-*, commits, PRs, comments you posted) and don't redo it. If you are waiting on something slow, return "waiting" instead of sitting idle.` },
             body);
@@ -334,6 +338,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     }
     await locked(async () => { // nothing usable on this host → requeue
       await _pull();
+      keepTitle();
       writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, claimed_by: undefined, retried_after: failure }, body);
       if (existsSync(path)) unlinkSync(path);
       journal(host, `↻ ${meta.id} requeued (${cli}/${acct!.name}: ${failure})`);
@@ -350,6 +355,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   const ownerWork = meta.origin === "owner" || /^owner/.test(meta.source ?? "") || ownerPickedMenu(meta);
   // the owner added to the request while it ran: run again with the additions instead of reporting a stale result
   const latest = existsSync(path) ? readDoc(path).body : body;
+  keepTitle();
   const added = latest.length > body.length && latest.startsWith(body) ? latest.slice(body.length) : "";
   // a done owner request that spawned its own device check waits for it, then reports once, verified
   const held = !added.includes(FOLLOW_UP) && depth <= maxDepth && holdForVerification(meta, res, followupsOf(res, 8), ownerWork);
@@ -989,9 +995,13 @@ export async function tick(cfg: Cfg, background = false) {
   const busyRepos = new Set(list(P("tasks", "active"), /^T-.*\.md$/).map((p) => readDoc(p).meta)
     .filter((m) => m.claimed_by === host && m.repo).map((m) => resolve(m.repo.replace(/^~/, homedir()))));
   await ensureDisk(cfg, host, busyRepos, (t) => notify(t, cfg));
+  // shared Claude keys decide which accounts the picker sees; a 15-minute-old set is fine for picking (processTask
+  // refreshes it before running), so an idle tick costs no extra request
+  const queuedNow = list(P("tasks", "inbox"), /^T-.*\.md$/).length;
+  if (queuedNow) await sharedSecrets(cfg, fetch, 15 * 60_000).catch(() => {});
   const jobs: Promise<void>[] = [];
   const tried = new Set<string>();
-  const queued = list(P("tasks", "inbox"), /^T-.*\.md$/).length;
+  const queued = queuedNow;
   const workerDisabled = typeof cfg.host?.max_parallel === "number" && cfg.host.max_parallel <= 0;
   let stall = ""; // why this tick started nothing, for the journal below
   for (;;) {
@@ -1003,7 +1013,16 @@ export async function tick(cfg: Cfg, background = false) {
     if ((await githubStarved(cfg)).starved && list(P("tasks", "inbox"), /^T-.*\.md$/).every((p) => GH_HEAVY.has(readDoc(p).meta.agent))) { stall = L("GitHub quota too low for these agents", "GitHub 配额过低，跑不了这些 agent"); break; }
     const excl = running > 0 ? exclusiveRunning(host, runningIds) : null;
     if (excl) { stall = L(`exclusive task ${excl} running`, `独占任务 ${excl} 运行中`); break; }
-    const t = pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running);
+    // the account check depends only on the task's CLIs and member policy: ask once per kind, not per queued task
+    // (on macOS a parked subscription's check starts a `security` process)
+    const startable = new Map<string, boolean>();
+    const canStart = (m: Record<string, string>) => {
+      const k = JSON.stringify([allowedClis(m, cfg), cfg.clis?.agents?.[m.agent || "lead"] ?? null]);
+      if (!startable.has(k)) startable.set(k, !!taskAccount(cfg, m));
+      return startable.get(k)!;
+    };
+    const t = pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running, canStart);
+    if (!t && running === 0 && pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running)) { stall = L("no usable AI account for the queued tasks' CLIs", "排队任务允许的 CLI 在本机都没有可用账户"); break; }
     if (!t) { stall = running > 0 ? L("no queued task this host can run now (an exclusive task may be waiting for this host to drain)", "队列里没有本机现在能跑的任务（可能有独占任务在等本机空闲）") : L("no queued task this host can run now", "队列里没有本机现在能跑的任务"); break; }
     const active = await claim(t, host);
     if (!active) { if (tried.has(t)) { stall = L(`could not claim ${t}`, `无法领取 ${t}`); break; } tried.add(t); continue; } // e.g. offline: don't spin on the same task
@@ -1400,7 +1419,8 @@ async function status(cfg: Cfg, brief = false) {
     if (u?.free) {
       const pct = (k: string) => { const n = Math.round((100 * u[k]) / u.free[k]); return (n >= 80 ? C.red : n >= 50 ? C.yellow : C.green)(`${n}%`); };
       row("cloudflare", `${u.requests} requests ${pct("requests")} · ${u.rowsRead} rows read ${pct("rowsRead")} · ${u.rowsWritten} rows written ${pct("rowsWritten")} · db ${(u.dbBytes / 1e6).toFixed(0)} MB · ${u.level === "ok" ? C.green(u.level) : C.yellow(u.level)}`);
-      row("", C.dim("of the free plan, today (UTC)"));
+      const customBudget = u.dailyWriteBudget && u.dailyWriteBudget !== u.free.rowsWritten;
+      row("", C.dim("of the free plan, today (UTC)" + (customBudget ? ` · deployment write budget: ${u.dailyWriteBudget} rows/day` : "")));
     }
   }
 
@@ -1484,6 +1504,7 @@ const HELP = `Noop — your own AI team
   noop agents                 list fleet members
   noop workspaces             where task worktrees live (~/.noop/work) and any left outside it, e.g. next to your repos (lists only)
   noop pr merge <PR url> [--dry-run]  merge a green PR in a repo listed in [gates] agent_merge (gh pr merge stays denied to agents)
+  noop push [--dry-run]               push this checkout's HEAD to the default branch of a repo listed in [gates] direct_push
   noop notify "text"          test Slack/Discord
   noop security [--json]      check this Noop deployment (2FA, sessions, OAuth clients, allow-lists) and this machine's Noop setup
   noop 2fa setup              bind (or re-bind) the authenticator app every sign-in requires; noop 2fa confirm <code> · noop 2fa status
@@ -1654,6 +1675,11 @@ async function main() {
       const { values: v, positionals } = parseArgs({ args: rest.slice(1), allowPositionals: true, options: { repo: { type: "string", short: "R" }, method: { type: "string" }, "dry-run": { type: "boolean" } } });
       if (rest[0] !== "merge" || !positionals[0]) { console.error("usage: noop pr merge <PR url | owner/repo#N | N -R owner/repo> [--method squash|merge|rebase] [--dry-run]"); process.exitCode = 2; return; }
       try { console.log(await prMergeCmd(cfg, positionals[0], { repo: v.repo, method: v.method, dryRun: v["dry-run"] })); } catch (e) { console.error(String((e as Error).message ?? e)); process.exitCode = 1; }
+      return;
+    }
+    case "push": { // noop push [--dry-run]: HEAD → default branch, [gates] direct_push repos only
+      const { values: v } = parseArgs({ args: rest, options: { "dry-run": { type: "boolean" } } });
+      try { console.log(await pushCmd(cfg, process.cwd(), { dryRun: v["dry-run"] })); } catch (e) { console.error(String((e as Error).message ?? e)); process.exitCode = 1; }
       return;
     }
     case "notify": return void console.log(await notify(rest.join(" "), cfg));

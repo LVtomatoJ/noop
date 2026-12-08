@@ -443,6 +443,7 @@ export function Input(props: {
       placeholder={props.placeholder}
       masked={props.masked}
       readonly={props.readonly}
+      autoComplete="off"
       accessibilityLabel={props.accessibilityLabel ?? props.placeholder}
       class="placeholder:text-faint"
       onChange={({ value }) => props.onChange(value)}
@@ -518,6 +519,7 @@ export function SearchField(props: {
         accessibilityLabel={props.placeholder}
         returnKeyType="search"
         submitBehavior="submit"
+        autoComplete="off"
         autoCapitalize="none"
         autoCorrect={false}
         class="placeholder:text-faint"

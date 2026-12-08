@@ -28,7 +28,7 @@ import { channels, updateChannel } from "./channels";
 import { localStore } from "./brain";
 import { type Brief, briefFeedback } from "./briefing";
 import { ensureWebClient } from "./webclient";
-import { localSecretList, localSecretPut } from "./secrets";
+import { localSecretList, localSecretPut, localSecretReveal } from "./secrets";
 import { checkSlack, OLD_MARK, SLACK_MANIFEST, slackOn, slackStatus } from "./slack";
 import { type McpServer, mcpProblem, mcpServers } from "../app/mcp-servers";
 
@@ -264,7 +264,7 @@ export function status() {
 }
 
 // ---------------------------------------------------------------- settings (UI-adjustable, shared via data repo)
-const SETTABLE = ["clis", "router", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet", "slack", "claude_accounts"]; // claude_accounts: { <account>: { label, priority } }; whitelisted (fleet: only host_priority and host_tags; slack: only its rules, never a token) top-level keys
+const SETTABLE = ["clis", "router", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet", "slack", "claude_accounts"]; // claude_accounts: { <account>: { label, priority, enabled } }; whitelisted (fleet: only host_priority and host_tags; slack: only its rules, never a token) top-level keys
 
 /** What an agent is for, from its profile's first line: "# Name (中文名) — what it does". */
 /** Chinese titles and one-liners for the built-in roles (a profile's own Chinese "(标题)" and text still win where present). */
@@ -350,7 +350,7 @@ export function settingsView() {
       tag_glossary: TAG_GLOSSARY,
     },
     options: {
-      clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"], ["agy"], ["claude", "agy"], ["agy", "claude"], ["claude", "codex", "agy"]],
+      clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"], ["agy", "claude"], ["claude", "agy"], ["agy"], ["claude", "codex", "agy"]],
       autonomy: ["onboarding", "assisted", "autonomous"],
     },
   };
@@ -364,7 +364,7 @@ const beatCaps = (host: string): string[] => { try { return JSON.parse(readFileS
 /** Every machine that has ever sent a heartbeat (fleet/hosts/<host>.json), online or not. */
 const knownHosts = () => (existsSync(P("fleet", "hosts")) ? readdirSync(P("fleet", "hosts")).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5)).sort() : []);
 
-/** Only a short label and a bounded integer priority per account name; null clears that field (or the whole entry). */
+/** Only a short label, a bounded integer priority and an on/off switch per account name; null clears that field (or the whole entry). */
 export function accountPrefsPatch(v: unknown): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [n, p] of Object.entries(v && typeof v === "object" && !Array.isArray(v) ? v : {})) {
@@ -374,6 +374,7 @@ export function accountPrefsPatch(v: unknown): Record<string, unknown> {
     if (typeof x.label === "string") e.label = x.label.trim().slice(0, 40);
     if (x.priority === null) e.priority = 0;
     else if (x.priority !== undefined && Number.isFinite(Number(x.priority))) e.priority = Math.max(-99, Math.min(99, Math.round(Number(x.priority))));
+    if (typeof x.enabled === "boolean") e.enabled = x.enabled;
     out[n] = e;
   }
   return out;
@@ -647,6 +648,10 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         const r = await localSecretPut(loadConfig(), b.name, b.value);
         return "error" in r ? json(r, 400) : json(r);
       }
+      if (url.pathname === "/api/secrets/reveal" && req.method === "POST") {
+        const r = await localSecretReveal(loadConfig(), ((await req.json().catch(() => ({}))) as { names?: unknown }).names);
+        return "error" in r ? json(r, 400) : Response.json(r, { headers: { "Cache-Control": "no-store" } });
+      }
       if (url.pathname === "/api/settings" && req.method === "GET") return json(settingsView());
       if (url.pathname === "/api/settings" && req.method === "PUT") return json(await saveSettings((await req.json()) as Record<string, unknown>));
       if (url.pathname === "/api/tasks" && req.method === "GET") {
@@ -662,6 +667,12 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         const { id, done } = (await req.json().catch(() => ({}))) as { id?: string; done?: boolean };
         if (!id || !/^T-[\w]*\d{4}$/.test(id)) return json({ error: "id required" }, 400);
         return json({ ok: true, result: await cancelTask(id, done === true) });
+      }
+      if (url.pathname === "/api/tasks/rename" && req.method === "POST") {
+        const { id, title } = (await req.json().catch(() => ({}))) as { id?: unknown; title?: unknown };
+        const r = (await applyOp({ tool: "rename_task", id, title })) as { ok: boolean; data?: unknown; error?: string } | null;
+        const d = (r?.ok ? r.data : null) as { ok?: boolean; error?: string } | null;
+        return d && d.ok !== false ? json({ ...d, ok: true }) : json({ error: d?.error ?? r?.error ?? "not available" }, 400);
       }
       if (url.pathname === "/api/channels" && req.method === "GET") return json(channelsView(taskStore()));
       if (url.pathname === "/api/channels/feed" && req.method === "GET") {

@@ -3,6 +3,7 @@
   "id": "dev.noop.app",
   "version": "1.0.1",
   "build": 1,
+  "minRuntime": "0.8.0",
   "entry": "app/App.tsx",
   "features": [
     "websocket"

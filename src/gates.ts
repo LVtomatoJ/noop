@@ -7,6 +7,17 @@
 import type { Cfg } from "./core";
 import { GH_REST_GATES } from "./github";
 
+/** Pushes that land on main/master, however the refspec is written: `origin main`, `-u origin main`,
+ *  `HEAD:main`, `HEAD:refs/heads/main`, `+main`, `main --tags`, `git -C dir push ...` (T-J0438). A `*` inside a Claude Code
+ *  rule is a wildcard over the whole command; rules that use it must not end in the legacy `:*` (it would read the `*`
+ *  literally). Each Bash subcommand of `cd x && git push ...` is checked on its own. Branches that only contain the
+ *  name (`agent/fix-main`, `main-docs`) still push; `noop push` runs git itself, outside the agent's Bash tool. */
+export function defaultBranchPushGates(branches = ["main", "master"]): string[] {
+  const refs = (b: string) => [` ${b}`, ` +${b}`, `:${b}`, ` refs/heads/${b}`, ` +refs/heads/${b}`, `:refs/heads/${b}`];
+  return ["git push *", "git -C * push *"].flatMap((push) =>
+    branches.flatMap((b) => refs(b).flatMap((r) => [`Bash(${push}${r})`, `Bash(${push}${r} *)`])));
+}
+
 /** "Must ask" actions (policies/autonomy.md): an owner decision may approve these for one task. */
 export const APPROVABLE_GATES = [
   "Bash(gh pr merge:*)",
@@ -15,8 +26,9 @@ export const APPROVABLE_GATES = [
   "Bash(gh repo edit:*)",
   "Bash(git push --force:*)",
   "Bash(git push -f:*)",
-  "Bash(git push origin main:*)",
-  "Bash(git push origin master:*)",
+  ...defaultBranchPushGates(),
+  "Bash(git push --all:*)", // every local branch, a local main included
+  "Bash(git push --mirror:*)",
   "Bash(cargo publish:*)",
   "Bash(npm publish:*)",
   "Bash(bun publish:*)",
@@ -47,14 +59,19 @@ export function claudeDisallowed(cfg: Cfg, override = false): string[] {
 const AGY_ACTION = /^(?:command|write_file|read_file|read_url|execute_url|download_url|mcp|unsandboxed)\(/;
 const escRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** Translate a Claude Code gate pattern (`Bash(cmd:*)`) into an Antigravity (`agy`) permission deny rule.
- *  Rules ending in `/` (e.g. `gh api repos/`, `rm -rf /`) use `regex:` so path arguments still match token-wise. */
+/** Translate a Claude Code gate pattern (`Bash(cmd:*)` or wildcard `Bash(git push * main)`) into an Antigravity (`agy`)
+ *  permission deny rule. Rules containing `*` or ending in `/` use `regex:` so glob/path arguments still match. */
 export function toAgyDenyRule(rule: string): string | null {
   if (AGY_ACTION.test(rule)) return rule;
   const m = rule.match(/^Bash\((.+?)(?::\*)?\)$/);
   if (!m) return null;
-  const prefix = m[1].trim();
+  // agy command rules already prefix-match tokens, so a trailing ` *` wildcard is redundant
+  const prefix = m[1].trim().replace(/ \*$/, "");
   if (!prefix) return null;
+  if (prefix.includes("*")) {
+    const pattern = prefix.split("*").map(escRegex).join(".*");
+    return `command(regex:${pattern})`;
+  }
   if (prefix.endsWith("/")) return `command(regex:${escRegex(prefix)}.*)`;
   return `command(${prefix})`;
 }

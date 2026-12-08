@@ -15,7 +15,7 @@ The status at the top turns to **Connected**, with your workspace, your Slack na
 
 The app reads and replies **as you**, with the scopes `channels:history`, `groups:history`, `im:history`, `mpim:history` and `chat:write`, and only sees conversations you are in. It has no bot user.
 
-The two tokens are stored as the team's sealed shared keys (`SLACK_APP_TOKEN`, `SLACK_USER_TOKEN`), like the Claude keys: they are never shown again, never written to the synced data, and only the primary machine uses them.
+The two tokens are stored as the team's sealed shared keys (`SLACK_APP_TOKEN`, `SLACK_USER_TOKEN`): they are never shown again, never written to the synced data, and only the primary machine uses them.
 
 ## How it works
 

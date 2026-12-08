@@ -69,13 +69,12 @@ import { attachmentName, docTitle, isDoc, isImage, recentDocs } from "./files";
 import { parseHubMarkdown } from "./markdown";
 import { messageTags, taskTagId } from "./message-tags";
 import { type Channel, channelDigest, sortChannels } from "./channels";
-import { briefItems, briefLabel, briefStart, briefUnread } from "./briefing";
 import { isRead, markRead, unreadEvents, toggleMessageRead, type MessageReadState as ReadState } from "./read";
 import { keepMainWindow, setupTray, type TrayChat } from "./tray";
 import { setupAppMenu, type MenuChat } from "./app-menu";
 import { createTimelineWindow } from "./timeline";
 import { ShellUpdate } from "./shell-update";
-import { CHECK_EVERY_MS, createUpdates, shellLine, type ShellInfo, type UpdateState } from "./update";
+import { CHECK_EVERY_MS, createUpdates, shellLine, type ShellInfo, type ShellUpdateState, type UpdateState } from "./update";
 import {
   alpha,
   colors,
@@ -816,8 +815,7 @@ function Media(props: { hub: Hub; path: string; /** Every attachment of its mess
       open={zoomed()}
       animation="fade"
       onOpenChange={({ open }) => !open && zoomed.set(false)}
-      backdropClass="bg-scrim"
-      style={{ flex: 1, padding: 24, pointerEvents: "box-none" }}
+      {...viewerDialog()}
     >
       {/* laid out afresh at each opening: a pager kept from an earlier, smaller window sat off-center */}
       <If when={zoomed()}>
@@ -947,6 +945,17 @@ function MediaStrip(props: { hub: Hub; paths: string[]; gap: number }) {
   );
 }
 
+/**
+ * The full-size viewer's Dialog. Phones show it like the system photo viewer: full screen on black, no inset, border or
+ * shadow. Desktops keep it inset over the scrim.
+ */
+function viewerDialog() {
+  const phone = platform.os === "ios" || platform.os === "android";
+  return phone
+    ? { backdropStyle: { backgroundColor: "#000000" } as ViewStyle, style: { flex: 1, padding: 0, borderWidth: 0, borderRadius: 0, boxShadow: "none", backgroundColor: "#000000" } as ViewStyle }
+    : { backdropClass: "bg-scrim", style: { flex: 1, padding: 24, pointerEvents: "box-none" } as ViewStyle };
+}
+
 /** The full-size viewer's zoom: up to 4x, the desktop buttons step by 1.5x. */
 const ZOOM_MAX = 4;
 const ZOOM_STEP = 1.5;
@@ -1028,6 +1037,7 @@ function ImagePager(props: { urls: string[]; start: () => number; /** The viewer
                   centerContent
                   scrollEventThrottle={50}
                   onScroll={(e) => scales[i()]?.set(e.zoomScale)}
+                  scrollbar={false}
                   style={{ flex: 1 }}
                 >
                   <View
@@ -1084,8 +1094,6 @@ function ImagePager(props: { urls: string[]; start: () => number; /** The viewer
 /** The report open in the chat's reader pane: one at a time, shared by every file card in the timeline. */
 type DocRef = { src: string; name: string; at?: string };
 const reading = signal<DocRef | null>(null);
-/** The Briefing is open in the reader's place (desktop side panel, phone sheet). */
-const briefOpen = signal(false);
 /** The page the reader belongs to (a channel or a task); a report opened on one page never shows on another. */
 const readerAt = signal("");
 /** Report bodies already fetched, so reopening or switching back is instant. Bounded, newest kept; a failed one loads again when reopened or retried. */
@@ -1919,85 +1927,6 @@ const STEP_OF = (): Record<string, [IconName, string]> => ({
   delegated: ["layers", colors.info], judge: ["sliders", colors.muted], edit: ["document", colors.muted],
 });
 
-const BRIEF_CURSOR = (hub: Hub) => `hub.briefCursor:${hub.cfg.url}`;
-/** The Briefing: the conclusions worth reading, oldest first, opened where reading stopped. What scrolls into view is
- * read here and in the chat alike (one read state); the cursor keeps the place once everything is read. */
-function BriefingPane(props: { hub: Hub; reads: MessageReads; onClose: () => void }) {
-  const items = computed(() => briefItems(props.hub.events()));
-  const unread = computed(() => briefUnread(items(), props.reads.state()).length);
-  const rated = signal<Record<string, boolean>>({});
-  let list: { scrollToIndex: (o: { index: number; viewOffset?: number; animated?: boolean }) => void } | undefined;
-  let placed = false;
-  const place = (cursor: string | null) => {
-    if (placed || !list || !untracked(items).length) return;
-    placed = true;
-    const index = briefStart(untracked(items), untracked(props.reads.state), cursor);
-    setTimeout(() => list?.scrollToIndex({ index, viewOffset: 12, animated: false }), 0);
-  };
-  const rate = (e: HubEvent, useful: boolean) => {
-    rated.update((m) => ({ ...m, [e.id]: useful }));
-    void props.hub.api("POST", "/api/briefing/feedback", { agent: e.brief?.agent, useful }).catch(() => {});
-  };
-  return (
-    <View testID="briefing" style={{ flex: 1, backgroundColor: colors.background }}>
-      <View style={{ height: size.bar, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 16, borderBottomWidth: 0.5, borderBottomColor: colors.border }}>
-        <Icon name="briefing" size={16} tint={colors.muted} />
-        <Text style={{ fontSize: 15, fontWeight: "600", color: colors.text }}>{L("Briefing", "重点")}</Text>
-        <Text testID="briefing-unread" style={{ fontSize: 13, color: unread() ? colors.info : colors.faint }}>
-          {unread() ? L(`${unread()} unread`, `未读 ${unread()} 条`) : L("All read", "已读完")}
-        </Text>
-        <View style={{ flex: 1 }} />
-        <IconButton icon="close" label={L("Close", "关闭")} onPress={props.onClose} testID="briefing-close" />
-      </View>
-      <If when={items().length} else={<View style={{ padding: 24 }}><Text style={{ fontSize: 14, color: colors.muted }}>{L("Nothing yet. Results you ask for and cards waiting on you collect here.", "还没有内容。你问过的事的结果和待你决定的卡片会收在这里。")}</Text></View>}>
-        <List
-          testID="briefing-list"
-          style={{ flex: 1 }}
-          each={items()}
-          keyExtractor={(e) => e.id}
-          estimatedItemSize={140}
-          viewabilityConfig={{ minimumViewTime: 300 }}
-          ref={(r) => { list = r as typeof list; void Storage.getItem(BRIEF_CURSOR(props.hub)).then((c) => place(c), () => place(null)); }}
-          onViewableItemsChange={({ viewableItems }) => {
-            const seen = viewableItems.map((t) => t.item as HubEvent);
-            if (!seen.length) return;
-            props.reads.read(seen, true);
-            void Storage.setItem(BRIEF_CURSOR(props.hub), seen[seen.length - 1].id).catch(() => {});
-          }}
-          contentStyle={{ paddingVertical: 12, paddingHorizontal: 16 }}
-        >
-          {(e: () => HubEvent) => {
-            const b = () => e().brief!;
-            const read = () => isRead(e(), props.reads.state());
-            return (
-              <View testID={`brief-${e().id}`} style={{ gap: 6, paddingVertical: 12, borderBottomWidth: 0.5, borderBottomColor: colors.border }}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                  <Avatar from={e().from} small />
-                  <Text style={{ fontSize: 13, fontWeight: "600", color: colors.text }}>{displayName(e().from)}</Text>
-                  <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{clock(e().ts)}</Text>
-                  <If when={!read()}><View accessibilityLabel={L("Unread", "未读")} style={{ width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.info }} /></If>
-                  <View style={{ flex: 1 }} />
-                  <Badge size="sm" label={briefLabel(b(), L)} variant={b().tag === "decide" ? "warn" : b().tag === "flag" ? (b().reason === "milestone" ? "info" : "danger") : "accent"} />
-                </View>
-                <If when={b().tag === "flag" && b().why}><Text style={{ fontSize: 13, color: colors.muted }}>{b().why}</Text></If>
-                <View selectable><Rich text={e().text} /></View>
-                <Each of={e().attachments ?? []}>{(a) => <Media hub={props.hub} path={a()} siblings={e().attachments} />}</Each>
-                <If when={b().tag === "flag" && b().agent}>
-                  {/* the ghost buttons' padding is pulled back so their labels line up with the text */}
-                  <View style={{ flexDirection: "row", gap: 8, marginTop: 2, marginLeft: -9 }}>
-                    <Button size="sm" variant="ghost" label={L("Useful", "有用")} checked={rated()[e().id] === true} onPress={() => rate(e(), true)} testID={`brief-useful-${e().id}`} />
-                    <Button size="sm" variant="ghost" label={L("Not important", "不重要")} checked={rated()[e().id] === false} onPress={() => rate(e(), false)} testID={`brief-noise-${e().id}`} />
-                  </View>
-                </If>
-              </View>
-            );
-          }}
-        </List>
-      </If>
-    </View>
-  );
-}
-
 /** "11-02 16:34", or "16:34" today. */
 function clock(iso: string): string {
   const d = new Date(iso);
@@ -2176,7 +2105,7 @@ function InsightsPane(props: { hub: Hub; wide: boolean; onTask: (id: string) => 
   const data = signal<InsightData | null>(null);
   const error = signal("");
   const sent = signal<Record<string, boolean>>({});
-  const open = signal<Record<string, boolean>>({}); // groups showing every task, not just the 3 oldest
+  const open = signal<Record<string, boolean>>({}); // groups showing every task, not just the 3 newest
   const gone = signal<Record<string, boolean>>({}); // ignored here, before the main machine's next push
   // a task the owner ignored leaves its group (and the group leaves when it empties), so "Verify" never sends it
   const groups = () => (data()?.verify ?? []).map((g) => ({ ...g, ids: g.ids.filter((id) => !gone()[id]),
@@ -2223,7 +2152,8 @@ function InsightsPane(props: { hub: Hub; wide: boolean; onTask: (id: string) => 
             {heading(L("To verify", "待验收"), L("Delivered in the last 14 days but not checked yet, by the machine the check needs. Ignore the ones you know are finished.", "近 14 天交付了、但还没验收的任务，按验收需要的机器分组。确定已经完成的点「忽略」，不再派去验收。"))}
             <Each of={groups()} key={(g) => g.key}>
               {(g) => {
-                const all = () => g().tasks ?? g().oldest ?? [];
+                // newest first, also when a main machine on an older version sends them oldest first
+                const all = () => [...(g().tasks ?? g().oldest ?? [])].sort((a, b) => a.days - b.days);
                 const rows = () => (open()[g().key] ? all() : all().slice(0, 3));
                 const more = () => g().ids.length - rows().length;
                 return (
@@ -2456,6 +2386,30 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
     try { await props.hub.api("POST", "/api/tasks/cancel", { id: props.id, done: true }); }
     catch { cancelling.set(false); }
   }
+  // the owner renames it in place: the title is what the sidebar, the history and the team's messages show
+  const renaming = signal(false);
+  const newTitle = signal("");
+  const renameNote = signal("");
+  const savingTitle = signal(false);
+  // Esc while editing cancels the edit, never pops the page under it (the page-level Escape closes the top of dialogStack)
+  effect(() => {
+    if (!renaming()) return;
+    const close = () => renaming.set(false);
+    dialogStack.push(close);
+    cleanup(() => { const i = dialogStack.indexOf(close); if (i >= 0) dialogStack.splice(i, 1); });
+  });
+  async function rename() {
+    const v = untracked(newTitle).trim().replace(/\s+/g, " ");
+    if (!v || v === t()?.title) { renaming.set(false); return; }
+    savingTitle.set(true);
+    try {
+      const r = await props.hub.api("POST", "/api/tasks/rename", { id: props.id, title: v });
+      if (!r.ok) throw new Error(String((r.data as { error?: string } | undefined)?.error ?? L("Couldn’t rename it.", "没改成。")));
+      older.update((o) => (o ? { ...o, title: v } : o)); // a task the dashboard no longer carries
+      renaming.set(false);
+    } catch (e) { renameNote.set(String((e as Error)?.message ?? e)); }
+    savingTitle.set(false);
+  }
   // the task is its own conversation: what the owner and the team said about it, and a box to keep talking
   const saying = signal<HubEvent[]>([]);
   const talk = computed(() => {
@@ -2531,7 +2485,21 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
       <View selectable style={{ width: "100%", maxWidth: size.column, alignSelf: "center", paddingHorizontal: props.wide ? 32 : 16, paddingTop: 24, paddingBottom: composerHeight() + 24 }}>
         <If when={t()} else={<Text style={{ fontSize: 15, color: colors.muted }}>{missing() ? L(`Can’t find ${props.id}.`, `找不到 ${props.id}。`) : L("Loading…", "读取中…")}</Text>}>
           <PageHeader testID="task-head">
-            <Text style={{ userSelect: "text", fontSize: 20, fontWeight: "600", color: colors.text }}>{t()!.title}</Text>
+            <If when={renaming()} else={
+              <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
+                <Text testID="task-title" style={{ flexShrink: 1, minWidth: 0, userSelect: "text", fontSize: 20, fontWeight: "600", color: colors.text }}>{t()!.title}</Text>
+                <IconButton testID="rename-task" size="sm" icon="pencil" label={L("Rename", "改标题")} onPress={() => { newTitle.set(t()!.title); renameNote.set(""); renaming.set(true); }} />
+              </View>
+            }>
+              <View style={{ gap: 8 }}>
+                <TextField testID="task-title-input" autoFocus value={newTitle()} onChange={(v) => { newTitle.set(v); renameNote.set(""); }} onSubmit={() => void rename()} placeholder={L("Task title", "任务标题")} />
+                <If when={renameNote()}><Text testID="task-title-note" style={{ fontSize: 13, color: colors.danger }}>{renameNote()}</Text></If>
+                <View style={{ flexDirection: "row", gap: 8 }}>
+                  <Button testID="task-title-save" variant="primary" label={L("Save", "保存")} disabled={savingTitle() || !newTitle().trim()} onPress={() => void rename()} />
+                  <Button testID="task-title-cancel" variant="ghost" label={L("Cancel", "取消")} onPress={() => renaming.set(false)} />
+                </View>
+              </View>
+            </If>
             <View style={{ flexDirection: "row", alignItems: "baseline", gap: 4 }}>
             <Text testID="task-state" style={{ flexShrink: 0, fontSize: 14, color: stateTint() }}>{stateLabel()}</Text>
             <Text style={{ flexShrink: 1, minWidth: 0, fontSize: 14, color: colors.muted }}>
@@ -2615,6 +2583,7 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
         </If>
         <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 8, paddingLeft: 16, paddingRight: 8, paddingVertical: 8, ...composerGlass() }}>
           <Input
+            autoComplete="off"
             testID="task-composer"
             ref={(r) => (taskComposer = r)}
             onSelectionChange={({ start, end }) => (taskCaret = { start, end })}
@@ -2651,7 +2620,10 @@ function Meter(props: { pct: number; tone?: "up" | "warn" | "danger" }) {
   );
 }
 
-const ACCOUNT_STATE = (): Record<string, [string, "neutral" | "warn" | "danger"]> => ({ ok: [L("Available", "可用"), "neutral"], cooldown: [L("Cooling down", "冷却中"), "warn"], login: [L("Sign-in needed", "需要登录"), "danger"] });
+const ACCOUNT_STATE = (): Record<string, [string, "neutral" | "warn" | "danger"]> => ({ ok: [L("Available", "可用"), "neutral"], cooldown: [L("Cooling down", "冷却中"), "warn"], login: [L("Sign-in needed", "需要登录"), "danger"], off: [L("Paused", "已暂停"), "neutral"] });
+/** An account's name as Settings → AI accounts shows it: the owner's label, else the built-in name. */
+const accountTitle = (a: { cli: string; name: string; label?: string }) => a.label || (a.name !== "default" && a.name !== "api" ? a.name
+  : a.cli === "claude" ? (a.name === "api" ? "claude-api" : "claude") : a.cli === "agy" ? "antigravity" : a.cli);
 
 const ago = (iso?: string) => { const s = since(iso); return s === L("just now", "刚刚") || !s ? s : L(`${s} ago`, `${s}前`); };
 
@@ -2737,13 +2709,14 @@ function MachineDetail(props: { hub: Hub; host: string; wide: boolean; onTask: (
                   const mode = () => (pending() === c() ? wanted()!.mode : list()[0]?.mode) ?? "auto";
                   // the built-in pair is pinned by kind (subscription login / settings.json key), named accounts by name
                   const pinOf = (a: { name: string; auth?: string }) => a.name === "default" || a.name === "api" ? (a.auth ?? "oauth") : a.name;
-                  const pinned = (a: { name: string; auth?: string }) => mode() !== "auto" && pinOf(a) === mode();
+                  // a switched-off account is skipped even when pinned (the machine falls back to the others), so it never shows as pinned
+                  const pinned = (a: { name: string; auth?: string; state?: string }) => mode() !== "auto" && a.state !== "off" && pinOf(a) === mode();
                   // a pin on an account that cannot run leaves the machine without this CLI: say so instead of looking idle
                   const stuck = () => mode() !== "auto" && pending() !== c() && !list().some((a) => a.active);
                   return (
                     <View testID={`auth-${c()}`} style={{ gap: 6, marginTop: 4 }}>
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-                        <Text style={{ flex: 1, fontSize: 14.5, fontWeight: "600", color: colors.text }}>{c() === "claude" ? "Claude" : c() === "codex" ? "Codex" : c()}</Text>
+                        <Text style={{ flex: 1, fontSize: 14.5, fontWeight: "600", color: colors.text }}>{c() === "claude" ? "Claude" : c() === "codex" ? "Codex" : c() === "agy" ? "Antigravity" : c()}</Text>
                         <If when={list().length > 1}>
                           <Button size="sm" variant={mode() === "auto" ? "secondary" : "ghost"} disabled={mode() === "auto"}
                             label={mode() === "auto" ? L("Auto switching", "自动切换中") : L("Switch automatically", "改回自动切换")}
@@ -2752,17 +2725,19 @@ function MachineDetail(props: { hub: Hub; host: string; wide: boolean; onTask: (
                       </View>
                       <Each of={list()}>
                         {(a) => (
-                          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                          <View testID={`auth-row-${c()}-${a().name}`} style={{ flexDirection: "row", alignItems: "center", gap: 10, minHeight: 40 }}>
                             <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                              <Text style={{ fontSize: 14, color: colors.text, numberOfLines: 1 }}>
-                                {[a().auth === "api" ? L("API key", "API Key") : L("Subscription", "订阅"), a().name === "default" || a().name === "api" ? "" : a().name, a().model].filter(Boolean).join(" · ")}
+                              <Text style={{ fontSize: 14, color: a().state === "off" ? colors.muted : colors.text, numberOfLines: 1 }}>{accountTitle(a())}</Text>
+                              <Text style={{ userSelect: "text", fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>
+                                {[a().auth === "api" ? "API Key" : L("Subscription", "订阅"), a().identity ? (a().identity!.includes("@") ? priv(a().identity!) : a().identity) : "", a().model].filter(Boolean).join(" · ")}
                               </Text>
-                              <Text style={{ userSelect: "text", fontSize: 12.5, color: colors.muted, numberOfLines: 1 }}>{a().identity ? (a().identity!.includes("@") ? priv(a().identity!) : a().identity) : L("Account unknown", "账号未知")}</Text>
                             </View>
-                            <If when={a().active || pinned(a())} else={<If when={list().length > 1}>
+                            <If when={a().state !== "ok"}>
+                              <Badge label={`${ACCOUNT_STATE()[a().state]?.[0] ?? a().state}${a().until ? L(` until ${dateTimeOf(a().until!)}`, ` 至 ${dateTimeOf(a().until!)}`) : ""}`} variant={ACCOUNT_STATE()[a().state]?.[1] ?? "neutral"} />
+                            </If>
+                            <If when={a().active || pinned(a())} else={<If when={list().length > 1 && a().state !== "off"}>
                               <Button size="sm" variant="secondary" label={L("Use", "使用")} disabled={pending() === c()} onPress={() => void switchAuth(c(), pinOf(a()))} testID={`auth-use-${c()}-${a().name}`} />
                             </If>}><View testID={`auth-badge-${c()}-${a().name}`}><Badge label={pinned(a()) ? L("Pinned", "已固定") : L("In use", "使用中")} variant="info" /></View></If>
-                            <Badge label={`${ACCOUNT_STATE()[a().state]?.[0] ?? a().state}${a().until ? L(` until ${dateTimeOf(a().until!)}`, ` 至 ${dateTimeOf(a().until!)}`) : ""}`} variant={ACCOUNT_STATE()[a().state]?.[1] ?? "neutral"} />
                           </View>
                         )}
                       </Each>
@@ -3312,6 +3287,7 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; onRules: () => void
 // ---------------------------------------------------------------- app updates
 
 const appUpdate = signal<UpdateState>({ kind: "none" });
+const shellUpdate = signal<ShellUpdateState | null>(null);
 const updates = createUpdates(
   {
     check: checkForUpdate,
@@ -3321,6 +3297,8 @@ const updates = createUpdates(
     packages: { check: checkForPackage, download: () => downloadPackage(), restart: platform.os === "ios" || platform.os === "android" ? null : restartToPackage },
   },
   (state) => appUpdate.set(state),
+  // iOS takes code by OTA only: its App Store build may still be in review when a release ships, so no shell offer.
+  { onShell: (state) => shellUpdate.set(state), offerShell: platform.os !== "ios" },
 );
 /**
  * NSH's built-in update window (Sparkle-style): the new app version, its release notes, Skip This Version, Remind Me
@@ -3362,7 +3340,7 @@ function UpdateRow(props: { onRestart: () => void }) {
     else if (u.kind !== "installing") props.onRestart();
   };
   return (
-    <If when={state().kind !== "none" && state().kind !== "staged" && state().kind !== "shell"}>
+    <If when={state().kind !== "none" && state().kind !== "staged"}>
       <View
         role="button"
         testID="app-update"
@@ -3494,6 +3472,7 @@ function HostTagRows(props: { hosts: HostRow[]; save: (patch: Record<string, unk
               <Each of={hostAbilities(h())}>{(t) => <Badge label={t()} variant="neutral" size="sm" />}</Each>
             </View>
             <Input
+              autoComplete="off"
               testID={`tags-${h().host}`}
               accessibilityLabel={L(`Tags of ${h().host}`, `${h().host} 的标签`)}
               value={draft()[h().host] ?? tagsText(h().tags)}
@@ -3878,6 +3857,14 @@ function createSettings(hub: Hub) {
     error.set(String(r.data.error ?? L(`Couldn’t save the key (${r.status})`, `密钥保存失败（${r.status}）`)));
     return false;
   };
+  /** The stored values of AI-account credentials (keys, tokens, hosts), for the account editor; other secrets never come back. */
+  const revealSecrets = async (names: string[]): Promise<Record<string, string>> => {
+    if (!names.length) return {};
+    const r = await hub.api("POST", "/api/secrets/reveal", { names }).catch(() => null);
+    return r?.ok && r.data.values && typeof r.data.values === "object" ? (r.data.values as Record<string, string>) : {};
+  };
+  /** Every online machine's AI accounts as it last reported them (state, cooldown, which one is in use). */
+  const hostAccounts = () => (hub.status()?.hosts ?? []).flatMap((h) => (h.accounts ?? []).map((a) => ({ ...a, host: h.host })));
   const secretDraft = { editing: signal<string | undefined>(undefined), name: signal(""), value: signal(""), note: signal("") };
   /** Remote MCP servers signed in once for every machine (the Worker keeps and renews the tokens; none come here). */
   const oauth = signal<{ name: string; signed_in: boolean; expires_at?: number; renewable: boolean }[] | null>(null);
@@ -3904,7 +3891,7 @@ function createSettings(hub: Hub) {
     const r = await hub.api("DELETE", `/api/mcp-oauth?name=${encodeURIComponent(name)}`);
     if (r.ok && Array.isArray(r.data.servers)) { oauth.set(r.data.servers as never); toast.show(L("Signed out", "已退出登录")); }
   };
-  return { view, error, toast, saving, load, save, commandDraft, mcpDraft, tab, secrets, loadSecrets, putSecret, secretDraft, oauth, oauthBusy, loadOAuth, signIn, signOut };
+  return { view, error, toast, saving, load, save, commandDraft, mcpDraft, tab, secrets, loadSecrets, putSecret, revealSecrets, hostAccounts, secretDraft, oauth, oauthBusy, loadOAuth, signIn, signOut };
 }
 type Settings = ReturnType<typeof createSettings>;
 
@@ -4426,6 +4413,7 @@ function CommandEditor(props: { settings: Settings }) {
       <View style={{ gap: 6 }}>
         <FieldLabel label={L("Message to the team", "发给团队的话")} />
         <Input
+          autoComplete="off"
           testID="command-text"
           multiline
           value={text()}
@@ -4455,93 +4443,158 @@ const CLAUDE_KEYS = [
   { name: "ANTHROPIC_BASE_URL", label: () => "Base URL", hint: () => L("Optional, for a gateway or proxy", "可选，用于网关或代理") },
 ];
 const ACCOUNTS_HINT = () => L(
-  "Every AI account the machines can use, Claude and Codex alike. Higher priority is used first; when one runs out of quota the next takes over, and it is used again as soon as it resets. Claude accounts are entered once here and shared by every machine (get a subscription token with `claude setup-token`); Codex uses each machine's own `codex login`. A task that does not ask for a CLI uses Claude accounts before Codex.",
-  "这里管理各机器能用的所有 AI 账号，Claude 与 Codex 同级。优先级数字大的先用，额度用完换下一个，恢复后立即切回。Claude 账号在这里填一次，所有机器共用（订阅令牌用 `claude setup-token` 获取）；Codex 使用各机器自己的 `codex login`。任务未指定 CLI 时，先用 Claude 账号，再用 Codex。",
+  "Every AI account the machines can use: Claude, Codex and Antigravity alike. Higher priority is used first; when one runs out of quota the next takes over, and it is used again as soon as it resets. Turn off “Use this account” in its editor to pause it on every machine. Claude accounts are entered once here and shared by every machine (get a subscription token with `claude setup-token`); Codex uses each machine's own `codex login`, Antigravity each machine's own sign-in (run `agy` once). A task that does not ask for a CLI uses Claude accounts before Codex; Antigravity runs only for members set to it under Members.",
+  "这里管理各机器能用的所有 AI 账号，Claude、Codex 与 Antigravity 同级。优先级数字大的先用，额度用完换下一个，恢复后立即切回。在账号的编辑框里关闭「使用这个账号」可暂停它，所有机器都不再用它。Claude 账号在这里填一次，所有机器共用（订阅令牌用 `claude setup-token` 获取）；Codex 使用各机器自己的 `codex login`，Antigravity 使用各机器自己的登录（运行一次 `agy`）。任务未指定 CLI 时，先用 Claude 账号，再用 Codex；Antigravity 只给在「成员」里设为使用它的成员。",
 );
 
 /** One row of the Accounts list. `pref` is its key in settings.json (claude_accounts): "default" / "api" for the
  *  shared CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY, a named account's lowercase name, "codex.default" for Codex. */
-type AccountRow = { pref: string; cli: "claude" | "codex"; kind: "oauth" | "api" | "login"; fallback: string; keys: string[]; prefix?: string; host?: boolean };
+type AccountRow = { pref: string; cli: "claude" | "codex" | "agy"; kind: "oauth" | "api" | "login"; fallback: string; keys: string[]; prefix?: string; host?: boolean };
 
 /** Named Claude accounts, each stored as shared keys CLAUDE_ACCOUNT_<NAME>_TOKEN, or _API_KEY with an optional
  *  _BASE_URL (src/accounts.ts namedAccounts). Every machine can use them; the machine page picks one or Auto. */
-const ACCOUNT_KEY = /^CLAUDE_ACCOUNT_([A-Z0-9]+(?:_[A-Z0-9]+)*?)_(TOKEN|API_KEY|BASE_URL)$/;
+const ACCOUNT_KEY = /^CLAUDE_ACCOUNT_([A-Z0-9]+(?:_[A-Z0-9]+)*?)_(TOKEN|API_KEY|BASE_URL)(?:_([2-9]|[1-9]\d))?$/;
+/** The team API account's key and host, plus numbered extras Noop 1.2.11 could store (ANTHROPIC_API_KEY_2 …). */
+const TEAM_API_KEY = /^ANTHROPIC_(API_KEY|BASE_URL)(?:_([2-9]|[1-9]\d))?$/;
+/** A secret and its numbered siblings (NAME, NAME_2 …), in use order. An account holds one API key and one host;
+ *  Noop 1.2.11 could store extra ones as numbered siblings, which the first one stands for until the account is saved. */
+const numberedNames = (all: { name: string }[], base: string) =>
+  all.flatMap((k) => { const m = k.name.match(new RegExp(`^${base}(?:_([2-9]|[1-9]\\d))?$`)); return m ? [{ name: k.name, n: m[1] ? +m[1] : 1 }] : []; })
+    .sort((a, b) => a.n - b.n);
+/** The plain name of a possibly numbered secret: ANTHROPIC_API_KEY_2 → ANTHROPIC_API_KEY. */
+const unnumbered = (name: string) => name.replace(/_(?:[2-9]|[1-9]\d)$/, "");
 /** Settings → Accounts: every AI account in one list, each with its own name, priority and credentials. */
 function AccountRows(props: { settings: Settings }) {
   const st = props.settings;
   void st.loadSecrets();
-  const prefs = () => ((st.view()?.current as { claude_accounts?: Record<string, { label?: string; priority?: number }> } | undefined)?.claude_accounts ?? {});
+  const prefs = () => ((st.view()?.current as { claude_accounts?: Record<string, { label?: string; priority?: number; enabled?: boolean }> } | undefined)?.claude_accounts ?? {});
   const pref = (k: string) => prefs()[k] ?? {};
   const prioOf = (r: AccountRow) => Number(pref(r.pref).priority) || 0;
+  const on = (r: AccountRow) => pref(r.pref).enabled !== false;
   const list = (): AccountRow[] => {
     const secrets = st.secrets() ?? [];
     const has = (n: string) => secrets.some((k) => k.name === n);
     const rows: AccountRow[] = [];
     if (has("CLAUDE_CODE_OAUTH_TOKEN")) rows.push({ pref: "default", cli: "claude", kind: "oauth", fallback: "claude", keys: ["CLAUDE_CODE_OAUTH_TOKEN"] });
-    if (has("ANTHROPIC_API_KEY")) rows.push({ pref: "api", cli: "claude", kind: "api", fallback: "claude-api", keys: ["ANTHROPIC_API_KEY", ...(has("ANTHROPIC_BASE_URL") ? ["ANTHROPIC_BASE_URL"] : [])], host: has("ANTHROPIC_BASE_URL") });
+    const team = secrets.filter((k) => TEAM_API_KEY.test(k.name));
+    if (team.some((k) => k.name.startsWith("ANTHROPIC_API_KEY"))) rows.push({ pref: "api", cli: "claude", kind: "api", fallback: "claude-api", keys: team.map((k) => k.name), host: team.some((k) => k.name.startsWith("ANTHROPIC_BASE_URL")) });
     const named = new Map<string, AccountRow>();
     for (const k of secrets) {
       const x = k.name.match(ACCOUNT_KEY);
       if (!x) continue;
       const r = named.get(x[1]) ?? { pref: x[1].toLowerCase(), cli: "claude" as const, kind: "api" as const, fallback: x[1].toLowerCase(), keys: [], prefix: `CLAUDE_ACCOUNT_${x[1]}_` };
-      if (x[2] === "TOKEN") r.kind = "oauth";
+      if (x[2] === "TOKEN" && !x[3]) r.kind = "oauth";
       if (x[2] === "BASE_URL") r.host = true;
       r.keys.push(k.name);
       named.set(x[1], r);
     }
     rows.push(...[...named.values()].sort((a, b) => a.pref.localeCompare(b.pref)));
     rows.push({ pref: "codex.default", cli: "codex", kind: "login", fallback: "codex", keys: [] });
-    // the order machines use them in: Claude before Codex (the CLI preference), then within each CLI
+    rows.push({ pref: "agy.default", cli: "agy", kind: "login", fallback: "antigravity", keys: [] });
+    // the order machines use them in: Claude, Codex, then Antigravity (the CLI preference), then within each CLI
     // src/accounts.ts byPriority: priority, then subscriptions before API keys
-    const codex = (r: AccountRow) => (r.cli === "codex" ? 1 : 0), api = (r: AccountRow) => (r.kind === "api" ? 1 : 0);
+    const codex = (r: AccountRow) => ({ claude: 0, codex: 1, agy: 2 })[r.cli], api = (r: AccountRow) => (r.kind === "api" ? 1 : 0);
     return rows.map((r, i) => ({ r, i })).sort((x, y) => codex(x.r) - codex(y.r) || prioOf(y.r) - prioOf(x.r) || api(x.r) - api(y.r) || x.i - y.i).map((x) => x.r);
   };
   const shown = (r: AccountRow) => pref(r.pref).label || r.fallback;
+  /** The credential (token or API key, not the host) an account uses: the plain name, else the lowest numbered one. */
+  const keyOf = (r: AccountRow) => r.keys.filter((k) => !/BASE_URL/.test(k)).sort((a, b) => a.length - b.length || a.localeCompare(b))[0];
+  /** Every Claude account's key, read once per change of the stored list, so each row can show its first and last
+   *  characters and two accounts can be told apart without opening them. */
+  const peek = signal<Record<string, string>>({});
+  let peeked = "";
+  effect(() => {
+    const names = list().map(keyOf).filter((k): k is string => !!k);
+    const stamp = names.map((n) => `${n}@${(st.secrets() ?? []).find((k) => k.name === n)?.updated ?? ""}`).join(",");
+    if (stamp === peeked) return;
+    peeked = stamp;
+    // an empty answer (offline, a failed read) is tried again on the next change instead of being kept
+    void st.revealSecrets(names).then((v) => { if (peeked !== stamp) return; peek.set(v); if (names.length && !Object.keys(v).length) peeked = ""; });
+  });
+  const peekOf = (r: AccountRow) => { const k = keyOf(r), v = k ? peek()[k] : undefined; return v ? maskSecret(v) : ""; };
   const kindText = (r: AccountRow) => r.cli === "codex" ? L("Codex · each machine's own login", "Codex · 各机器自己的登录")
-    : r.kind === "oauth" ? L("Claude · subscription token", "Claude · 订阅令牌") : r.host ? "Claude · API Key + Host" : "Claude · API Key";
+    : r.cli === "agy" ? L("Antigravity · each machine's own sign-in", "Antigravity · 各机器自己的登录")
+    : r.kind === "oauth" ? L("Claude · subscription token", "Claude · 订阅令牌") : apiKindText(r);
+  /** "Claude · API Key · Host" for an API account with its own host. */
+  const apiKindText = (r: AccountRow) => ["Claude", "API Key", ...(r.host ? ["Host"] : [])].join(" · ");
+
+  /** What the machines report about an account: in use where, cooling down until when, or needing a sign-in. */
+  const statusOf = (r: AccountRow): { label: string; variant: "neutral" | "info" | "warn" | "danger"; testID: string }[] => {
+    if (!on(r)) return [{ label: L("Paused", "已暂停"), variant: "neutral", testID: "paused" }];
+    const xs = st.hostAccounts().filter((a) => a.cli === r.cli && (a.cli === "claude" ? a.name : `${a.cli}.${a.name}`) === r.pref);
+    const where = (hs: string[]) => (hs.length === 1 ? hs[0] : L(`${hs.length} machines`, `${hs.length} 台`));
+    const hostsOf = (f: (a: (typeof xs)[number]) => boolean) => [...new Set(xs.filter(f).map((a) => a.host))];
+    const out: { label: string; variant: "neutral" | "info" | "warn" | "danger"; testID: string }[] = [];
+    const login = hostsOf((a) => a.state === "login");
+    if (login.length) out.push({ label: L(`Sign-in needed · ${where(login)}`, `需要登录 · ${where(login)}`), variant: "danger", testID: "login" });
+    // Each machine keeps its own cooldown and reports it in a heartbeat that can lag: drop ones already over, and
+    // name the machines when only some are cooling, so "In use · 2 machines" beside it is not a contradiction (T-14132).
+    const cool = xs.filter((a) => a.state === "cooldown" && !(a.until && Date.parse(a.until) <= Date.now()));
+    if (cool.length) {
+      const until = cool.map((a) => a.until ?? "").filter(Boolean).sort()[0];
+      const coolHosts = [...new Set(cool.map((a) => a.host))];
+      const which = coolHosts.length < new Set(xs.map((a) => a.host)).size ? ` · ${where(coolHosts)}` : "";
+      out.push({ label: until ? L(`Cooling down${which} until ${dateTimeOf(until)}`, `冷却中${which} 至 ${dateTimeOf(until)}`) : L(`Cooling down${which}`, `冷却中${which}`), variant: "warn", testID: "cooldown" });
+    }
+    const using = hostsOf((a) => !!a.active);
+    if (using.length) out.unshift({ label: L(`In use · ${where(using)}`, `使用中 · ${where(using)}`), variant: "info", testID: "active" });
+    if (!out.length && xs.length) out.push({ label: L("Available", "可用"), variant: "neutral", testID: "ok" });
+    return out;
+  };
 
   const open = signal(false);
   /** The row being edited (its pref key), "" while adding a new account. */
   const editing = signal("");
   const name = signal(""), kind = signal<"oauth" | "api">("oauth"), token = signal(""), key = signal(""), base = signal(""), note = signal("");
-  const label = signal(""), prio = signal("");
+  const label = signal(""), prio = signal(""), enabledDraft = signal(true);
+  /** The edited account's stored credentials (secret name → value), read when the editor opens; null while loading. */
+  const values = signal<Record<string, string> | null>(null);
+  /** Credentials switched to a text field (secret name → new text); the others show as labels. */
+  const drafts = signal<Record<string, string>>({});
+  /** Set while a host is being added to an API account that has none. */
+  const addingHost = signal(false);
   const cur = () => list().find((r) => r.pref === editing());
   const prioOk = () => !prio().trim() || /^-?\d{1,2}$/.test(prio().trim());
   const clean = () => name().trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "");
   const ok = () => prioOk() && (editing() ? true : !!clean() && (kind() === "oauth" ? !!token().trim() : !!key().trim()));
-  const reset = () => { editing.set(""); name.set(""); kind.set("oauth"); token.set(""); key.set(""); base.set(""); note.set(""); label.set(""); prio.set(""); };
+  const reset = () => {
+    editing.set(""); name.set(""); kind.set("oauth"); token.set(""); key.set(""); base.set(""); note.set(""); label.set(""); prio.set("");
+    enabledDraft.set(true); values.set(null); drafts.set({}); addingHost.set(false);
+  };
   const edit = (r: AccountRow) => {
     reset();
     editing.set(r.pref);
     // show what is in effect now, not just placeholders
     label.set(pref(r.pref).label || r.fallback);
     prio.set(String(Number(pref(r.pref).priority) || 0));
+    enabledDraft.set(on(r));
+    if (r.keys.length) void st.revealSecrets(r.keys).then((v) => { if (editing() === r.pref) values.set(v); });
+    else values.set({});
     open.set(true);
   };
-  const savePref = (k: string) => {
+  const savePref = (k: string, enabled?: boolean) => {
     const p = prio().trim();
     const l = label().trim(), fb = cur()?.fallback;
-    return st.save({ claude_accounts: { [k]: { label: l === fb ? "" : l, priority: p ? Number(p) : null } } });
+    return st.save({ claude_accounts: { [k]: { label: l === fb ? "" : l, priority: p ? Number(p) : null, ...(enabled === undefined ? {} : { enabled }) } } });
   };
   /** Secret names of a Claude row's credentials. */
   const names = (r: AccountRow) => r.prefix ? { token: r.prefix + "TOKEN", key: r.prefix + "API_KEY", base: r.prefix + "BASE_URL" }
     : { token: "CLAUDE_CODE_OAUTH_TOKEN", key: "ANTHROPIC_API_KEY", base: "ANTHROPIC_BASE_URL" };
-  /** "Saved on <date>" for a stored credential: its value never comes back to the app, so say it is there. */
-  const stored = (n: string) => {
-    const at = (st.secrets() ?? []).find((k) => k.name === n)?.updated?.slice(0, 10);
-    return at ? L(`Saved ${at} · type to replace`, `已配置（${at} 保存）· 输入新值可替换`) : L("Saved · type to replace", "已配置 · 输入新值可替换");
-  };
-  const storedHint = () => L("Stored encrypted and never shown again; leave empty to keep it.", "已加密保存，出于安全不再显示；留空则保持不变。");
+  const savedAt = (n: string) => (st.secrets() ?? []).find((k) => k.name === n)?.updated?.slice(0, 10);
   const submit = async () => {
     const r = cur();
     if (r) {
-      // a credential field left empty keeps the stored one
+      // only credentials opened for editing and actually changed are written; an emptied field keeps the stored value
       const n = names(r);
       let done = true;
-      if (r.kind === "oauth" && token().trim()) done = await st.putSecret(n.token, token().trim());
-      if (r.kind === "api" && key().trim()) done = await st.putSecret(n.key, key().trim());
-      if (r.kind === "api" && done && base().trim()) done = await st.putSecret(n.base, base().trim());
-      if (done) { open.set(false); await savePref(r.pref); }
+      // a value shown from an old numbered name (NAME_2) is saved under the plain name
+      for (const [secret, v] of Object.entries(drafts())) {
+        const t = v.trim(), to = unnumbered(secret);
+        if (done && t && (t !== values()?.[secret] || to !== secret)) { done = await st.putSecret(to, t); if (done) values.update((v) => ({ ...v, [to]: t })); }
+      }
+      if (r.kind === "api" && done && base().trim()) { done = await st.putSecret(n.base, base().trim()); if (done) values.update((v) => ({ ...v, [n.base]: base().trim() })); }
+      if (r.kind === "api" && done) done = (await tidy(n.key)) && (await tidy(n.base));
+      if (done) { open.set(false); await savePref(r.pref, enabledDraft() === on(r) ? undefined : enabledDraft()); }
       return;
     }
     const n = clean();
@@ -4550,7 +4603,36 @@ function AccountRows(props: { settings: Settings }) {
     const p = `CLAUDE_ACCOUNT_${n}_`;
     const done = kind() === "oauth" ? await st.putSecret(p + "TOKEN", token().trim())
       : (await st.putSecret(p + "API_KEY", key().trim())) && (!base().trim() || (await st.putSecret(p + "BASE_URL", base().trim())));
-    if (done) { if (label().trim() || prio().trim()) await savePref(n.toLowerCase()); open.set(false); reset(); }
+    // a new account starts switched on, even when a deleted one of the same name had been switched off
+    if (done) { await st.save({ claude_accounts: { [n.toLowerCase()]: { enabled: true } } }); if (label().trim() || prio().trim()) await savePref(n.toLowerCase()); open.set(false); reset(); }
+  };
+  /** Leave one stored value under the plain name and delete the numbered extras Noop 1.2.11 could add: the one in use
+   *  (the plain name, else the lowest number) stays, the others go. Without the revealed value nothing is moved. */
+  const tidy = async (plain: string) => {
+    const stored = numberedNames(st.secrets() ?? [], plain), extra = stored.filter((x) => x.name !== plain);
+    if (!extra.length) return true;
+    if (!stored.some((x) => x.name === plain) && !values()?.[plain]) {
+      const v = values()?.[extra[0].name];
+      if (!v || !(await st.putSecret(plain, v))) return !v;
+      values.update((m) => ({ ...m, [plain]: v }));
+    }
+    for (const x of extra) if (!(await st.putSecret(x.name, null))) return false;
+    return true;
+  };
+  /** The stored secret name of the edited account's key (or host): the plain name, else an old numbered one. */
+  const storedOf = (which: "key" | "base") => { const r = cur(); return r ? numberedNames(st.secrets() ?? [], names(r)[which])[0]?.name : undefined; };
+  const removeHost = async () => {
+    const r = cur();
+    if (!r) return;
+    const res = await AlertDialog.show({
+      title: L("Delete Host?", "删除 Host？"),
+      description: L("Machines call the official Anthropic API with this key within a minute.", "各机器一分钟内改用这个 Key 直连 Anthropic 官方 API。"),
+      actions: [{ id: "cancel", label: L("Cancel", "取消"), role: "cancel" }, { id: "delete", label: L("Delete", "删除"), role: "destructive" }],
+    });
+    if (res.action !== "delete") return;
+    const hosts = numberedNames(st.secrets() ?? [], names(r).base);
+    drafts.update((d) => Object.fromEntries(Object.entries(d).filter(([k]) => !hosts.some((h) => h.name === k))));
+    for (const h of hosts) if (!(await st.putSecret(h.name, null))) return;
   };
   const remove = async (r: AccountRow) => {
     const res = await AlertDialog.show({
@@ -4560,14 +4642,30 @@ function AccountRows(props: { settings: Settings }) {
     });
     if (res.action === "delete") { open.set(false); for (const k of r.keys) await st.putSecret(k, null); }
   };
+  /** One stored credential in the editor: a label (keys masked) until Edit turns it into a field holding the old value. */
+  const credential = (secret: string, title: string, masked: boolean, del?: () => void) => (
+    <CredentialRow title={title} masked={masked} value={values() ? values()![secret] ?? null : undefined} at={savedAt(secret)}
+      draft={drafts()[secret]} onDraft={(v) => drafts.update((d) => ({ ...d, [secret]: v }))} onDelete={del} testID={`account-cred-${secret.toLowerCase()}`} />
+  );
+  const heading = (t: string) => <Text style={{ fontSize: 13, fontWeight: "600", color: colors.text }}>{t}</Text>;
   return (
     <>
       <Each of={list()} key={(r) => r.pref}>
         {(r) => (
-          <SettingsItem testID={`account-${r().pref}`} onPress={() => edit(r())} style={{ flexDirection: "row", alignItems: "center" }}>
+          <SettingsItem testID={`account-${r().pref}`} onPress={() => edit(r())} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
             <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-              <Text style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{shown(r())}</Text>
-              <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>{[kindText(r()), L(`priority ${prioOf(r())}`, `优先级 ${prioOf(r())}`)].join(" · ")}</Text>
+              <Text style={{ fontSize: 14.5, color: on(r()) ? colors.text : colors.muted, numberOfLines: 1 }}>{shown(r())}</Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
+                <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 1, flexShrink: 1 }}>{[kindText(r()), L(`priority ${prioOf(r())}`, `优先级 ${prioOf(r())}`)].join(" · ")}</Text>
+                <If when={peekOf(r())}>
+                  <Text testID={`account-peek-${r().pref}`} style={{ fontFamily: MONO, fontSize: 12, color: colors.faint, numberOfLines: 1, flexShrink: 0, userSelect: "none" }}>{peekOf(r())}</Text>
+                </If>
+              </View>
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
+              <Each of={statusOf(r())} key={(b) => b.testID}>
+                {(b) => <View testID={`account-status-${r().pref}-${b().testID}`}><Badge label={b().label} variant={b().variant} /></View>}
+              </Each>
             </View>
             <Icon name="chevron" size={14} tint={colors.faint} />
           </SettingsItem>
@@ -4576,10 +4674,11 @@ function AccountRows(props: { settings: Settings }) {
       <SetRow label={L("Add account", "添加账号")} tone="accent" leading={<Icon name="plus" size={16} tint={colors.info} />} onPress={() => { reset(); open.set(true); }} testID="account-new" />
       <FormDialog
         testID="account-editor"
+        scroll
         open={open()}
         onClose={() => open.set(false)}
         title={editing() ? L("Edit account", "编辑账号") : L("Add account", "添加账号")}
-        subtitle={cur() ? kindText(cur()!) : L("Every machine can use it; pick it on a machine's page. Keys are never shown again.", "所有机器都能使用，在机器详情页选择。保存后密钥不再显示。")}
+        subtitle={cur() ? kindText(cur()!) : L("Every machine can use it; pick it on a machine's page.", "所有机器都能使用，在机器详情页选择。")}
         footer={
           <>
             <If when={cur()?.keys.length}>
@@ -4596,28 +4695,103 @@ function AccountRows(props: { settings: Settings }) {
         <Field label={L("Name", "名称")} value={name()} onChange={(v) => { name.set(v); note.set(""); }} placeholder="work" testID="account-name" autoFocus />
         <Segmented value={kind()} onChange={(v) => kind.set(v)} fill
           options={[{ value: "oauth", label: L("Claude subscription", "Claude 订阅") }, { value: "api", label: "Claude API Key" }] as const} />
+        <If when={kind() === "oauth"}>
+          <Field label={L("Token", "令牌")} value={token()} onChange={token.set} testID="account-token"
+            hint={L("Run `claude setup-token` and paste what it prints", "运行 `claude setup-token`，粘贴输出的令牌")} />
+        </If>
+        <If when={kind() === "api"}>
+          <Field label="API Key" value={key()} onChange={key.set} testID="account-key"
+            hint={L("For another key, add another account.", "另一个 Key 请另建一个账号。")} />
+          <Field label="Host" value={base()} onChange={base.set} placeholder="https://api.anthropic.com" testID="account-base"
+            hint={L("Optional, for a gateway or proxy", "可选，用于网关或代理")} />
+        </If>
         </>
         }>
-          <Field label={L("Display name", "显示名称")} value={label()} onChange={label.set} placeholder={cur()?.fallback ?? ""} testID="account-label" autoFocus maxLength={40} />
-        </If>
-        <If when={(editing() ? cur()?.kind : kind()) === "oauth"}>
-          <Field label={L("Token", "令牌")} value={token()} onChange={token.set} masked testID="account-token"
-            placeholder={cur() ? stored(names(cur()!).token) : undefined}
-            hint={editing() ? storedHint() : L("Run `claude setup-token` and paste what it prints", "运行 `claude setup-token`，粘贴输出的令牌")} />
-        </If>
-        <If when={(editing() ? cur()?.kind : kind()) === "api"}>
-          <Field label="API Key" value={key()} onChange={key.set} masked testID="account-key"
-            placeholder={cur() ? stored(names(cur()!).key) : undefined} hint={editing() ? storedHint() : undefined} />
-          <Field label="Host" value={base()} onChange={base.set} placeholder="https://api.anthropic.com" testID="account-base" hint={L("Optional, for a gateway or proxy", "可选，用于网关或代理")} />
-        </If>
-        <If when={cur()?.cli === "codex"}>
-          <Text style={{ fontSize: 13, color: colors.faint }}>{L("Codex signs in on each machine with `codex login`; nothing to paste here.", "Codex 在各机器上用 `codex login` 登录，这里不需要填写令牌。")}</Text>
+          <Field label={L("Display name", "显示名称")} value={label()} onChange={label.set} placeholder={cur()?.fallback ?? ""} testID="account-label" maxLength={40} />
+          <If when={cur()?.kind === "oauth" && cur()?.cli === "claude"}>
+            <View style={{ gap: 6 }}>
+              {heading(L("Token", "令牌"))}
+              {credential(names(cur()!).token, L("Token", "令牌"), true)}
+            </View>
+          </If>
+          <If when={cur()?.kind === "api"}>
+            <View testID="account-keys" style={{ gap: 6 }}>
+              {heading("API Key")}
+              {credential(storedOf("key") ?? names(cur()!).key, "API Key", true)}
+            </View>
+            <View testID="account-hosts" style={{ gap: 6 }}>
+              {heading("Host")}
+              <If when={storedOf("base")}>
+                {credential(storedOf("base")!, "Host", false, () => void removeHost())}
+              </If>
+              <If when={!storedOf("base") && !addingHost()}>
+                <Text style={{ fontSize: 13, color: colors.faint }}>{L("None: the official Anthropic API", "未设置：使用 Anthropic 官方 API")}</Text>
+                <Button size="sm" variant="ghost" label={L("Set Host", "设置 Host")} onPress={() => addingHost.set(true)} testID="account-add-base" />
+              </If>
+              <If when={!storedOf("base") && addingHost()}>
+                <Field label="Host" value={base()} onChange={base.set} placeholder="https://api.anthropic.com" testID="account-base" autoFocus
+                  hint={L("For a gateway or proxy", "用于网关或代理")} />
+              </If>
+            </View>
+          </If>
+          <If when={cur()?.cli === "codex"}>
+            <Text style={{ fontSize: 13, color: colors.faint }}>{L("Codex signs in on each machine with `codex login`; nothing to paste here.", "Codex 在各机器上用 `codex login` 登录，这里不需要填写令牌。")}</Text>
+          </If>
+          <If when={cur()?.cli === "agy"}>
+            <Text style={{ fontSize: 13, color: colors.faint }}>{L("Antigravity signs in on each machine: run `agy` there once. A machine with several signed-in accounts lists them under [[accounts]] (cli = \"agy\") and picks one on its page; nothing to paste here.", "Antigravity 在各机器上登录：在那台机器上运行一次 `agy`。同一台机器登录了多个账号时，在 [[accounts]] 里按名称列出（cli = \"agy\"），再在机器详情页选择；这里不需要填写令牌。")}</Text>
+          </If>
         </If>
         <Field label={L("Priority", "优先级")} value={prio()} onChange={(v) => { prio.set(v); note.set(""); }} placeholder="0" keyboardType="number-pad" maxLength={3} testID="account-priority"
           hint={prioOk() ? L("Higher is used first while it has quota (-99 to 99). Equal: subscriptions before API keys.", "数字大的先用，额度用完才换下一个，恢复后立即切回（-99 到 99）。相同时订阅先于 API Key。") : L("Enter a whole number from -99 to 99", "请输入 -99 到 99 的整数")} />
+        <If when={editing()}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <Text style={{ fontSize: 13.5, color: colors.text }}>{L("Use this account", "使用这个账号")}</Text>
+              <Text style={{ fontSize: 12.5, color: colors.faint }}>{L("Off pauses it on every machine until switched back on.", "关闭后所有机器暂停使用，直到重新打开。")}</Text>
+            </View>
+            <Switch testID="account-enabled" label={L("Use this account", "使用这个账号")} checked={enabledDraft()} onChange={enabledDraft.set} />
+          </View>
+        </If>
         <If when={note()}><Text style={{ fontSize: 13, color: colors.danger }}>{note()}</Text></If>
       </FormDialog>
     </>
+  );
+}
+
+/** A stored key with only its middle hidden, "sk-ant-api03-AbCd••••wxyz": the shared prefix (sk-ant-oat01-, sk-) plus
+ *  four characters, then the last four, so keys that all start alike can still be told apart. At least half stays hidden. */
+const maskSecret = (v: string) => {
+  const pre = v.match(/^sk-ant-[a-z]+\d*-|^sk-/i)?.[0].length ?? 0;
+  const head = pre + 4, tail = 4;
+  return head + tail > v.length / 2 ? "•".repeat(8) : `${v.slice(0, head)}••••${v.slice(-tail)}`;
+};
+
+/** One stored credential in the account editor. As a label it shows the value (a key masked, with a toggle to show it);
+ *  Edit turns it into a field that starts with the old value. `value` is undefined while loading, null when unreadable. */
+function CredentialRow(props: { title: string; masked: boolean; value: string | null | undefined; at?: string; draft: string | undefined;
+  onDraft: (v: string) => void; onDelete?: () => void; testID: string }) {
+  const show = signal(false);
+  const text = () => props.value === undefined ? L("Loading…", "读取中…")
+    : props.value === null ? (props.at ? L(`saved ${props.at}`, `${props.at} 保存`) : L("saved", "已保存"))
+    : props.masked && !show() ? maskSecret(props.value) : props.value;
+  return (
+    <If when={props.draft === undefined} else={
+      <Field label={props.title} value={props.draft ?? ""} onChange={props.onDraft} autoFocus testID={`${props.testID}-input`}
+        hint={L("Saved when you press Save; left empty, the stored value stays.", "点保存后生效；清空则保持原值。")} />
+    }>
+      <View testID={props.testID} style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 30 }}>
+        <Text style={{ fontSize: 13.5, color: colors.text }}>{props.title}</Text>
+        <Text testID={`${props.testID}-value`} style={{ flex: 1, minWidth: 0, fontFamily: MONO, fontSize: 12.5, color: colors.muted, numberOfLines: 1, userSelect: show() || !props.masked ? "text" : "none" }}>{text()}</Text>
+        <If when={props.masked && typeof props.value === "string"}>
+          <IconButton icon={show() ? "eye-off" : "eye"} size="sm" label={show() ? L(`Hide ${props.title}`, `隐藏 ${props.title}`) : L(`Show ${props.title}`, `显示 ${props.title}`)}
+            onPress={() => show.update((x) => !x)} testID={`${props.testID}-show`} />
+        </If>
+        <Button size="sm" variant="ghost" label={L("Edit", "编辑")} disabled={props.value === undefined} onPress={() => props.onDraft(props.value ?? "")} testID={`${props.testID}-edit`} />
+        <If when={props.onDelete}>
+          <IconButton icon="close" size="sm" label={L(`Delete ${props.title}`, `删除 ${props.title}`)} onPress={() => props.onDelete?.()} testID={`${props.testID}-delete`} />
+        </If>
+      </View>
+    </If>
   );
 }
 
@@ -4835,6 +5009,7 @@ function PairsField(props: { label: string; value: string; onChange: (v: string)
     <View style={{ gap: 6 }}>
       <FieldLabel label={props.label} />
       <Input
+        autoComplete="off"
         testID={props.testID}
         multiline
         value={props.value}
@@ -4941,7 +5116,7 @@ function SecretRows(props: { settings: Settings }) {
   const d = st.secretDraft;
   void st.loadSecrets();
   const open = (name?: string) => { d.name.set(name ?? ""); d.value.set(""); d.note.set(""); d.editing.set(name ?? ""); };
-  const list = () => (st.secrets() ?? []).filter((k) => !CLAUDE_KEYS.some((c) => c.name === k.name) && !ACCOUNT_KEY.test(k.name));
+  const list = () => (st.secrets() ?? []).filter((k) => !CLAUDE_KEYS.some((c) => c.name === k.name) && !ACCOUNT_KEY.test(k.name) && !TEAM_API_KEY.test(k.name));
   return (
     <>
       <Each of={list()} key={(k) => k.name}>
@@ -5051,7 +5226,7 @@ function VersionRows(props: { hub: Hub; onMachine?: (host: string) => void }) {
   const phone = platform.os === "ios" || platform.os === "android";
   const checkedText = () => {
     const u = appUpdate();
-    const v = u.kind === "none" ? "" : u.version;
+    const v = checked() === "shell" ? (u.kind === "link" ? u.version : shellUpdate()?.version ?? "") : u.kind === "none" ? "" : u.version;
     switch (checked()) {
       case "ready": return phone ? L(`${v} is downloaded. Reopen Noop to use it.`, `${v} 已下载，重新打开 Noop 即可使用。`) : L(`${v} is downloaded. Restart from the sidebar to use it.`, `${v} 已下载，在侧边栏点重启即可更新。`);
       case "shell": return L(`The code is up to date. A new app shell ${v} is available below.`, `代码已是最新；有新外壳 ${v}，可在下方更新。`);
@@ -5068,7 +5243,7 @@ function VersionRows(props: { hub: Hub; onMachine?: (host: string) => void }) {
         trailing={<Button label={checking() ? L("Checking…", "检查中…") : L("Check for updates", "检查更新")} size="sm" variant="secondary" loading={checking()} disabled={checking()} onPress={() => void checkNow()} testID="check-update" />}
         below={<If when={checked()}><Text testID="check-update-result" style={{ fontSize: 13, lineHeight: 18, color: checked() === "failed" ? colors.danger : colors.muted }}>{checkedText()}</Text></If>} />
       <If when={shell}>
-        <SetRow label={L("App shell", "外壳")} value={shell?.tone === "ok" ? shellText : undefined} detail={shell?.tone === "bad" ? shellText : undefined} tone={shell?.tone === "bad" ? "danger" : undefined} testID="version-shell" below={<ShellUpdate state={appUpdate()} onUpdate={() => void (promptForUpdate ? askForUpdate(false) : updates.installShell())} />} />
+        <SetRow label={L("App shell", "外壳")} value={shell?.tone === "ok" ? shellText : undefined} detail={shell?.tone === "bad" ? shellText : undefined} tone={shell?.tone === "bad" ? "danger" : undefined} testID="version-shell" below={<ShellUpdate state={shellUpdate()} onUpdate={() => void (promptForUpdate ? askForUpdate(false) : updates.installShell())} />} />
       </If>
       <Each of={hosts()} key={(h) => h.host}>
         {(h) => {
@@ -6309,21 +6484,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   const toggleReaderWide = () => { if (!reduceMotion()) LayoutAnimation.configureNext(LayoutAnimation.create(180, "easeInEaseOut")); readerWide.set(!untracked(readerWide)); };
   // Shift+Esc maximizes or restores the open reader beside the chat
   keymap.bind("shift+escape", () => { if (!touch && untracked(shownDoc)) toggleReaderWide(); }, { when: "always" });
-  const briefCount = computed(() => briefUnread(briefItems(hub.events()), reads.state()).length);
-  const toggleBrief = () => { const open = !untracked(briefOpen); if (open) reading.set(null); briefOpen.set(open); };
-  effect(() => { if (reading()) untracked(() => briefOpen.set(false)); });
-  const BriefButton = () => (
-    <View style={{ position: "relative" }}>
-      <IconButton icon="briefing" size={macHead() ? "sm" : undefined} label={briefCount() ? L(`Briefing, ${briefCount()} unread`, `重点，未读 ${briefCount()} 条`) : L("Briefing", "重点")} selected={briefOpen()} onPress={toggleBrief} testID="briefing-open" />
-      <If when={briefCount()}>
-        <View testID="briefing-count" style={{ position: "absolute", top: 1, right: 0, minWidth: 16, height: 16, paddingHorizontal: 4, borderRadius: 8, backgroundColor: colors.info, alignItems: "center", justifyContent: "center", pointerEvents: "none" }}>
-          <Text style={{ fontSize: 10, fontWeight: "600", color: "#fff", fontVariant: ["tabular-nums"] }}>{briefCount() > 99 ? "99+" : String(briefCount())}</Text>
-        </View>
-      </If>
-    </View>
-  );
   const readerPane = () => {
-    if (briefOpen()) return <BriefingPane hub={hub} reads={reads} onClose={() => briefOpen.set(false)} />;
     const d = shownDoc();
     if (!d) return null;
     return <DocPane doc={d} wide={!touch} expanded={readerWide()} onExpand={toggleReaderWide} onClose={() => reading.set(null)}
@@ -7361,8 +7522,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                       open={viewing() != null}
                       animation="fade"
                       onOpenChange={({ open }) => !open && viewing.set(null)}
-                      backdropClass="bg-scrim"
-                      style={{ flex: 1, padding: 24, pointerEvents: "box-none" }}
+                      {...viewerDialog()}
                     >
                       <If when={viewing() != null}>
                         <ImagePager urls={imageAttachments().map((a) => a.preview)} start={viewingIndex} onClose={() => viewing.set(null)} />
@@ -7374,6 +7534,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                   {(note) => <Text testID="attach-note" style={{ fontSize: 13, color: colors.danger }}>{note()}</Text>}
                 </If>
                 <Input
+                  autoComplete="off"
                   testID="composer"
                   ref={(r) => (composer = r)}
                   multiline
@@ -7558,7 +7719,6 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
         </If>
       </View>
       <If when={actsOf(p.route)}>{(a) => <TaskActButtons acts={a()} />}</If>
-      <If when={p.route === CHANNEL && !scope()}><BriefButton /></If>
       <If when={p.route === CHANNEL && !shownDoc() && latestDoc()}>
         <IconButton icon="document" size={macHead() ? "sm" : undefined} label={L("Open latest report", "打开最新报告")} onPress={() => { const d = latestDoc(); reading.set(d && { src: d.src, name: d.name, at: readerAt() }); }} testID="doc-reopen" />
       </If>
@@ -7640,7 +7800,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
               // phones: a folded page's compact title replaces the system title until its head is back in sight
               systemHeader && folded(route) ? <FoldedTitle folded={folded(route)!} stacked /> : undefined
             }
-            headerRight={systemHeader && route === CHANNEL ? <View style={{ flexDirection: "row", alignItems: "center" }}><If when={!scope()}><BriefButton /></If><IconButton icon="sliders" label={L("Settings", "设置")} onPress={openTeam} testID="settings-top" /></View>
+            headerRight={systemHeader && route === CHANNEL ? <View style={{ flexDirection: "row", alignItems: "center" }}><IconButton icon="sliders" label={L("Settings", "设置")} onPress={openTeam} testID="settings-top" /></View>
               : systemHeader && actsOf(route) ? <TaskActButtons acts={actsOf(route)!} /> : undefined}
             style={{ backgroundColor: floating() && route === CHANNEL ? "transparent" : colors.background }}
           >
@@ -7654,9 +7814,9 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       </View>
 
       <If when={!touch}>
-        <ReaderSheet open={!!shownDoc() || briefOpen()} availableWidth={chatRoom()} insetLeft={windowSize().width - chatRoom()}
+        <ReaderSheet open={!!shownDoc()} availableWidth={chatRoom()} insetLeft={windowSize().width - chatRoom()}
           width={readerWidth()} expanded={readerWide()} onResize={(width) => resizedReaderWidth.set(width)}
-          onClose={() => { reading.set(null); briefOpen.set(false); }}>
+          onClose={() => reading.set(null)}>
           {readerPane()}
         </ReaderSheet>
       </If>
@@ -7676,8 +7836,8 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
         </Sheet>
         <Sheet
           side="bottom"
-          open={!!shownDoc() || briefOpen()}
-          onOpenChange={({ open }) => { if (!open) { reading.set(null); briefOpen.set(false); } }}
+          open={!!shownDoc()}
+          onOpenChange={({ open }) => { if (!open) reading.set(null) }}
           closeOnSwipe
           backdropClass="bg-scrim"
           popupStyle={{
@@ -7885,7 +8045,7 @@ function Field(props: {
         masked={props.masked}
         autoFocus={props.autoFocus}
         keyboardType={props.keyboardType}
-        autoComplete={props.autoComplete}
+        autoComplete={props.autoComplete ?? "off"}
         maxLength={props.maxLength}
         autoCapitalize="none"
         autoCorrect={false}
@@ -8059,7 +8219,7 @@ function Login(props: { url: string; served: boolean; email: string; notice?: st
                       </View>
                     }
                   >
-                    <Field label={L("Server address", "服务器地址")} value={url()} onChange={(v) => url.set(v)} onSubmit={sendCode} placeholder={L("https://noop.<your-account>.workers.dev", "https://noop.<你的账号>.workers.dev")} keyboardType="url" testID="url" hint={L("Your noop address. It’s shown after install, or run noop status --brief on the host.", "你的 noop 地址：安装完成时显示，也可以在主机上运行 noop status --brief 查看")} />
+                    <Field label={L("Server address", "服务器地址")} value={url()} onChange={(v) => url.set(v)} onSubmit={sendCode} placeholder={L("https://noop.<your-account>.workers.dev", "https://noop.<你的账号>.workers.dev")} keyboardType="url" testID="url" hint={L("Your noop address. It’s shown after install, or run noop status --brief on the host.", "你的 noop 地址：安装完成时显示，也可以在主机上运行 noop status --brief 查看")} autoComplete="url" />
                   </If>
                 </>
               }

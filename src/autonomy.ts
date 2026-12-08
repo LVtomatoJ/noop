@@ -283,6 +283,19 @@ export function proposalPicks(answer: string, items: string[]) {
     : a.startsWith("none") ? [] : (a.match(/^[\d,\s，]+/)?.[0] ?? "").split(/[,，\s]+/).filter(Boolean).map(Number));
 }
 
+/** Where a task id sits now, for a pick whose file left tasks/proposed before the answer arrived: the queue
+ *  state, plus its approval tag when it has one ("rejected · superseded:T-0009"), so the card points at what
+ *  replaced it instead of reading like the owner's pick was refused. */
+const taskHome = (tid: string): string => {
+  for (const s of ["inbox", "active", "waiting", "blocked", "done", "rejected", "failed"]) {
+    const p = P("tasks", s, `${tid}.md`);
+    if (!existsSync(p)) continue;
+    const how = readDoc(p).meta.approval;
+    return how ? `${s} · ${how}` : s;
+  }
+  return "gone";
+};
+
 /** Owner's answer to a proposals batch: approve picked ones, reject the rest (rejections are a learning signal). */
 export function resolveProposals(id: string, answer: string, by: string): boolean {
   const f = P("decisions", "open", `${id}.md`);
@@ -293,16 +306,21 @@ export function resolveProposals(id: string, answer: string, by: string): boolea
   const picked = proposalPicks(answer, ids);
   if (!picked) return false;
   const note = answer.replace(/^([\d,\s，]+|all|none)\s*[:：]?/i, "").trim(); // "1,3: 2 waits" picks 1 and 3, the rest is the note
+  const vanished: string[] = [];
   ids.forEach((tid, i) => {
+    if (!tid) return;
     const p = P("tasks", "proposed", `${tid}.md`);
-    if (!tid || !existsSync(p)) return;
-    const { meta: tm, body: tb } = readDoc(p);
     const ok = picked.has(i + 1);
+    // A picked task that was approved elsewhere, superseded or finished between the menu and the answer used to
+    // disappear silently: the card closed as if the pick had run. Record where it went instead.
+    if (!existsSync(p)) { if (ok) vanished.push(`${tid}（${taskHome(tid)}）`); return; }
+    const { meta: tm, body: tb } = readDoc(p);
     writeDoc(P("tasks", ok ? "inbox" : "rejected", `${tid}.md`), { ...tm, source: ok ? `approved:${tm.source}` : tm.source, approval: ok ? id : `rejected:${id}` },
       tb + (note && ok ? `\n\n## Owner note (${id})\n${note}\n` : ""));
     unlinkSync(p);
   });
-  writeDoc(P("decisions", "closed", `${id}.md`), { ...meta, answer, answered_by: by, answered: now() }, body + `\n## Answer\n${answer}\n`);
+  const gone = vanished.length ? "\n" + L("## Picked but no longer proposed", "## 已选中，但已不在待确认") + "\n" + vanished.map((v) => `- ${v}`).join("\n") + "\n" : "";
+  writeDoc(P("decisions", "closed", `${id}.md`), { ...meta, answer, answered_by: by, answered: now() }, body + `\n## Answer\n${answer}\n` + gone);
   unlinkSync(f);
   return true;
 }

@@ -81,4 +81,6 @@ test("accounts are ordered by owner priority, then subscriptions before API keys
 test("account prefs are sanitized", () => {
   expect(accountPrefsPatch({ work: { label: "  Work  ", priority: 300 }, "Bad Name": { label: "x" }, api: { priority: null } }))
     .toEqual({ work: { label: "Work", priority: 99 }, api: { priority: 0 } });
+  // the on/off switch is a boolean or nothing, and saving only it leaves the label and priority alone
+  expect(accountPrefsPatch({ work: { enabled: false }, api: { enabled: "no" } })).toEqual({ work: { enabled: false }, api: {} });
 });

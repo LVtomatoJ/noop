@@ -848,7 +848,7 @@ describe("channel", () => {
     await app.waitFor("早就做完了");
   });
 
-  test("insights: unchecked work by machine with its oldest tasks, ignore what is finished, one verify message per group, due experiments only", async () => {
+  test("insights: unchecked work by machine, newest first, ignore what is finished, one verify message per group, due experiments only", async () => {
     const posts: { text: string }[] = [];
     const dismissed: string[][] = [];
     const app = await open("./App.tsx", {
@@ -874,11 +874,12 @@ describe("channel", () => {
     });
     await app.waitFor("Channel");
     await app.press("label:Insights");
-    await app.waitFor("修复登录页");
-    expect(app.shows("4 · oldest 9 days")).toBe(true);
-    expect(app.shows("换图标")).toBe(false);
-    await app.press("id:insight-verify-macos-more");
+    // newest first, even from a main machine that still sends them oldest first
     await app.waitFor("换图标");
+    expect(app.shows("4 · oldest 9 days")).toBe(true);
+    expect(app.shows("修复登录页")).toBe(false);
+    await app.press("id:insight-verify-macos-more");
+    await app.waitFor("修复登录页");
     await app.press("id:insight-task-T-2005-ignore");
     await app.waitFor("3 · oldest 9 days");
     expect(dismissed).toEqual([["T-2005"]]);
@@ -1042,6 +1043,34 @@ describe("channel", () => {
     expect(app.shows("id:finish-task")).toBe(true);
   });
 
+  test("a task's title is renamed in place on its page", async () => {
+    const renames: unknown[] = [];
+    const task = { id: "T-0098", title: "整理设置页的布局草稿", agent: "lead", state: "nohost", needs: "os:windows", created: ts(40), updated: ts(40) };
+    const app = await open("./App.tsx", {
+      storage: STORAGE, width: 1200, height: 800, platform: "macos",
+      network: { ...hub([]), [`GET ${URL}/api/status`]: { body: { ...status, recent: [task, ...status.recent] } },
+        [`POST ${URL}/api/tasks/rename`]: (r: { body?: string | null }) => { renames.push(JSON.parse(r.body!)); return { body: { ok: true } }; } },
+    });
+    await app.waitFor("id:side-queued");
+    await app.press("label:T-0098 · Waiting for a machine");
+    await app.waitFor("id:task-title");
+    await app.press("id:rename-task");
+    await app.waitFor("id:task-title-input");
+    expect(app.value("id:task-title-input")).toBe("整理设置页的布局草稿");
+    await app.clear("id:task-title-input");
+    await app.type("id:task-title-input", "整理设置页布局");
+    await app.press("id:task-title-save");
+    await app.waitUntil(() => renames.length === 1);
+    expect(renames[0]).toEqual({ id: "T-0098", title: "整理设置页布局" });
+    await app.waitUntil(() => !app.shows("id:task-title-input"));
+    // Esc leaves the editor, not the page
+    await app.press("id:rename-task");
+    await app.waitFor("id:task-title-input");
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => !app.shows("id:task-title-input"));
+    expect(app.shows("id:task-title")).toBe(true);
+  });
+
   test("a routine run waiting on something slow stays in the list, and can be cancelled", async () => {
     const parked = { id: "T-0236", title: "macos-check · 2026-11-04 10:00", agent: "rust-maintainer", state: "parked", started: ts(40), updated: ts(40) };
     const app = await open("./App.tsx", {
@@ -1053,7 +1082,7 @@ describe("channel", () => {
     await app.waitFor("id:cancel-task");
   });
 
-  test("settings offers a shell update after OTA, and it opens NSH's update window with the release notes", async () => {
+  test("a downloaded OTA keeps its restart while settings offers the newer shell in NSH's update window", async () => {
     const calls: string[] = [];
     const prompts: unknown[] = [];
     let downloads = 0;
@@ -1078,7 +1107,8 @@ describe("channel", () => {
     expect(calls).toEqual(["package-check", "package-download", "shell-check"]);
     expect(downloads).toBe(0);
     expect(app.shows("id:shell-update-dot")).toBe(true);
-    expect(app.shows("id:app-update")).toBe(false);
+    // The OTA is not hidden behind the shell: the sidebar still restarts into it.
+    expect(app.shows("id:app-update")).toBe(true);
     await app.press("label:Update shell to 0.3.19");
     // NSH's window shows the notes, then downloads and installs; the button itself downloads nothing.
     await app.waitUntil(() => prompts.some((o) => (o as { quiet?: boolean }).quiet === false));
@@ -2741,6 +2771,172 @@ describe("commands", () => {
     expect(app.count("id:secret-row-CLAUDE_ACCOUNT_GATEWAY_API_KEY")).toBe(0);
   });
 
+  test("settings edits a Claude API account's one key and one host in place", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    const sent: any[] = [], asked: any[] = [];
+    let keys: { name: string; updated: string }[] = [
+      { name: "CLAUDE_ACCOUNT_GW_API_KEY", updated: "2026-12-01T00:00:00Z" },
+      { name: "CLAUDE_ACCOUNT_GW_BASE_URL", updated: "2026-12-01T00:00:00Z" },
+    ];
+    const vals: Record<string, string> = { CLAUDE_ACCOUNT_GW_API_KEY: "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-wxyz", CLAUDE_ACCOUNT_GW_BASE_URL: "https://a.example.com" };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
+      [`POST ${URL}/api/secrets/reveal`]: (r: { body?: string | null }) => {
+        const b = JSON.parse(r.body!); asked.push(b.names);
+        return { body: { values: Object.fromEntries((b.names as string[]).filter((n) => vals[n]).map((n) => [n, vals[n]])) } };
+      },
+      [`PUT ${URL}/api/secrets`]: (r: { body?: string | null }) => {
+        const b = JSON.parse(r.body!); sent.push(b);
+        keys = keys.filter((k) => k.name !== b.name);
+        if (b.value) { keys.push({ name: b.name, updated: "2026-12-07T00:00:00Z" }); vals[b.name] = b.value; }
+        return { body: { secrets: keys } };
+      },
+    } });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-claude");
+    await app.waitFor("text:Claude · API Key · Host · priority 0");
+    // the list row shows the key's first and last characters, only the middle hidden, so accounts can be told apart
+    await app.waitFor("id:account-peek-gw");
+    expect(app.shows("text:sk-ant-api03-AbCd••••wxyz")).toBe(true);
+    expect(asked[0]).toEqual(["CLAUDE_ACCOUNT_GW_API_KEY"]);
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/account-peek.png`);
+    await app.press("id:account-gw");
+    await app.waitFor("id:account-keys");
+    // stored values come back as labels: the host in full, the key masked until shown
+    await app.waitFor("text:https://a.example.com");
+    expect(asked.at(-1).sort()).toEqual(["CLAUDE_ACCOUNT_GW_API_KEY", "CLAUDE_ACCOUNT_GW_BASE_URL"]);
+    expect(app.count("text:sk-ant-api03-AbCd••••wxyz")).toBe(2); // the list row and the editor
+    expect(app.shows("text:sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-wxyz")).toBe(false);
+    await app.press("id:account-cred-claude_account_gw_api_key-show");
+    await app.waitFor("text:sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-wxyz");
+    // the only key cannot be deleted on its own (Delete removes the account)
+    expect(app.count("id:account-cred-claude_account_gw_api_key-delete")).toBe(0);
+    // one key and one host per account: nothing to add beside them
+    expect(app.count("id:account-add-key")).toBe(0);
+    expect(app.count("id:account-add-base")).toBe(0);
+    // Edit turns the key into a field showing the full stored value, not dots
+    await app.press("id:account-cred-claude_account_gw_api_key-edit");
+    expect(app.value("id:account-cred-claude_account_gw_api_key-input")).toBe("sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-wxyz");
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/account-key-edit.png`);
+    // Edit turns the host into a field holding its old value
+    await app.press("id:account-cred-claude_account_gw_base_url-edit");
+    expect(app.value("id:account-cred-claude_account_gw_base_url-input")).toBe("https://a.example.com");
+    await app.clear("id:account-cred-claude_account_gw_base_url-input");
+    await app.type("id:account-cred-claude_account_gw_base_url-input", "https://a2.example.com");
+    await app.press("id:account-save");
+    await app.waitUntil(() => sent.length === 1);
+    expect(sent).toEqual([{ name: "CLAUDE_ACCOUNT_GW_BASE_URL", value: "https://a2.example.com" }]);
+    await app.waitUntil(() => app.count("id:account-editor") === 0);
+    // an untouched editor writes no credential
+    await app.press("id:account-gw");
+    await app.waitFor("text:https://a2.example.com");
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/one-key-editor.png`);
+    await app.press("id:account-save");
+    await app.waitUntil(() => app.count("id:account-editor") === 0);
+    expect(sent.length).toBe(1);
+  });
+
+  test("saving an account left with numbered keys from 1.2.11 keeps one key under the plain name", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    const sent: any[] = [];
+    let keys: { name: string; updated: string }[] = [
+      { name: "CLAUDE_ACCOUNT_SE_API_KEY_2", updated: "2026-12-07T00:00:00Z" },
+      { name: "CLAUDE_ACCOUNT_SE_API_KEY_3", updated: "2026-12-07T00:00:00Z" },
+      { name: "CLAUDE_ACCOUNT_SE_BASE_URL", updated: "2026-12-07T00:00:00Z" },
+    ];
+    const vals: Record<string, string> = { CLAUDE_ACCOUNT_SE_API_KEY_2: "sk-two", CLAUDE_ACCOUNT_SE_API_KEY_3: "sk-three", CLAUDE_ACCOUNT_SE_BASE_URL: "https://gw.example.com" };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
+      [`POST ${URL}/api/secrets/reveal`]: (r: { body?: string | null }) => {
+        const b = JSON.parse(r.body!);
+        return { body: { values: Object.fromEntries((b.names as string[]).filter((n) => vals[n]).map((n) => [n, vals[n]])) } };
+      },
+      [`PUT ${URL}/api/secrets`]: (r: { body?: string | null }) => {
+        const b = JSON.parse(r.body!); sent.push(b);
+        keys = keys.filter((k) => k.name !== b.name);
+        if (b.value) { keys.push({ name: b.name, updated: "2026-12-07T00:00:00Z" }); vals[b.name] = b.value; }
+        return { body: { secrets: keys } };
+      },
+    } });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-claude");
+    await app.waitFor("text:Claude · API Key · Host · priority 0");
+    await app.press("id:account-se");
+    // the key in use (the lowest number) is the one shown
+    await app.waitFor("id:account-cred-claude_account_se_api_key_2-show");
+    expect(app.count("id:account-cred-claude_account_se_api_key_3-show")).toBe(0);
+    await app.waitFor("text:https://gw.example.com");
+    await app.press("id:account-save");
+    await app.waitUntil(() => sent.length === 3);
+    expect(sent).toEqual([
+      { name: "CLAUDE_ACCOUNT_SE_API_KEY", value: "sk-two" },
+      { name: "CLAUDE_ACCOUNT_SE_API_KEY_2", value: null },
+      { name: "CLAUDE_ACCOUNT_SE_API_KEY_3", value: null },
+    ]);
+    expect(keys.map((k) => k.name).sort()).toEqual(["CLAUDE_ACCOUNT_SE_API_KEY", "CLAUDE_ACCOUNT_SE_BASE_URL"]);
+  });
+
+  test("AI accounts show what the machines report, and a machine lists its accounts by the same names", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    const keys = [{ name: "CLAUDE_ACCOUNT_GW_API_KEY", updated: "2026-12-01T00:00:00Z" }];
+    const st = { ...status, hosts: [{ ...status.hosts[0], accounts: [
+      { cli: "claude", name: "gw", label: "Gateway", auth: "api", mode: "auto", identity: "gw.example.com", state: "cooldown", until: ts(90) },
+      { cli: "codex", name: "default", auth: "oauth", mode: "auto", state: "ok", active: true },
+    ] }] };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/status`]: { body: st },
+      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
+    } });
+    await app.press("label:Load 42% · Disk 120 GB free · 1 running");
+    await app.waitFor("id:auth-row-claude-gw");
+    // the name from Settings, then how it signs in; no "Available" badge on every idle row
+    expect(app.shows("text:Gateway")).toBe(true);
+    expect(app.shows("text:API Key · gw.example.com")).toBe(true);
+    expect(app.shows("text:Available")).toBe(false);
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-claude");
+    await app.waitFor("id:account-status-gw-cooldown");
+    await app.waitFor("id:account-status-codex.default-active");
+    expect(app.shows("text:In use · linux-box")).toBe(true);
+    // no switch on the rows: pausing lives in the editor
+    expect(app.count("id:account-enabled-gw")).toBe(0);
+  });
+
+  test("an account's cooldown names the machines cooling and drops one already over", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    const keys = [{ name: "CLAUDE_ACCOUNT_GW_API_KEY", updated: "2026-12-01T00:00:00Z" }, { name: "CLAUDE_ACCOUNT_OLD_API_KEY", updated: "2026-12-01T00:00:00Z" }];
+    const h = status.hosts[0];
+    const st = { ...status, hosts: [
+      { ...h, accounts: [
+        { cli: "claude", name: "gw", auth: "api", mode: "auto", state: "cooldown", until: ts(90) },
+        { cli: "claude", name: "old", auth: "api", mode: "auto", state: "cooldown", until: ts(30) },
+      ] },
+      { ...h, host: "mac-box", accounts: [
+        { cli: "claude", name: "gw", auth: "api", mode: "auto", state: "ok", active: true },
+        { cli: "claude", name: "old", auth: "api", mode: "auto", state: "ok" },
+      ] },
+    ] };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/status`]: { body: st },
+      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
+    } });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-claude");
+    await app.waitFor("id:account-status-gw-cooldown");
+    expect(app.shows("text:In use · mac-box")).toBe(true);
+    expect(app.shows("text:/^Cooling down · linux-box until /")).toBe(true);
+    // the heartbeat still says "cooldown" but its time is over: no badge claiming a past time
+    expect(app.count("id:account-status-old-cooldown")).toBe(0);
+  });
+
   test("settings renames a Claude account and sets its priority", async () => {
     const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
     const keys = [{ name: "CLAUDE_ACCOUNT_HUACNLEE_APPLY_TOKEN", updated: "2026-12-05T00:00:00Z" }];
@@ -2753,9 +2949,11 @@ describe("commands", () => {
     await app.press("id:settings-tab-claude");
     await app.press("id:account-huacnlee_apply");
     await app.waitFor("id:account-label");
-    expect(app.value("id:account-token")).toBe(""); // the stored token is never shown; empty keeps it
-    // ...but the dialog says it is saved, so it does not look lost
-    expect(app.count("text:Stored encrypted and never shown again; leave empty to keep it.")).toBe(1);
+    // the token shows as a label (masked when its value can be read, else when it was saved), not as an empty field
+    expect(app.count("id:account-token")).toBe(0);
+    await app.waitFor("id:account-cred-claude_account_huacnlee_apply_token");
+    // the on/off switch lives in the editor, not on the list row
+    expect(app.count("id:account-enabled")).toBe(1);
     // the current name and priority are filled in, not only shown as placeholders
     expect(app.value("id:account-label")).toBe("huacnlee_apply");
     expect(app.value("id:account-priority")).toBe("0");
@@ -2779,6 +2977,26 @@ describe("commands", () => {
     await app.press("id:account-save");
     await app.waitUntil(() => puts.some((p) => p.claude_accounts?.["codex.default"]));
     expect(puts.find((p) => p.claude_accounts?.["codex.default"]).claude_accounts).toEqual({ "codex.default": { label: "", priority: -1 } });
+    // pausing an account is done in its editor and saved with it; the list row only says "Paused"
+    await app.waitUntil(() => app.count("id:account-editor") === 0);
+    expect(app.count("id:account-enabled-huacnlee_apply")).toBe(0);
+    await app.press("id:account-huacnlee_apply");
+    await app.waitFor("id:account-enabled");
+    await app.press("id:account-enabled");
+    await app.press("id:account-save");
+    await app.waitUntil(() => puts.some((p) => p.claude_accounts?.huacnlee_apply?.enabled === false));
+    expect(puts.find((p) => p.claude_accounts?.huacnlee_apply?.enabled === false).claude_accounts.huacnlee_apply.enabled).toBe(false);
+    await app.waitFor("id:account-status-huacnlee_apply-paused");
+    // Antigravity sits beside them, signed in on each machine
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/accounts.png`);
+    await app.press("id:account-agy.default");
+    await app.waitFor("text:Antigravity · each machine's own sign-in");
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/agy-editor.png`);
+    await app.clear("id:account-priority");
+    await app.type("id:account-priority", "2");
+    await app.press("id:account-save");
+    await app.waitUntil(() => puts.some((p) => p.claude_accounts?.["agy.default"]));
+    expect(puts.find((p) => p.claude_accounts?.["agy.default"]).claude_accounts).toEqual({ "agy.default": { label: "", priority: 2 } });
   });
 
   test("settings connects Slack: turn it on, paste the two tokens, and set what Noop may answer", async () => {
@@ -3148,52 +3366,3 @@ describe("decision notification", () => {
   }
 });
 
-describe("briefing", () => {
-  const briefs = [
-    { id: "b1", ts: ts(10), from: "lead@mac", kind: "notice", ref: "T-0201", brief: { tag: "asked" }, text: "Weekly plan is ready" },
-    { id: "b2", ts: ts(11), from: "hub", kind: "decision", ref: "D-0201", brief: { tag: "decide" }, text: "Merge #12?", options: ["A: merge", "B: wait"] },
-    { id: "b3", ts: ts(12), from: "reviewer@mac", kind: "notice", ref: "T-0202", brief: { tag: "flag", reason: "risk", why: "Release CI is broken", agent: "reviewer" }, text: "Release CI fails on every tag" },
-  ];
-  test("unread briefs are counted on the header button", async () => {
-    // marked unread by hand, so the chat showing them does not read them
-    const app = await open("./App.tsx", { storage: { ...STORAGE, "hub.markedUnread": JSON.stringify(["b1", "b2", "b3"]) }, width: 1200, height: 800, platform: "macos", network: hub([], briefs) });
-    await app.waitFor("id:briefing-count");
-    expect(app.shows("id:briefing-count >> text:3")).toBe(true);
-    await app.press("id:briefing-open");
-    await app.waitFor("id:briefing");
-    // reading them in the Briefing reads them in the chat too
-    await app.waitUntil(() => !app.shows("id:briefing-count"), { timeout: 5000 });
-    expect(app.shows("text:All read")).toBe(true);
-  });
-
-  test("the header shows unread briefs; the panel reads them in order and sends feedback on flags", async () => {
-    const app = await open("./App.tsx", {
-      storage: STORAGE, width: 1200, height: 800, platform: "macos",
-      network: { ...hub([], briefs), [`POST ${URL}/api/briefing/feedback`]: { body: { ok: true } } },
-    });
-    // the chat reads what it shows, and the Briefing shares that read state
-    await app.waitFor("id:briefing-open");
-    await app.press("id:briefing-open");
-    await app.waitFor("id:briefing");
-    expect(app.shows("text:Weekly plan is ready")).toBe(true);
-    expect(app.shows("text:Release CI is broken")).toBe(true);
-    expect(app.shows("text:You asked")).toBe(true);
-    expect(app.shows("text:Your call")).toBe(true);
-    await app.waitUntil(() => app.shows("text:All read"), { timeout: 5000 });
-    await app.press("id:brief-noise-b3");
-    await app.waitUntil(() => app.requests().some((r) => r.method === "POST" && r.url.endsWith("/api/briefing/feedback")));
-    const sent = app.requests().find((r) => r.url.endsWith("/api/briefing/feedback"))!;
-    expect(JSON.parse(sent.body!)).toEqual({ agent: "reviewer", useful: false });
-    expect(app.shows("id:brief-noise-b1")).toBe(false); // only an agent's own flag can be rated
-    await app.press("id:briefing-close");
-    await app.waitUntil(() => !app.shows("id:briefing"));
-  });
-
-  test("on a phone the Briefing opens as a sheet", async () => {
-    const app = await open("./App.tsx", { storage: STORAGE, width: 390, height: 844, network: hub([], briefs) });
-    await app.waitFor("id:briefing-open");
-    await app.press("id:briefing-open");
-    await app.waitFor("id:doc-sheet");
-    await app.waitFor("id:briefing");
-  });
-});

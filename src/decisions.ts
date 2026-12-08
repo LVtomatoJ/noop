@@ -76,6 +76,9 @@ export function openDecision(task: Record<string, string>, res: Result, host: st
 
 type Verdict = { verdict: "decided" | "sent_back" | "hold"; answer?: string; reason: string; cite?: string };
 
+/** Cards from the Slack watch: their answer is posted in Slack under the owner's name, so the judge never picks it. */
+export const isSlackCard = (meta: { source?: string }) => meta.source === "routine:slack-watch";
+
 export async function judge(id: string, cfg: Cfg): Promise<Verdict | null> {
   if (cfg.judge?.enabled === false) return { verdict: "hold", reason: "judge disabled" };
   const { meta, body } = readDoc(P("decisions", "open", `${id}.md`));
@@ -207,20 +210,40 @@ export function ignoreDecision(id: string, by: string): boolean {
   return true;
 }
 
-/** Owner corrected an answer they just gave: put the task back in the queue with the correction on top. */
+/** Owner corrected an answer they just gave: update the closed card and put the task back in the queue with the correction on top. */
 export function amendDecision(id: string, text: string, by: string): string | null {
   const d = P("decisions", "closed", `${id}.md`);
   if (!existsSync(d)) return null;
-  const tid = readDoc(d).meta.task;
+  const { meta: dm, body: db } = readDoc(d);
+  const tid = dm.task;
   if (!tid) return null;
   for (const dir of ["inbox", "active", "blocked", "done"]) {
     const t = P("tasks", dir, `${tid}.md`);
     if (!existsSync(t)) continue;
     const { meta, body } = readDoc(t);
-    const note = `\n\n## Owner correction to ${id} (${by}) — overrides the answer above\n${text}\nDo not act on the earlier answer where this contradicts it.\n`;
-    if (dir === "active") { writeDoc(t, meta, body + note); return tid; }
-    writeDoc(P("tasks", "inbox", `${tid}.md`), { ...meta, claimed_by: undefined, status: undefined, gate_override: undefined }, body + note);
-    if (dir !== "inbox") unlinkSync(t);
+    const note = `\n\n## Owner correction to ${id} (${by}) — overrides the answer above\n${text}\n${chosenOptions(dm.options, text)}Do not act on the earlier answer where this contradicts it.\n`;
+    if (dir === "active") writeDoc(t, meta, body + note);
+    else {
+      writeDoc(P("tasks", "inbox", `${tid}.md`), { ...meta, claimed_by: undefined, status: undefined, gate_override: undefined }, body + note);
+      if (dir !== "inbox") unlinkSync(t);
+    }
+    const nextMeta: Record<string, string | undefined> = {
+      ...dm,
+      answer: text,
+      answered_by: by,
+      answered: now(),
+      amended: "yes",
+      ignored: undefined,
+      shadow_agree: undefined,
+      overrode_recommendation: undefined,
+    };
+    if (/^owner/.test(by)) {
+      if (dm.shadow_verdict && dm.shadow_answer) nextMeta.shadow_agree = choice(dm.shadow_answer) === choice(text) ? "yes" : "no";
+      if (dm.recommendation && dm.kind !== "proposals" && choice(dm.recommendation) !== choice(text)) {
+        nextMeta.overrode_recommendation = "yes";
+      }
+    }
+    writeDoc(d, nextMeta, `${db}\n## Owner correction (${by})\n${text}\n`);
     return tid;
   }
   return null;
@@ -247,6 +270,10 @@ export async function routeDecision(id: string, cfg: Cfg, host: string) {
   if (v && v.verdict !== "hold" && isMergeCard(meta)) { // the judge's answer cannot click merge: hold for the owner
     journal(host, L(`👤 ${id} is a merge card, the judge does not answer it (the judge thinks: ${v.answer ?? v.reason})`, `👤 ${id} 是合并卡，judge 不代答（judge 认为：${v.answer ?? v.reason}）`));
     v = { verdict: "hold", reason: "merge card" };
+  }
+  if (v && v.verdict !== "hold" && isSlackCard(meta)) { // a Slack reply goes out as the owner: only the owner picks it (T-13840)
+    journal(host, L(`👤 ${id} is a Slack reply card, the judge does not answer it (the judge thinks: ${v.answer ?? v.reason})`, `👤 ${id} 是 Slack 代答卡，judge 不代答（judge 认为：${v.answer ?? v.reason}）`));
+    v = { verdict: "hold", reason: "slack reply card" };
   }
   if (v?.verdict === "decided" && v.answer) {
     closeDecision(id, v.answer, "judge", `Reason: ${v.reason} (cite: ${v.cite ?? "-"})`);

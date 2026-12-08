@@ -85,8 +85,16 @@ export function agyResult(event: any): AgyResult | undefined {
   const r = event.result;
   const status = String(r.status ?? "");
   const response = typeof r.response === "string" ? r.response : "";
-  const error = typeof r.error === "string" && r.error.trim() ? r.error.trim() : undefined;
-  return { ok: status === "SUCCESS", status, response, error };
+  const rawErr = typeof r.error === "string" ? r.error.trim() : "";
+  const ok = status === "SUCCESS" || status === "OK";
+  const error = rawErr || (!ok && status === "ERROR" ? `agy turn failed (${r.finished_reason ?? "error"})` : undefined);
+  return { ok, status, response, error };
+}
+
+/** A failed turn's reason, undefined when the turn succeeded or the event is not a result. */
+export function agyError(event: any): string | undefined {
+  const res = agyResult(event);
+  return res && !res.ok ? res.error : undefined;
 }
 
 /** Batch-extract assistant text (and terminal errors for classify) from `agy --output-format stream-json` stdout. */

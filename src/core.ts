@@ -254,7 +254,7 @@ export function detectedTags(): string[] {
  *  and the owner's tags for it; "-tag" in the owner's list removes a detected one that is wrong. */
 export function hostCaps(cfg: Cfg): string[] {
   const os = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
-  const clis = ["claude", "codex", "agy", "gh", "cargo", "bun", "node"].filter((c) => Bun.which(c)).map((c) => `cli:${c}`);
+  const clis = [...AGENT_CLIS, "gh", "cargo", "bun", "node"].filter((c) => Bun.which(c)).map((c) => `cli:${c}`);
   const owner = ownerTags(cfg, hostName(cfg));
   const hidden = owner.filter((t) => t.startsWith("-")).map((t) => t.slice(1));
   const extra = [...detectedTags(), ...(cfg.host?.caps ?? []), ...owner.filter((t) => !t.startsWith("-"))].filter((t) => !hidden.includes(t));
@@ -354,7 +354,10 @@ export function cliHintPatch(meta: Record<string, string>, per: unknown, suggest
   return { cli_hint: hint };
 }
 
-/** The agent CLIs (claude, codex, agy) installed on at least one of these hosts, read from their `cli:*` caps. */
+/** How a CLI is called in the app and in notices. */
+export const cliName = (cli: string) => (cli === "claude" ? "Claude" : cli === "codex" ? "Codex" : cli === "agy" ? "Antigravity" : cli);
+
+/** The agent CLIs installed on at least one of these hosts, read from their `cli:*` caps. */
 export function fleetClis(caps: string[][]): string[] {
   return [...AGENT_CLIS].filter((c) => caps.some((cs) => cs.includes(`cli:${c}`)));
 }
@@ -525,8 +528,11 @@ function yieldHeavy(meta: Record<string, string>, cfg: Cfg, myLoad: number, heav
 /** `weight: exclusive` is for benchmarks that must run undisturbed. It starts only on a host with 0 running tasks, and
  *  while it runs the host starts nothing else (see `exclusiveRunning`). Anti-starvation is kept simple and priority-based:
  *  when the best candidate this host could run is exclusive and the host is busy, the host starts nothing and drains;
- *  a lower-ranked exclusive task never holds the queue, it waits behind the others like any task. */
-export const isExclusive = (meta: Record<string, string>): boolean => meta.weight === "exclusive";
+ *  a lower-ranked exclusive task never holds the queue, it waits behind the others like any task.
+ *  A task that requires the `bench` capability is a measurement and is exclusive too, whatever its weight says: agents'
+ *  followups cannot set a weight, and parallel benchmark tasks on one host skewed each other's numbers (owner, T-13698). */
+export const isExclusive = (meta: Record<string, string>): boolean =>
+  meta.weight === "exclusive" || reqList(meta.requires).includes("bench");
 
 /** The exclusive task currently running on this host, if any (the tick loop starts nothing else while it runs). */
 export function exclusiveRunning(host: string, ids?: Set<string>): string | null {
@@ -537,13 +543,16 @@ export function exclusiveRunning(host: string, ids?: Set<string>): string | null
   return null;
 }
 
-export function pickTask(cfg: Cfg, myLoad = 0, heavyOk = true, running = 0): string | null {
+/** `canStart` is asked last, for a task that passes every other gate: the daemon passes "this host has a usable account
+ *  for it" (accounts.ts taskAccount), so a task no account here can run now stays in the inbox for another host instead
+ *  of being claimed and put back — each such round trip is two commits to the Durable Object. */
+export function pickTask(cfg: Cfg, myLoad = 0, heavyOk = true, running = 0, canStart: (meta: Record<string, string>) => boolean = () => true): string | null {
   const caps = hostCaps(cfg);
   const rank: Record<string, number> = { urgent: 0, high: 1, normal: 2, low: 3 };
   const cands = list(P("tasks", "inbox"), /^T-.*\.md$/)
     .map((p) => ({ p, m: readDoc(p).meta }))
     // the planner decides where a task runs first; unplanned tasks wait for it (at most plan_wait_minutes)
-    .filter(({ m }) => (m.planned || Date.now() - Date.parse(m.created ?? "") > (cfg.fleet?.plan_wait_minutes ?? 3) * 60_000) && matches(m, caps) && chooseCli(m, cfg) && !yieldToPreferred(m, caps, cfg) && !yieldToPriority(m, cfg) && !yieldHeavy(m, cfg, myLoad, heavyOk))
+    .filter(({ m }) => (m.planned || Date.now() - Date.parse(m.created ?? "") > (cfg.fleet?.plan_wait_minutes ?? 3) * 60_000) && matches(m, caps) && chooseCli(m, cfg) && !yieldToPreferred(m, caps, cfg) && !yieldToPriority(m, cfg) && !yieldHeavy(m, cfg, myLoad, heavyOk) && canStart(m))
     .sort((a, b) => (rank[a.m.priority] ?? 2) - (rank[b.m.priority] ?? 2) || a.p.localeCompare(b.p));
   const top = cands[0];
   if (!top) return null;

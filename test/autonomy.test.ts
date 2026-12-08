@@ -55,6 +55,25 @@ test("open batch with stale tasks is closed and rebuilt (no deadlock)", async ()
   expect(core.precedents()).not.toContain("P-0001");
 });
 
+test("a pick whose task left the queue before the answer is recorded on the card, not dropped silently", async () => {
+  task("proposed", "T-0001", "routine:pr-review");
+  task("proposed", "T-0002", "routine:pr-review");
+  task("proposed", "T-0003", "routine:pr-review");
+  await A.proposeBatch(cfg, "pc");
+  expect(readDoc(P("decisions", "open", "P-0001.md")).meta.items).toBe("T-0001,T-0002,T-0003");
+  // T-0001 is approved by another batch (moved to inbox); T-0003 is superseded by a newer routine copy
+  writeDoc(P("tasks", "inbox", "T-0001.md"), { id: "T-0001", title: "t T-0001", agent: "lead", source: "approved:routine:pr-review", created: ago(60) }, "body");
+  writeDoc(P("tasks", "rejected", "T-0003.md"), { id: "T-0003", title: "t T-0003", agent: "lead", source: "routine:pr-review", approval: "superseded:T-0009", created: ago(60) }, "body");
+  rmSync(P("tasks", "proposed", "T-0001.md"));
+  rmSync(P("tasks", "proposed", "T-0003.md"));
+  expect(A.resolveProposals("P-0001", "1,2,3", "owner(chat)")).toBe(true);
+  const closed = readDoc(P("decisions", "closed", "P-0001.md"));
+  expect(closed.body).toContain("T-0001（inbox）"); // where the picked task went, so the pick is not lost silently
+  expect(closed.body).toContain("T-0003（rejected · superseded:T-0009）"); // and what replaced it
+  expect(files("tasks", "inbox")).toEqual(["T-0001.md", "T-0002.md"]); // T-0002 was approved by this answer
+  expect(files("tasks", "proposed")).toEqual([]);
+});
+
 test("an unanswered batch stopped at nine never hides proposals that arrived later", async () => {
   // the owner ignores the menu: nine proposals go out and stay unanswered
   for (let i = 1; i <= 9; i++) task("proposed", `T-000${i}`, "followup:T-0000");
