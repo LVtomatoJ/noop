@@ -55,3 +55,28 @@ export function claudeDisallowed(cfg: Cfg, override = false): string[] {
   if (override) return [...ALWAYS_GATES, ...(cfg.gates?.extra ?? [])];
   return [...DEFAULT_GATES, ...(cfg.gates?.github_rest === false ? [] : GH_REST_GATES), ...(cfg.gates?.extra ?? [])];
 }
+
+const AGY_ACTION = /^(?:command|write_file|read_file|read_url|execute_url|download_url|mcp|unsandboxed)\(/;
+const escRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Translate a Claude Code gate pattern (`Bash(cmd:*)` or wildcard `Bash(git push * main)`) into an Antigravity (`agy`)
+ *  permission deny rule. Rules containing `*` or ending in `/` use `regex:` so glob/path arguments still match. */
+export function toAgyDenyRule(rule: string): string | null {
+  if (AGY_ACTION.test(rule)) return rule;
+  const m = rule.match(/^Bash\((.+?)(?::\*)?\)$/);
+  if (!m) return null;
+  // agy command rules already prefix-match tokens, so a trailing ` *` wildcard is redundant
+  const prefix = m[1].trim().replace(/ \*$/, "");
+  if (!prefix) return null;
+  if (prefix.includes("*")) {
+    const pattern = prefix.split("*").map(escRegex).join(".*");
+    return `command(regex:${pattern})`;
+  }
+  if (prefix.endsWith("/")) return `command(regex:${escRegex(prefix)}.*)`;
+  return `command(${prefix})`;
+}
+
+/** Hard-gate deny list for Antigravity CLI (`--settings` `permissions.deny`). */
+export function agyDenied(cfg: Cfg, override = false): string[] {
+  return [...new Set(claudeDisallowed(cfg, override).map(toAgyDenyRule).filter((r): r is string => !!r))];
+}

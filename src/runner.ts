@@ -3,14 +3,14 @@ import { stallCheck } from "./stall";
 import { FLAGS_PER_DAY } from "./briefing";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { codexMessage, codexTurnError } from "./codex-output";
-import { agyError, agyPrompt, agyResult } from "./agy-output";
+import { agyError, agyInitModel, agyResult, agySettingsJson, agyTextDelta, agyToolStep, agyUserMessage } from "./agy-output";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   type Cfg, HOME_DIR, L, P, ROOT, agentActivity, agentName, precedents, readAll, MEMORY_KEEP, readIf, unshim, readTail, recentJournal, signature,
   promptStdin,
 } from "./core";
-import { claudeDisallowed } from "./gates";
+import { agyDenied, claudeDisallowed } from "./gates";
 import { mergePrompt } from "./merge";
 import { channelPrompt } from "./channels";
 import { claudeMcpConfig, codexMcpLaunch, mcpServers, usableMcp, withOAuth } from "../app/mcp-servers";
@@ -195,23 +195,31 @@ export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs:
     return [...cmd, "-"];
   }
   if (cli === "agy") {
-    // Antigravity: print mode, every tool call auto-approved (as Claude's bypassPermissions), the same writable dirs
-    // as Codex. The prompt is appended by runAgent (`-p=…`, see agyPrompt). MCP servers come from agy's own config.
-    const cmd = ["agy", "--output-format", "stream-json", "--dangerously-skip-permissions"];
+    // Antigravity: official headless stream-json protocol; session-only --settings enforces Noop's hard gates
+    // (Deny > Allow under toolPermission: "always-proceed") without writing to ~/.gemini/antigravity-cli/settings.json.
+    // The prompt is sent over stdin as an NDJSON user event (no temp file, no 128 KB arg limit, no read_file truncation).
+    const cmd = ["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands"];
     for (const dir of codexWritableDirs(homedir(), [...(cfg.resources?.work_dirs ?? []), ...(cfg.resources?.workspace_dir ? [cfg.resources.workspace_dir] : [])])) cmd.push("--add-dir", dir);
     if (c.model) cmd.push("--model", c.model);
     if (c.effort) cmd.push("--effort", String(c.effort));
+    cmd.push("--settings", agySettingsJson(agyDenied(cfg, gateOverride)));
     return cmd;
   }
   throw new Error(`unknown cli ${cli}`);
 }
 
-/** The model a CLI is started with: an explicit `--model`/`-m`, else Codex's own config default. */
+/** The model a CLI is started with: an explicit `--model`/`-m`, else Codex's or Agy's own config default. */
 export function startModel(cli: string, cmd: string[], codexHome?: string): string | undefined {
   codexHome ??= process.env.CODEX_HOME ?? join(homedir(), ".codex");
   const i = cmd.findIndex((c) => c === "--model" || c === "-m");
   if (i >= 0 && cmd[i + 1]) return cmd[i + 1];
   if (cli === "codex") return readIf(join(codexHome, "config.toml"), 100000).match(/^\s*model\s*=\s*"([^"]+)"/m)?.[1];
+  if (cli === "agy") {
+    try {
+      const m = JSON.parse(readIf(join(homedir(), ".gemini", "antigravity-cli", "settings.json"), 100000))?.model;
+      if (typeof m === "string" && m) return m;
+    } catch {}
+  }
   return undefined;
 }
 
@@ -231,7 +239,7 @@ export const agentProcs = new Map<string, { kill: (sig?: number | NodeJS.Signals
 /** One line saying what a tool call does ("gh pr checks 814 -R longbridge/nsh", "读 src/cli.ts"), for "最近在做". */
 function toolStep(name: string, input: any): string {
   const i = input ?? {};
-  const v = i.description || i.command || i.file_path || i.path || i.pattern || i.url || i.query || i.prompt || "";
+  const v = i.description || i.command || i.CommandLine || i.file_path || i.path || i.Path || i.TargetFile || i.pattern || i.Pattern || i.url || i.Url || i.query || i.Query || i.prompt || i.Prompt || "";
   return `${name}${v ? ` · ${String(v).split("\n")[0].slice(0, 120)}` : ""}`;
 }
 
@@ -285,20 +293,13 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   extraEnv: Record<string, string> = {}, retryEmpty = true): Promise<string> {
   const mcp = await mcpLaunch(cli, cfg).catch(() => ({ args: [] as string[], env: {} as Record<string, string>, file: undefined }));
   const cmd = cliCommand(cli, cfg, gateOverride, [...mcp.args, ...(cli === "claude" ? claudeAuthArgs(extraEnv) : [])]);
-  // agy takes its prompt only as an argument: point it at a private copy that lives until the run ends
-  let agyFile: string | undefined;
-  if (cli === "agy" && !Array.isArray(cfg.clis?.agy?.command)) {
-    mkdirSync(join(HOME_DIR, "run"), { recursive: true, mode: 0o700 });
-    agyFile = join(HOME_DIR, "run", `agy-prompt-${crypto.randomUUID()}.md`);
-    writeFileSync(agyFile, prompt, { mode: 0o600 });
-    cmd.push("--add-dir", join(HOME_DIR, "run"), `-p=${agyPrompt(agyFile)}`);
-  }
   const timeoutMs = (cfg.clis?.timeout_minutes ?? 60) * 60_000;
   const stallMs = (cfg.clis?.stall_minutes ?? 20) * 60_000;
   const dir = cwd.replace(/^~/, homedir());
   // before the spawn: a throw after it would leave the agent running with no timeout, stall watch or drained pipes
   mkdirSync(P("logs", "runs"), { recursive: true });
-  const input = promptStdin(prompt);
+  const agyJson = cli === "agy" && cmd.includes("stream-json");
+  const input = promptStdin(agyJson ? agyUserMessage(prompt) : prompt);
   const proc = Bun.spawn(unshim(cmd), {
     cwd: existsSync(dir) ? dir : ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe",
     // Claude -p stops background subagents 10 min after the last turn; our own run limit bounds the run instead
@@ -307,14 +308,12 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   });
   input.done();
   if (mcp.file) void proc.exited.finally(() => { try { rmSync(mcp.file!, { force: true }); } catch {} });
-  if (agyFile) void proc.exited.finally(() => { try { rmSync(agyFile!, { force: true }); } catch {} });
   const tid = logFile.split("/").pop()!.match(/^([A-Z]-[\w]*?\d{4})-\d{10,}/)?.[1];
   if (tid) agentProcs.set(tid, proc);
   void proc.exited.then(() => { if (tid && agentProcs.get(tid) === proc) agentProcs.delete(tid); });
 
-  // what the agent is doing: every chunk of output is a sign of life; Claude's stream also names each step
+  // what the agent is doing: every chunk of output is a sign of life; Claude/Agy streams also name each step
   const codexJson = cli === "codex" && cmd.includes("--json");
-  const agyJson = cli === "agy" && cmd.includes("stream-json");
   const json = cmd.includes("stream-json") || codexJson;
   const act = { at: Date.now(), step: undefined as string | undefined, steps: 0, model: startModel(cli, cmd, extraEnv.CODEX_HOME) };
   const inFlight = new Map<string, string>(); // tool_use id → tool name, until its result comes back
@@ -337,11 +336,27 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
       return;
     }
     if (agyJson) {
+      const m = agyInitModel(e);
+      if (m) act.model = m;
+      const step = agyToolStep(e);
+      if (step) {
+        if (step.state === "ACTIVE") {
+          const first = !inFlight.has(step.id);
+          inFlight.set(step.id, step.isSubagent ? "Agent" : step.name);
+          act.step = toolStep(step.name, step.input);
+          if (first) act.steps++;
+        } else {
+          if (!inFlight.has(step.id) && step.state === "DONE") { act.step = toolStep(step.name, step.input); act.steps++; }
+          inFlight.delete(step.id);
+        }
+        return;
+      }
+      const delta = agyTextDelta(e);
+      if (delta !== undefined) { assistantText += delta; return; }
       const text = agyResult(e);
       if (text) resultText = resultText === undefined ? text : `${resultText}\n\n${text}`;
       const failure = agyError(e);
       if (failure && failure !== seenTurnError) { seenTurnError = failure; turnErrors += `ERROR: ${failure}\n`; }
-      if (e?.event && e.event !== "result") { act.step = String(e.event); act.steps++; }
       return;
     }
     if (e.type === "system" && e.subtype === "init" && e.model) act.model = String(e.model);
