@@ -461,11 +461,15 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
         `Claude（${host}）用「设置 → 密钥」里共享的订阅令牌被拒绝，任务暂时交给其他账户。请在「设置 → 密钥」换一个令牌（用 claude setup-token 生成），各机器会立刻改用新令牌。`), cfg, { kind: "notice" });
     }
   } else {
+    if (!st.needs_login) {
+      st.login_tried = undefined;
+      st.login_fails = undefined;
+    }
     st.needs_login = true;
     journal(host, `🔑 ${key(a)} needs login`);
   }
   save(s);
-  if (kind === "auth" && !gateway && !sharedToken && !agy) await startLogin(a, cfg);
+  if (kind === "auth" && !gateway && !sharedToken && !agy && loginRetryDue(st)) await startLogin(a, cfg);
   await alertIfAllExhausted(cfg);
 }
 
@@ -566,11 +570,16 @@ export async function startLogin(a: Account, cfg: Cfg) {
   };
   if (!pty) void Promise.all([pump(proc.stdout as ReadableStream), pump(proc.stderr as ReadableStream)]);
   proc.exited.then(async (code) => {
+    const started = pending.get(id)?.started; // this attempt's own start, kept across a mid-flight backoff reset
     pending.delete(id);
     const st = load();
     const ok = code === 0;
     const fails = nextLoginFails(st.accounts[k]?.login_fails ?? 0, ok);
-    st.accounts[k] = { ...st.accounts[k], needs_login: !ok, login_id: undefined, cooldown_until: undefined, login_fails: fails || undefined };
+    const prev = st.accounts[k] ?? {};
+    st.accounts[k] = { ...prev, needs_login: !ok, login_id: undefined, cooldown_until: undefined, login_fails: fails || undefined };
+    // A reportFailure while this login was pending resets login_tried, and startLogin's pending guard then records
+    // nothing: a failed attempt must still re-arm the backoff from when it began, or the next retry skips it.
+    if (!ok) st.accounts[k].login_tried = started ?? prev.login_tried ?? Date.now();
     save(st);
     const next = fails ? ` → next try in ${Math.round(loginBackoffMs(fails) / 60_000)}m` : "";
     journal(host, ok ? `${k} logged in (${id})` : `${k} login ${id} failed (exit ${code})${next}`);
@@ -605,8 +614,12 @@ export function loginBackoffMs(fails: number): number {
   return Math.min(30 * 60_000 * 2 ** Math.max(0, fails - 1), 12 * 3600_000);
 }
 
+function loginRetryDue(st: AState): boolean {
+  // startLogin persists the attempt before spawning, so the schedule survives daemon restarts.
+  return st.login_tried === undefined || Date.now() - st.login_tried >= loginBackoffMs(st.login_fails ?? 0);
+}
+
 /** Periodically retry logins for accounts still flagged (e.g. after an expired link). */
-const lastLoginTry = new Map<string, number>();
 export async function retryLogins(cfg: Cfg) {
   const s = load();
   for (const cli of ["claude", "codex"]) for (const a of accounts(cfg, cli)) { // agy has no headless login to retry
@@ -623,12 +636,7 @@ export async function retryLogins(cfg: Cfg) {
       journal(hostName(cfg), `${key(a)} is gateway-authenticated; cleared the stale login flag instead of sending an OAuth link`);
       continue;
     }
-    // back off: a login that exits immediately would otherwise send a new link every tick
-    // persisted login_tried keeps the backoff across daemon restarts (self-updates restart it several times a day)
-    const tried = Math.max(lastLoginTry.get(key(a)) ?? 0, st.login_tried ?? 0);
-    if (Date.now() - tried < loginBackoffMs(st.login_fails ?? 0)) continue;
-    lastLoginTry.set(key(a), Date.now());
-    await startLogin(a, cfg);
+    if (loginRetryDue(st)) await startLogin(a, cfg);
   }
 }
 
