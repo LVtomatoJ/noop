@@ -1,4 +1,3 @@
-import type { Brief } from "./briefing";
 // noop: the server's shapes and the pure logic of the timeline (no UI, no I/O), shared by App.tsx and the tests.
 import { L } from "./i18n";
 import { isWaiting } from "./badge";
@@ -18,8 +17,6 @@ export type HubEvent = {
   thread?: boolean;
   /** Said in a channel (its slug): shown there only, never in the main chat. */
   channel?: string;
-  /** In the Briefing (app/briefing.ts): why this conclusion is worth reading. */
-  brief?: Brief;
   options?: string[];
   attachments?: string[];
 };

@@ -69,7 +69,6 @@ import { attachmentName, docTitle, isDoc, isImage, recentDocs } from "./files";
 import { parseHubMarkdown } from "./markdown";
 import { messageTags, taskTagId } from "./message-tags";
 import { type Channel, channelDigest, sortChannels } from "./channels";
-import { briefItems, briefLabel, briefStart, briefUnread } from "./briefing";
 import { isRead, markRead, unreadEvents, toggleMessageRead, type MessageReadState as ReadState } from "./read";
 import { keepMainWindow, setupTray, type TrayChat } from "./tray";
 import { setupAppMenu, type MenuChat } from "./app-menu";
@@ -1095,8 +1094,6 @@ function ImagePager(props: { urls: string[]; start: () => number; /** The viewer
 /** The report open in the chat's reader pane: one at a time, shared by every file card in the timeline. */
 type DocRef = { src: string; name: string; at?: string };
 const reading = signal<DocRef | null>(null);
-/** The Briefing is open in the reader's place (desktop side panel, phone sheet). */
-const briefOpen = signal(false);
 /** The page the reader belongs to (a channel or a task); a report opened on one page never shows on another. */
 const readerAt = signal("");
 /** Report bodies already fetched, so reopening or switching back is instant. Bounded, newest kept; a failed one loads again when reopened or retried. */
@@ -1929,85 +1926,6 @@ const STEP_OF = (): Record<string, [IconName, string]> => ({
   decision: ["pause", colors.warn], retry: ["replace", colors.muted], followup: ["plus", colors.muted],
   delegated: ["layers", colors.info], judge: ["sliders", colors.muted], edit: ["document", colors.muted],
 });
-
-const BRIEF_CURSOR = (hub: Hub) => `hub.briefCursor:${hub.cfg.url}`;
-/** The Briefing: the conclusions worth reading, oldest first, opened where reading stopped. What scrolls into view is
- * read here and in the chat alike (one read state); the cursor keeps the place once everything is read. */
-function BriefingPane(props: { hub: Hub; reads: MessageReads; onClose: () => void }) {
-  const items = computed(() => briefItems(props.hub.events()));
-  const unread = computed(() => briefUnread(items(), props.reads.state()).length);
-  const rated = signal<Record<string, boolean>>({});
-  let list: { scrollToIndex: (o: { index: number; viewOffset?: number; animated?: boolean }) => void } | undefined;
-  let placed = false;
-  const place = (cursor: string | null) => {
-    if (placed || !list || !untracked(items).length) return;
-    placed = true;
-    const index = briefStart(untracked(items), untracked(props.reads.state), cursor);
-    setTimeout(() => list?.scrollToIndex({ index, viewOffset: 12, animated: false }), 0);
-  };
-  const rate = (e: HubEvent, useful: boolean) => {
-    rated.update((m) => ({ ...m, [e.id]: useful }));
-    void props.hub.api("POST", "/api/briefing/feedback", { agent: e.brief?.agent, useful }).catch(() => {});
-  };
-  return (
-    <View testID="briefing" style={{ flex: 1, backgroundColor: colors.background }}>
-      <View style={{ height: size.bar, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 16, borderBottomWidth: 0.5, borderBottomColor: colors.border }}>
-        <Icon name="briefing" size={16} tint={colors.muted} />
-        <Text style={{ fontSize: 15, fontWeight: "600", color: colors.text }}>{L("Briefing", "重点")}</Text>
-        <Text testID="briefing-unread" style={{ fontSize: 13, color: unread() ? colors.info : colors.faint }}>
-          {unread() ? L(`${unread()} unread`, `未读 ${unread()} 条`) : L("All read", "已读完")}
-        </Text>
-        <View style={{ flex: 1 }} />
-        <IconButton icon="close" label={L("Close", "关闭")} onPress={props.onClose} testID="briefing-close" />
-      </View>
-      <If when={items().length} else={<View style={{ padding: 24 }}><Text style={{ fontSize: 14, color: colors.muted }}>{L("Nothing yet. Results you ask for and cards waiting on you collect here.", "还没有内容。你问过的事的结果和待你决定的卡片会收在这里。")}</Text></View>}>
-        <List
-          testID="briefing-list"
-          style={{ flex: 1 }}
-          each={items()}
-          keyExtractor={(e) => e.id}
-          estimatedItemSize={140}
-          viewabilityConfig={{ minimumViewTime: 300 }}
-          ref={(r) => { list = r as typeof list; void Storage.getItem(BRIEF_CURSOR(props.hub)).then((c) => place(c), () => place(null)); }}
-          onViewableItemsChange={({ viewableItems }) => {
-            const seen = viewableItems.map((t) => t.item as HubEvent);
-            if (!seen.length) return;
-            props.reads.read(seen, true);
-            void Storage.setItem(BRIEF_CURSOR(props.hub), seen[seen.length - 1].id).catch(() => {});
-          }}
-          contentStyle={{ paddingVertical: 12, paddingHorizontal: 16 }}
-        >
-          {(e: () => HubEvent) => {
-            const b = () => e().brief!;
-            const read = () => isRead(e(), props.reads.state());
-            return (
-              <View testID={`brief-${e().id}`} style={{ gap: 6, paddingVertical: 12, borderBottomWidth: 0.5, borderBottomColor: colors.border }}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                  <Avatar from={e().from} small />
-                  <Text style={{ fontSize: 13, fontWeight: "600", color: colors.text }}>{displayName(e().from)}</Text>
-                  <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{clock(e().ts)}</Text>
-                  <If when={!read()}><View accessibilityLabel={L("Unread", "未读")} style={{ width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.info }} /></If>
-                  <View style={{ flex: 1 }} />
-                  <Badge size="sm" label={briefLabel(b(), L)} variant={b().tag === "decide" ? "warn" : b().tag === "flag" ? (b().reason === "milestone" ? "info" : "danger") : "accent"} />
-                </View>
-                <If when={b().tag === "flag" && b().why}><Text style={{ fontSize: 13, color: colors.muted }}>{b().why}</Text></If>
-                <View selectable><Rich text={e().text} /></View>
-                <Each of={e().attachments ?? []}>{(a) => <Media hub={props.hub} path={a()} siblings={e().attachments} />}</Each>
-                <If when={b().tag === "flag" && b().agent}>
-                  {/* the ghost buttons' padding is pulled back so their labels line up with the text */}
-                  <View style={{ flexDirection: "row", gap: 8, marginTop: 2, marginLeft: -9 }}>
-                    <Button size="sm" variant="ghost" label={L("Useful", "有用")} checked={rated()[e().id] === true} onPress={() => rate(e(), true)} testID={`brief-useful-${e().id}`} />
-                    <Button size="sm" variant="ghost" label={L("Not important", "不重要")} checked={rated()[e().id] === false} onPress={() => rate(e(), false)} testID={`brief-noise-${e().id}`} />
-                  </View>
-                </If>
-              </View>
-            );
-          }}
-        </List>
-      </If>
-    </View>
-  );
-}
 
 /** "11-02 16:34", or "16:34" today. */
 function clock(iso: string): string {
@@ -6562,21 +6480,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   const toggleReaderWide = () => { if (!reduceMotion()) LayoutAnimation.configureNext(LayoutAnimation.create(180, "easeInEaseOut")); readerWide.set(!untracked(readerWide)); };
   // Shift+Esc maximizes or restores the open reader beside the chat
   keymap.bind("shift+escape", () => { if (!touch && untracked(shownDoc)) toggleReaderWide(); }, { when: "always" });
-  const briefCount = computed(() => briefUnread(briefItems(hub.events()), reads.state()).length);
-  const toggleBrief = () => { const open = !untracked(briefOpen); if (open) reading.set(null); briefOpen.set(open); };
-  effect(() => { if (reading()) untracked(() => briefOpen.set(false)); });
-  const BriefButton = () => (
-    <View style={{ position: "relative" }}>
-      <IconButton icon="briefing" size={macHead() ? "sm" : undefined} label={briefCount() ? L(`Briefing, ${briefCount()} unread`, `重点，未读 ${briefCount()} 条`) : L("Briefing", "重点")} selected={briefOpen()} onPress={toggleBrief} testID="briefing-open" />
-      <If when={briefCount()}>
-        <View testID="briefing-count" style={{ position: "absolute", top: 1, right: 0, minWidth: 16, height: 16, paddingHorizontal: 4, borderRadius: 8, backgroundColor: colors.info, alignItems: "center", justifyContent: "center", pointerEvents: "none" }}>
-          <Text style={{ fontSize: 10, fontWeight: "600", color: "#fff", fontVariant: ["tabular-nums"] }}>{briefCount() > 99 ? "99+" : String(briefCount())}</Text>
-        </View>
-      </If>
-    </View>
-  );
   const readerPane = () => {
-    if (briefOpen()) return <BriefingPane hub={hub} reads={reads} onClose={() => briefOpen.set(false)} />;
     const d = shownDoc();
     if (!d) return null;
     return <DocPane doc={d} wide={!touch} expanded={readerWide()} onExpand={toggleReaderWide} onClose={() => reading.set(null)}
@@ -7811,7 +7715,6 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
         </If>
       </View>
       <If when={actsOf(p.route)}>{(a) => <TaskActButtons acts={a()} />}</If>
-      <If when={p.route === CHANNEL && !scope()}><BriefButton /></If>
       <If when={p.route === CHANNEL && !shownDoc() && latestDoc()}>
         <IconButton icon="document" size={macHead() ? "sm" : undefined} label={L("Open latest report", "打开最新报告")} onPress={() => { const d = latestDoc(); reading.set(d && { src: d.src, name: d.name, at: readerAt() }); }} testID="doc-reopen" />
       </If>
@@ -7893,7 +7796,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
               // phones: a folded page's compact title replaces the system title until its head is back in sight
               systemHeader && folded(route) ? <FoldedTitle folded={folded(route)!} stacked /> : undefined
             }
-            headerRight={systemHeader && route === CHANNEL ? <View style={{ flexDirection: "row", alignItems: "center" }}><If when={!scope()}><BriefButton /></If><IconButton icon="sliders" label={L("Settings", "设置")} onPress={openTeam} testID="settings-top" /></View>
+            headerRight={systemHeader && route === CHANNEL ? <View style={{ flexDirection: "row", alignItems: "center" }}><IconButton icon="sliders" label={L("Settings", "设置")} onPress={openTeam} testID="settings-top" /></View>
               : systemHeader && actsOf(route) ? <TaskActButtons acts={actsOf(route)!} /> : undefined}
             style={{ backgroundColor: floating() && route === CHANNEL ? "transparent" : colors.background }}
           >
@@ -7907,9 +7810,9 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       </View>
 
       <If when={!touch}>
-        <ReaderSheet open={!!shownDoc() || briefOpen()} availableWidth={chatRoom()} insetLeft={windowSize().width - chatRoom()}
+        <ReaderSheet open={!!shownDoc()} availableWidth={chatRoom()} insetLeft={windowSize().width - chatRoom()}
           width={readerWidth()} expanded={readerWide()} onResize={(width) => resizedReaderWidth.set(width)}
-          onClose={() => { reading.set(null); briefOpen.set(false); }}>
+          onClose={() => reading.set(null)}>
           {readerPane()}
         </ReaderSheet>
       </If>
@@ -7929,8 +7832,8 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
         </Sheet>
         <Sheet
           side="bottom"
-          open={!!shownDoc() || briefOpen()}
-          onOpenChange={({ open }) => { if (!open) { reading.set(null); briefOpen.set(false); } }}
+          open={!!shownDoc()}
+          onOpenChange={({ open }) => { if (!open) reading.set(null) }}
           closeOnSwipe
           backdropClass="bg-scrim"
           popupStyle={{
