@@ -682,9 +682,14 @@ async function ownerUpdate(c: Cfg, host: string) {
 /** What a failed run blames. No keyword matching for the task itself: when the agent could not even report a
  *  result, the medic (AI) decides whether the tooling broke. A network the model API refuses is the exception —
  *  no medic run can repair the owner's VPN, and every medic run sent to look at it dies of the same 403. */
-export function failureKind(summary: string, out: string): "network" | "tooling" | "task" {
+export function failureKind(summary: string, out: string): "network" | "gateway" | "tooling" | "task" {
   if (networkBlocked(out)) return "network";
-  return /agent returned no result block/.test(summary) ? "tooling" : "task";
+  if (!/agent returned no result block/.test(summary)) return "task";
+  // The model API or its gateway answered 5xx ("a server-side issue, usually temporary", "No available accounts"):
+  // nothing on this machine is broken, and a medic sent to look at it hits the same outage. Just retry.
+  const tail = out.slice(-4000);
+  if (/API Error: 5\d\d\b/.test(tail) && classify(tail) === null) return "gateway";
+  return "tooling";
 }
 
 /** A good report doesn't forward raw errors. Retry, call the medic for tooling problems, and only after that
@@ -704,7 +709,7 @@ async function handleFailure(meta: Record<string, string>, body: string, summary
       if (existsSync(f)) unlinkSync(f);
       writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, claimed_by: undefined, status: undefined, attempt: String(attempt + 1) },
         `${body}\n\n> Attempt ${attempt} failed: ${summary.slice(0, 300)}. Try a different approach.\n`);
-      journal(host, `↻ ${meta.id} retry ${attempt + 1} (${blocked ? "network refused by the model API" : tooling ? "tooling issue → medic" : "task failure"})`);
+      journal(host, `↻ ${meta.id} retry ${attempt + 1} (${blocked ? "network refused by the model API" : kind === "gateway" ? "model API outage" : tooling ? "tooling issue → medic" : "task failure"})`);
       await _commitPush(`[${host}] retry ${meta.id}`);
     });
     return;
