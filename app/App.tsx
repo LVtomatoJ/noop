@@ -3245,6 +3245,8 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; onRules: () => void
   }
   return (
     <Menu
+      // The trigger sits at the foot of the sidebar: the menu always opens above it.
+      side="top"
       align="start"
       // Opening the account menu (settings, theme, language) on a phone hides the keyboard first.
       onOpenChange={(open) => { if (open) Keyboard.dismiss(); }}
