@@ -2,7 +2,7 @@
 // Everything here is deterministic code — agents never decide to delete things on their own.
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import { availableParallelism, cpus, freemem, homedir, loadavg, tmpdir, totalmem } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { $ } from "bun";
 import { type Cfg, L, P, homeDir, journal } from "./core";
 
@@ -262,7 +262,8 @@ function cleanupSteps(cfg: Cfg, busyRepos: Set<string>): Step[] {
 // ------------------------------------------------------------------ agent scratch checkouts / worktrees
 // Agents put one checkout or `git worktree` per task under ~/.noop/work (formerly ~/.agent-hub/work); nothing ever removed them, so a busy
 // host collected 1000+ directories. Reap the ones whose task is closed; loose files and uncommitted edits go after
-// resources.scratch_stale_days (default 3) idle days, unpushed commits never.
+// resources.scratch_stale_days (default 3) idle days, unpushed commits never (a branch whose PR is merged or closed is
+// not unpushed: GitHub keeps it).
 
 /** Task ids a scratch dir name refers to: "t10829-prof", "gf-10648", "nsh-T-H0057" → T-10829, T-10648, T-H0057. */
 export function taskIdsInName(name: string): string[] {
@@ -325,13 +326,84 @@ export function scratchTree(dir: string, maxDepth = 6, maxEntries = 50_000): { c
   return out;
 }
 
-async function gitWork(dir: string): Promise<ScratchWork> {
-  const head = await $`git -C ${dir} log --oneline -1 HEAD --not --remotes`.quiet().nothrow();
-  if (head.exitCode !== 0 || head.stdout.toString().trim()) return "commits"; // can't tell: treat as commits, keep it
-  // only a standalone clone owns its branches; a worktree's other branches belong to the main repo
-  if (lstatSync(join(dir, ".git")).isDirectory()) {
-    const br = await $`git -C ${dir} log --oneline -1 --branches --not --remotes`.quiet().nothrow();
-    if (br.exitCode !== 0 || br.stdout.toString().trim()) return "commits";
+/** A linked worktree whose main repo is gone (its parent scratch clone was reaped, or `git worktree prune` dropped it):
+ *  git cannot read it at all, so it is plain files, not a checkout that might hold commits. */
+export function brokenWorktree(dir: string): boolean {
+  const gitFile = join(dir, ".git");
+  try {
+    if (!lstatSync(gitFile).isFile()) return false;
+    const m = readFileSync(gitFile, "utf8").match(/gitdir:\s*(.+)/);
+    return !!m && !existsSync(resolve(dir, m[1].trim()));
+  } catch { return false; }
+}
+
+/** Finished pull requests a local branch may have been pushed for, as [state, head commit]. A branch named pr-123 /
+ *  pr123 is also checked against PR #123. Only MERGED / CLOSED PRs are returned: GitHub keeps their head commits in
+ *  refs/pull/N/head even after the head branch is deleted. They never change, so they are cached on disk. */
+export type PrHeads = (dir: string, branch: string) => Promise<[string, string][]>;
+const prCachePath = () => join(homeDir(), "scratch-pr-heads.json");
+const ghPrHeads: PrHeads = async (dir, branch) => {
+  const url = (await $`git -C ${dir} remote get-url origin`.quiet().nothrow()).stdout.toString().trim();
+  if (!/github\.com[:/]/.test(url)) return []; // only GitHub has PRs to ask about
+  const key = `${url}#${branch}`;
+  let cache: Record<string, [string, string][]> = {};
+  try { cache = JSON.parse(readFileSync(prCachePath(), "utf8")); } catch {}
+  const prs: { state: string; headRefOid: string }[] = [];
+  const num = branch.match(/^pr-?(\d+)$/i)?.[1];
+  const q = async (args: string[]) => {
+    const r = await $`gh pr ${args} --json state,headRefOid`.cwd(dir).quiet().nothrow();
+    if (r.exitCode !== 0) return;
+    const j = JSON.parse(r.stdout.toString() || "[]");
+    prs.push(...(Array.isArray(j) ? j : [j]));
+  };
+  if (num) await q(["view", num]);
+  await q(["list", "--head", branch, "--state", "all", "--limit", "30"]);
+  const done = prs.filter((p) => p.state === "MERGED" || p.state === "CLOSED").map((p): [string, string] => [p.state, p.headRefOid]);
+  if (done.length) {
+    cache[key] = done;
+    try { writeFileSync(prCachePath(), JSON.stringify(cache)); } catch {}
+  }
+  return done.length ? done : cache[key] ?? [];
+};
+
+/** Whether `branch`'s tip is the head commit of a finished PR or an ancestor of one, i.e. all its commits are on
+ *  GitHub. PR state alone is not enough: commits made after the PR closed, or a same-named branch of another PR,
+ *  would be lost. A head commit missing locally proves nothing, so the branch stays unpushed. */
+async function onFinishedPr(dir: string, branch: string, prHeads: PrHeads): Promise<boolean> {
+  for (const [, oid] of await prHeads(dir, branch).catch(() => [] as [string, string][])) {
+    if (!/^[0-9a-f]{40}$/.test(oid)) continue;
+    const r = await $`git -C ${dir} merge-base --is-ancestor ${branch} ${oid}`.quiet().nothrow();
+    if (r.exitCode === 0) return true;
+  }
+  return false;
+}
+
+/** Local branches (or "HEAD" when detached) holding commits no remote has. A worktree only owns its HEAD. */
+async function unpushedBranches(dir: string): Promise<string[] | null> {
+  const ok = async (ref: string) => {
+    const r = await $`git -C ${dir} log --oneline -1 ${ref} --not --remotes`.quiet().nothrow();
+    return r.exitCode !== 0 ? null : !!r.stdout.toString().trim();
+  };
+  const cur = (await $`git -C ${dir} symbolic-ref --quiet --short HEAD`.quiet().nothrow()).stdout.toString().trim();
+  const refs = lstatSync(join(dir, ".git")).isDirectory()
+    ? (await $`git -C ${dir} for-each-ref ${"--format=%(refname:short)"} refs/heads`.quiet().nothrow()).stdout.toString().split("\n").filter(Boolean)
+    : [];
+  const out = new Set<string>();
+  for (const ref of ["HEAD", ...refs]) {
+    const has = await ok(ref);
+    if (has === null) return null;
+    if (has) out.add(ref === "HEAD" ? cur || "HEAD" : ref);
+  }
+  return [...out];
+}
+
+export async function gitWork(dir: string, prHeads: PrHeads = ghPrHeads): Promise<ScratchWork> {
+  if (brokenWorktree(dir)) return "files";
+  const branches = await unpushedBranches(dir);
+  if (branches === null) return "commits"; // can't tell: treat as commits, keep it
+  // Squash-merged PRs leave their commits on no remote once the head branch is deleted; they are not lost work.
+  for (const b of branches) {
+    if (b === "HEAD" || !(await onFinishedPr(dir, b, prHeads))) return "commits";
   }
   const st = await $`git -C ${dir} status --porcelain --untracked-files=normal`.quiet().nothrow();
   if (st.exitCode !== 0) return "commits"; // can't tell: keep it
@@ -393,8 +465,15 @@ export async function reapScratch(cfg: Cfg, busyRepos: Set<string>, force = fals
   for (const root of scratchRoots(cfg)) for (const name of readdirSync(root)) {
     const dir = join(root, name);
     try {
-      // symlinks and loose files are not checkouts; a file here exists nowhere else
-      if (name.startsWith(".") || !lstatSync(dir).isDirectory()) continue;
+      // symlinks are left alone
+      if (name.startsWith(".")) continue;
+      const st = lstatSync(dir);
+      if (!st.isDirectory()) {
+        // loose logs/screenshots/patches agents dropped at the root: kept forever, 760 files (2 GB) on one host
+        if (st.isFile() && ageDays(dir) >= (r.scratch_stale_days ?? 3)) { res.bytes += st.size; rmSync(dir, { force: true }); res.removed++; }
+        else res.kept++;
+        continue;
+      }
       const v = await judgeScratch(dir, { open, busy: busyRepos, idleDays: scratchIdleDays(dir),
         minIdleDays: r.scratch_idle_days ?? 7, closedIdleDays: r.scratch_closed_task_days ?? 1, staleDays: r.scratch_stale_days ?? 3 });
       if (v !== "remove") { res.kept++; continue; }

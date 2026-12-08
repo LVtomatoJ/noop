@@ -153,7 +153,7 @@ test("judgeScratch keeps open-task, busy, recent and unpushed dirs and removes t
   expect(await judgeScratch("/w/scratch", { ...base, idleDays: 90, hasWork: files })).toBe("keep-work");
 });
 
-test("reapScratch keeps fresh plain dirs and loose files, and never drops unpushed commits", async () => {
+test("reapScratch keeps fresh plain dirs and loose files, drops stale ones, and never drops unpushed commits", async () => {
   const { reapScratch } = require("../src/resources");
   const { execSync } = require("node:child_process");
   const root = mkdtempSync(join(tmpdir(), "noop-scratch-"));
@@ -193,11 +193,49 @@ test("reapScratch keeps fresh plain dirs and loose files, and never drops unpush
     expect(existsSync(join(root, "notes.txt"))).toBe(true);
     // past the default 3 days they go, except the wrapper holding a commit no remote has
     const res2 = await reapScratch({ resources: { scratch_dirs: [root] } }, new Set(), true);
-    expect(res2.removed).toBe(2);
+    expect(res2.removed).toBe(3);
+    expect(existsSync(join(root, "notes.txt"))).toBe(false); // loose files at the root go after the stale days too
     expect(existsSync(join(root, "t10501-notes"))).toBe(false);
     expect(existsSync(join(root, "t10502-wrap"))).toBe(false);
     expect(existsSync(join(root, "t10503-wrap", "repo"))).toBe(true);
     expect(existsSync(join(root, "t10504-deep", "apps", "repo"))).toBe(true);
-    expect(existsSync(join(root, "notes.txt"))).toBe(true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("gitWork treats broken worktrees as files and merged or closed PR branches as pushed", async () => {
+  const { gitWork, brokenWorktree } = require("../src/resources");
+  const { $ } = require("bun");
+  const root = mkdtempSync(join(tmpdir(), "noop-gitwork-"));
+  try {
+    const remote = join(root, "remote.git"), clone = join(root, "clone");
+    await $`git init -q --bare ${remote}`.quiet();
+    await $`git clone -q ${remote} ${clone}`.quiet();
+    const git = (...a: string[]) => $`git -C ${clone} -c user.name=t -c user.email=t@t ${a}`.quiet();
+    await git("commit", "-q", "--allow-empty", "-m", "base");
+    await git("push", "-q", "origin", "HEAD:main");
+    await git("fetch", "-q");
+    expect(await gitWork(clone, async () => [])).toBe(false);
+    await git("checkout", "-q", "-b", "agent/T-1-x");
+    await git("commit", "-q", "--allow-empty", "-m", "work");
+    const tip = (await git("rev-parse", "HEAD")).stdout.toString().trim();
+    expect(await gitWork(clone, async () => [])).toBe("commits"); // no PR
+    expect(await gitWork(clone, async (_d: string, b: string) => b === "agent/T-1-x" ? [["MERGED", tip]] : [])).toBe(false);
+    expect(await gitWork(clone, async () => [["CLOSED", tip]])).toBe(false);
+    expect(await gitWork(clone, async () => [["MERGED", "f".repeat(40)]])).toBe("commits"); // another PR's head
+    await git("commit", "-q", "--allow-empty", "-m", "after merge");
+    expect(await gitWork(clone, async () => [["MERGED", tip]])).toBe("commits"); // commits made after the PR closed
+    await git("reset", "-q", "--hard", tip);
+    writeFileSync(join(clone, "edit.txt"), "x");
+    expect(await gitWork(clone, async () => [["MERGED", tip]])).toBe("files"); // uncommitted edits still count
+    await git("checkout", "-q", "--detach");
+    rmSync(join(clone, "edit.txt"));
+    expect(await gitWork(clone, async () => [["MERGED", tip]])).toBe("commits"); // detached HEAD has no PR to ask about
+
+    const orphan = join(root, "orphan");
+    mkdirSync(orphan);
+    writeFileSync(join(orphan, ".git"), `gitdir: ${join(root, "gone", ".git", "worktrees", "orphan")}\n`);
+    expect(brokenWorktree(orphan)).toBe(true);
+    expect(brokenWorktree(clone)).toBe(false);
+    expect(await gitWork(orphan, async () => [])).toBe("files");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
