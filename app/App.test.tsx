@@ -499,11 +499,16 @@ describe("channel", () => {
       ] } },
     }, width: 1200, height: 800, platform: "macos" });
     await app.press("text:T-0005 >> nth=0");
-    await app.waitFor("id:task-talk");
+    await app.waitFor("id:task-head");
     await app.waitFor("text:已修复登录页布局，桌面验证通过");
     expect(app.shows("text:请修复登录页在手机上的布局")).toBe(true);
     expect(app.shows("text:登录页在手机上也看一下")).toBe(true);
     expect(app.shows("text:手机上也正常，截图附上")).toBe(true);
+    // bottom-aligned like the main chat: a short conversation sits on the box, not under the page's bar
+    const last = app.layout("text:手机上也正常，截图附上")!;
+    const box = app.layout("id:task-composer")!;
+    expect(box.y - (last.y + last.height)).toBeLessThan(120);
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/task-page.png`);
     await app.type("id:task-composer", "再看下 iPad");
     await app.press("id:task-send");
     expect(app.value("id:task-composer")).toBe(""); // reads as sent before the hub answers
@@ -512,6 +517,20 @@ describe("channel", () => {
     expect(posts[0]).toEqual({ text: "再看下 iPad", reply_to: "T-0005", thread: true });
     await app.waitUntil(() => app.value("id:task-composer") === "");
     await app.waitFor("text:再看下 iPad");
+  });
+
+  test("a short task conversation sits on the box, bottom-aligned like the main chat", async () => {
+    const app = await open("./App.tsx", { storage: STORAGE, network: {
+      ...hub([], []),
+      [`GET ${URL}/api/tasks/get?*`]: { body: { id: "T-0007", title: "截图检查 gallery", agent: "dev", state: "active", created: ts(1), request: "只有一句话的任务", runs: [] } },
+    }, width: 1200, height: 800, platform: "macos" });
+    await app.press("text:截图检查 gallery");
+    await app.waitFor("text:只有一句话的任务");
+    const only = app.layout("text:只有一句话的任务")!;
+    const box = app.layout("id:task-composer")!;
+    expect(box.y - (only.y + only.height)).toBeLessThan(120);
+    expect(app.layout("id:task-head")!.y).toBeGreaterThan(300);
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/task-short.png`);
   });
 
   test("a task page's box takes a pasted image and sends it with the words, landing on the end", async () => {
@@ -549,7 +568,7 @@ describe("channel", () => {
     } });
     await app.waitFor("text:T-0005 >> nth=0");
     await app.press("text:T-0005 >> nth=0");
-    await app.waitFor("id:task-talk");
+    await app.waitFor("text:手机上也正常，截图附上");
     await app.type("id:task-composer", "草稿");
     await app.keyboard.press("a");
     await app.waitUntil(() => app.value("id:task-composer") === "草稿a");
@@ -3299,23 +3318,21 @@ describe("folding page heads", () => {
       await app.waitFor("id:composer");
       if (platform !== "macos") await app.press("label:Menu");
       await app.press("text:截图检查 gallery");
-      await app.waitFor("id:task-head");
       await app.waitFor("id:cancel-task");
-      // no band of its own: the state reads in the head, under the title
-      expect(app.shows("id:task-toolbar")).toBe(false);
-      expect(app.shows("id:task-state")).toBe(true);
-      expect(app.shows("id:page-title-folded")).toBe(false);
-      expect(app.shows("text:Live")).toBe(false);
-
-      await app.scroll("id:task-page", 1200);
+      // it opens on the latest message, as the main chat does: the title has already folded into the bar
       await app.waitFor("id:page-title-folded");
       expect(app.shows("id:finish-task")).toBe(true);
-      expect(app.shows("id:cancel-task")).toBe(true);
       expect(app.shows("label:截图检查 gallery, back to the top")).toBe(true);
       expect(app.shows("text:T-0007 · Waiting on external result")).toBe(true);
+      expect(app.shows("text:Task progress 39")).toBe(true);
 
       await app.scroll("id:task-page", -20000);
       await app.waitUntil(() => !app.shows("id:page-title-folded"));
+      // no band of its own: the state reads in the head, under the title
+      expect(app.shows("id:task-head")).toBe(true);
+      expect(app.shows("id:task-toolbar")).toBe(false);
+      expect(app.shows("id:task-state")).toBe(true);
+      expect(app.shows("text:Live")).toBe(false);
       expect(app.shows("id:cancel-task")).toBe(true);
 
       await app.scroll("id:task-page", 1200);

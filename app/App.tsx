@@ -2022,6 +2022,8 @@ type TaskActs = { busy: boolean; finish: () => void; cancel: () => void };
 /** How far a page scrolls before its head's title row is under the bar: past a channel's 44 pt mark and name, past a task's state row and title. */
 const CHANNEL_HEAD = 52;
 const TASK_HEAD = 72;
+const AT_TASK_END = 24;
+type TaskRow = Row | { key: string; head: true } | { key: string; activity: true };
 
 /** One channel: its goal (editable), archive, and the tasks and cards that belong to it, newest first. */
 /** A channel's head above its conversation: name and purpose together, actions out of the way. The conversation itself is the main chat's. */
@@ -2453,13 +2455,15 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
   const showActivity = signal(false);
   const stateLabel = () => (t()!.state === "nohost" ? L(`Waiting for ${needsLabel(t()!.needs)}`, `等 ${needsLabel(t()!.needs)}`) : STATE_OF()[t()!.state ?? ""]?.[0] ?? t()!.state ?? "");
   // Once the title has scrolled under the page's bar, the bar carries it; back at the top, the head shows it again.
-  let page: ScrollRef | undefined;
+  let page: ListRef | undefined;
   const headPassed = signal(false);
+  // Following the end, as the main chat does: the whole conversation arrives after the page opens.
+  const atEnd = signal(true);
   const foldTitle = computed(() => (headPassed() && t() ? t()!.title : null));
   const foldDetail = computed(() => (headPassed() && t() ? `${props.id} · ${stateLabel()}` : ""));
   effect(() => {
     const title = foldTitle(), detail = foldDetail();
-    untracked(() => props.onFold?.(title === null ? null : { title, detail, reveal: () => page?.scrollTo({ y: 0, animated: !reduceMotion() }) }));
+    untracked(() => props.onFold?.(title === null ? null : { title, detail, reveal: () => page?.scrollToIndex({ index: 0, animated: !reduceMotion() }) }));
   });
   cleanup(() => props.onFold?.(null));
   // Done and Cancel sit in the page's bar, with its other buttons; the state reads in the head, under the title.
@@ -2470,80 +2474,100 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
   });
   cleanup(() => props.onActions?.(null));
   const stateTint = () => (t()!.state === "failed" ? colors.danger : t()!.state === "blocked" ? colors.warn : colors.muted);
-  return (
-    <View style={{ flex: 1 }}>
-    <Scroll
-      testID="task-page"
-      ref={(r) => { page = r; }}
-      scrollEventThrottle={100}
-      onScroll={(ev) => { const passed = ev.offset.y > TASK_HEAD; if (passed !== untracked(headPassed)) headPassed.set(passed); }}
-      onTouchStartCapture={releaseKeyboard}
-      style={{ flex: 1 }}
-      contentStyle={pageContent}
-    >
-      {/* one selection across the page's texts, so a drag can take several lines */}
-      <View selectable style={{ width: "100%", maxWidth: size.column, alignSelf: "center", paddingHorizontal: props.wide ? 32 : 16, paddingTop: 24, paddingBottom: composerHeight() + 24 }}>
-        <If when={t()} else={<Text style={{ fontSize: 15, color: colors.muted }}>{missing() ? L(`Can’t find ${props.id}.`, `找不到 ${props.id}。`) : L("Loading…", "读取中…")}</Text>}>
-          <PageHeader testID="task-head">
-            <If when={renaming()} else={
-              <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
-                <Text testID="task-title" style={{ flexShrink: 1, minWidth: 0, userSelect: "text", fontSize: 20, fontWeight: "600", color: colors.text }}>{t()!.title}</Text>
-                <IconButton testID="rename-task" size="sm" icon="pencil" label={L("Rename", "改标题")} onPress={() => { newTitle.set(t()!.title); renameNote.set(""); renaming.set(true); }} />
-              </View>
-            }>
-              <View style={{ gap: 8 }}>
-                <TextField testID="task-title-input" autoFocus value={newTitle()} onChange={(v) => { newTitle.set(v); renameNote.set(""); }} onSubmit={() => void rename()} placeholder={L("Task title", "任务标题")} />
-                <If when={renameNote()}><Text testID="task-title-note" style={{ fontSize: 13, color: colors.danger }}>{renameNote()}</Text></If>
-                <View style={{ flexDirection: "row", gap: 8 }}>
-                  <Button testID="task-title-save" variant="primary" label={L("Save", "保存")} disabled={savingTitle() || !newTitle().trim()} onPress={() => void rename()} />
-                  <Button testID="task-title-cancel" variant="ghost" label={L("Cancel", "取消")} onPress={() => renaming.set(false)} />
-                </View>
-              </View>
-            </If>
-            <View style={{ flexDirection: "row", alignItems: "baseline", gap: 4 }}>
-            <Text testID="task-state" style={{ flexShrink: 0, fontSize: 14, color: stateTint() }}>{stateLabel()}</Text>
-            <Text style={{ flexShrink: 1, minWidth: 0, fontSize: 14, color: colors.muted }}>
-              {"· " + [displayName(t()!.agent), t()!.host, t()!.activity?.model ?? t()!.model ?? t()!.cli,
-                t()!.started ? L(`Started ${clock(t()!.started!)}`, `${clock(t()!.started!)} 开始`) : "",
-                t()!.state === "active" ? L(`Running for ${since(t()!.started)}`, `已运行 ${since(t()!.started)}`) : t()!.finished ? L(`Took ${since(t()!.started, t()!.finished)}`, `用时 ${since(t()!.started, t()!.finished)}`) : "",
-                Number(t()!.attempt ?? 1) > 1 ? L(`Attempt ${t()!.attempt}`, `第 ${t()!.attempt} 次`) : ""].filter(Boolean).join(" · ")}
-            </Text>
+  // Like the main chat: one list aligned to its bottom, so a short conversation sits on the composer and the page
+  // opens on the latest message; the head and the activity log are its first and last rows.
+  const list = computed((): TaskRow[] => (t() ? [{ key: "head", head: true }, ...timeline(), ...(t()!.steps?.length ? [{ key: "activity", activity: true as const }] : [])] : []));
+  const rowCount = computed(() => list().length);
+  effect(() => { rowCount(); if (untracked(atEnd)) setTimeout(() => page?.scrollToEnd({ animated: false }), 40); });
+  const taskRow = (row: TaskRow): JSX.Element => {
+    if ("head" in row) return (
+      <View style={{ paddingBottom: 10 }}>
+        <PageHeader testID="task-head">
+          <If when={renaming()} else={
+            <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
+              <Text testID="task-title" style={{ flexShrink: 1, minWidth: 0, userSelect: "text", fontSize: 20, fontWeight: "600", color: colors.text }}>{t()!.title}</Text>
+              <IconButton testID="rename-task" size="sm" icon="pencil" label={L("Rename", "改标题")} onPress={() => { newTitle.set(t()!.title); renameNote.set(""); renaming.set(true); }} />
             </View>
-          </PageHeader>
-          <If when={t()!.state === "active" ? activityLine(t()!.activity) : null}>
-            {(a) => (
-              <Text testID="task-activity" style={{ marginTop: 10, fontSize: 13.5, lineHeight: 19, color: a().quiet ? colors.warn : colors.muted }}>{a().text}</Text>
-            )}
-          </If>
-          <If when={t()!.state === "nohost"}>
-            <View testID="task-nohost" style={{ marginTop: 16, paddingHorizontal: 14, paddingVertical: 11, borderRadius: radius.inset, backgroundColor: tints.warn }}>
-              <Text style={{ fontSize: 14, lineHeight: 21, color: colors.text }}>
-                {L(`No ${needsLabel(t()!.needs)} is online, and other idle machines can’t take it. It starts automatically once one comes online; cancel it if you no longer need it.`, `现在没有在线的 ${needsLabel(t()!.needs)}，其他机器闲着也接不了它。有 ${needsLabel(t()!.needs)} 上线后会自动开始；用不上的话可以取消。`)}
-              </Text>
+          }>
+            <View style={{ gap: 8 }}>
+              <TextField testID="task-title-input" autoFocus value={newTitle()} onChange={(v) => { newTitle.set(v); renameNote.set(""); }} onSubmit={() => void rename()} placeholder={L("Task title", "任务标题")} />
+              <If when={renameNote()}><Text testID="task-title-note" style={{ fontSize: 13, color: colors.danger }}>{renameNote()}</Text></If>
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                <Button testID="task-title-save" variant="primary" label={L("Save", "保存")} disabled={savingTitle() || !newTitle().trim()} onPress={() => void rename()} />
+                <Button testID="task-title-cancel" variant="ghost" label={L("Cancel", "取消")} onPress={() => renaming.set(false)} />
+              </View>
             </View>
           </If>
-          <View testID="task-talk" style={{ gap: 14, marginTop: 24 }}>
-            <Each of={timeline()} key={(row) => row.key}>
-              {(item) => {
-                const row = item();
-                if ("day" in row) return <Text style={{ alignSelf: "center", fontSize: 13, color: colors.faint, marginVertical: 8 }}>{dayLabel(row.day)}</Text>;
-                const e = row.event;
-                if (e.from === "owner") return <OwnerBubble hub={props.hub} event={e} />;
-                return <Message hub={props.hub} event={e} answered={settled} target={() => null}
-                  onAnswer={(ref, choice) => void props.hub.send(`${ref} ${choice}`, ref, [], true).catch((err) => note.set(String((err as Error)?.message ?? err)))}
-                  onReply={() => hint.set(L("Write your instructions in the box below.", "在下面的输入框继续说。"))} />;
-              }}
-            </Each>
+          <View style={{ flexDirection: "row", alignItems: "baseline", gap: 4 }}>
+          <Text testID="task-state" style={{ flexShrink: 0, fontSize: 14, color: stateTint() }}>{stateLabel()}</Text>
+          <Text style={{ flexShrink: 1, minWidth: 0, fontSize: 14, color: colors.muted }}>
+            {"· " + [displayName(t()!.agent), t()!.host, t()!.activity?.model ?? t()!.model ?? t()!.cli,
+              t()!.started ? L(`Started ${clock(t()!.started!)}`, `${clock(t()!.started!)} 开始`) : "",
+              t()!.state === "active" ? L(`Running for ${since(t()!.started)}`, `已运行 ${since(t()!.started)}`) : t()!.finished ? L(`Took ${since(t()!.started, t()!.finished)}`, `用时 ${since(t()!.started, t()!.finished)}`) : "",
+              Number(t()!.attempt ?? 1) > 1 ? L(`Attempt ${t()!.attempt}`, `第 ${t()!.attempt} 次`) : ""].filter(Boolean).join(" · ")}
+          </Text>
           </View>
-          <If when={t()!.steps?.length}>
-            <View style={{ marginTop: 24, gap: 6 }}>
-              <Button label={L("Activity", "运行记录")} variant="ghost" onPress={() => showActivity.set(!showActivity())} />
-              <If when={showActivity()}><Each of={t()!.steps ?? []}>{(st) => <Text style={{ fontSize: 13, lineHeight: 20, color: colors.muted }}>{`${st().day ?? ""} ${st().time ?? ""}  ${st().text}`}</Text>}</Each></If>
-            </View>
-          </If>
+        </PageHeader>
+        <If when={t()!.state === "active" ? activityLine(t()!.activity) : null}>
+          {(a) => (
+            <Text testID="task-activity" style={{ marginTop: 10, fontSize: 13.5, lineHeight: 19, color: a().quiet ? colors.warn : colors.muted }}>{a().text}</Text>
+          )}
+        </If>
+        <If when={t()!.state === "nohost"}>
+          <View testID="task-nohost" style={{ marginTop: 16, paddingHorizontal: 14, paddingVertical: 11, borderRadius: radius.inset, backgroundColor: tints.warn }}>
+            <Text style={{ fontSize: 14, lineHeight: 21, color: colors.text }}>
+              {L(`No ${needsLabel(t()!.needs)} is online, and other idle machines can’t take it. It starts automatically once one comes online; cancel it if you no longer need it.`, `现在没有在线的 ${needsLabel(t()!.needs)}，其他机器闲着也接不了它。有 ${needsLabel(t()!.needs)} 上线后会自动开始；用不上的话可以取消。`)}
+            </Text>
+          </View>
         </If>
       </View>
-    </Scroll>
+    );
+    if ("activity" in row) return (
+      <View style={{ marginTop: 24, gap: 6 }}>
+        <Button label={L("Activity", "运行记录")} variant="ghost" onPress={() => showActivity.set(!showActivity())} />
+        <If when={showActivity()}><Each of={t()!.steps ?? []}>{(st) => <Text style={{ fontSize: 13, lineHeight: 20, color: colors.muted }}>{`${st().day ?? ""} ${st().time ?? ""}  ${st().text}`}</Text>}</Each></If>
+      </View>
+    );
+    if ("day" in row) return <Text style={{ alignSelf: "center", fontSize: 13, color: colors.faint, marginTop: 22, marginBottom: 8 }}>{dayLabel(row.day)}</Text>;
+    const e = row.event;
+    if (e.from === "owner") return <OwnerBubble hub={props.hub} event={e} />;
+    return <Message hub={props.hub} event={e} answered={settled} target={() => null}
+      onAnswer={(ref, choice) => void props.hub.send(`${ref} ${choice}`, ref, [], true).catch((err) => note.set(String((err as Error)?.message ?? err)))}
+      onReply={() => hint.set(L("Write your instructions in the box below.", "在下面的输入框继续说。"))} />;
+  };
+  return (
+    <View style={{ flex: 1 }}>
+    <List
+      testID="task-page"
+      each={list()}
+      keyExtractor={(row) => row.key}
+      alignment="bottom"
+      maintainVisibleContentPosition={{ autoscrollToBottomThreshold: AT_TASK_END }}
+      estimatedItemSize={120}
+      ref={(r) => { page = r; }}
+      scrollEventThrottle={100}
+      onScroll={(ev) => {
+        const passed = ev.offset.y > TASK_HEAD;
+        if (passed !== untracked(headPassed)) headPassed.set(passed);
+        const end = ev.contentSize.height - ev.offset.y - ev.size.height <= AT_TASK_END;
+        if (end !== untracked(atEnd)) atEnd.set(end);
+      }}
+      onTouchStartCapture={releaseKeyboard}
+      keyboardShouldPersistTaps="handled"
+      style={{ flex: 1 }}
+      contentStyle={{ paddingTop: 24, paddingBottom: composerHeight() + 24 }}
+      empty={() => (
+        <View style={{ width: "100%", maxWidth: size.column, alignSelf: "center", paddingHorizontal: props.wide ? 32 : 16, paddingTop: 24 }}>
+          <Text style={{ fontSize: 15, color: colors.muted }}>{missing() ? L(`Can’t find ${props.id}.`, `找不到 ${props.id}。`) : L("Loading…", "读取中…")}</Text>
+        </View>
+      )}
+    >
+      {(item) => (
+        <View selectable style={{ width: "100%", maxWidth: size.column, alignSelf: "center", paddingHorizontal: props.wide ? 32 : 16, paddingTop: "event" in item()! ? 14 : 0 }}>
+          <Each of={[item()!]} key={(r) => r.key}>{(r) => taskRow(r()!)}</Each>
+        </View>
+      )}
+    </List>
     <If when={t()}>
       <View
         onLayout={({ bounds }) => composerHeight.set(bounds.size.height)}
