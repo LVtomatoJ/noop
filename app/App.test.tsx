@@ -2908,6 +2908,35 @@ describe("commands", () => {
     expect(app.count("id:account-enabled-gw")).toBe(0);
   });
 
+  test("an account's cooldown names the machines cooling and drops one already over", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    const keys = [{ name: "CLAUDE_ACCOUNT_GW_API_KEY", updated: "2026-12-01T00:00:00Z" }, { name: "CLAUDE_ACCOUNT_OLD_API_KEY", updated: "2026-12-01T00:00:00Z" }];
+    const h = status.hosts[0];
+    const st = { ...status, hosts: [
+      { ...h, accounts: [
+        { cli: "claude", name: "gw", auth: "api", mode: "auto", state: "cooldown", until: ts(90) },
+        { cli: "claude", name: "old", auth: "api", mode: "auto", state: "cooldown", until: ts(30) },
+      ] },
+      { ...h, host: "mac-box", accounts: [
+        { cli: "claude", name: "gw", auth: "api", mode: "auto", state: "ok", active: true },
+        { cli: "claude", name: "old", auth: "api", mode: "auto", state: "ok" },
+      ] },
+    ] };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/status`]: { body: st },
+      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
+    } });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-claude");
+    await app.waitFor("id:account-status-gw-cooldown");
+    expect(app.shows("text:In use · mac-box")).toBe(true);
+    expect(app.shows("text:/^Cooling down · linux-box until /")).toBe(true);
+    // the heartbeat still says "cooldown" but its time is over: no badge claiming a past time
+    expect(app.count("id:account-status-old-cooldown")).toBe(0);
+  });
+
   test("settings renames a Claude account and sets its priority", async () => {
     const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
     const keys = [{ name: "CLAUDE_ACCOUNT_HUACNLEE_APPLY_TOKEN", updated: "2026-12-05T00:00:00Z" }];

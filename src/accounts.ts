@@ -361,43 +361,65 @@ export function classify(output: string): Failure {
   return null;
 }
 
-/** Try to read the reset time from messages like "resets at 3pm", "try again in 2h 13m". */
+/** Try to read the reset time from messages like "resets at 3pm", "resets 7:20pm", "try again in 2h 13m". */
 const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 export function resetTime(output: string, now = new Date()): Date {
+  return statedReset(output, now) ?? new Date(now.getTime() + 60 * 60_000);
+}
+
+/** The reset time the message itself names; null when it names none (the caller then guesses 1h). */
+export function statedReset(output: string, now = new Date()): Date | null {
+  // only the end of a run is its failure message: earlier log lines ("passed in 812ms") are not reset hints
+  const text = output.slice(-4000);
+  // Claude names its zone: "resets 7:20pm (Asia/Singapore)". Read the clock in that zone, not this machine's,
+  // so a host on another zone does not park the account hours too long or too short.
+  const zone = text.match(/\(([A-Za-z]+\/[A-Za-z_+\-\/]+)\)/)?.[1];
+  let shift = 0, wall = now;
+  if (zone) try { wall = new Date(now.toLocaleString("en-US", { timeZone: zone })); wall.setMilliseconds(now.getMilliseconds()); shift = now.getTime() - wall.getTime(); } catch { wall = now; }
+  const back = (d: Date) => new Date(d.getTime() + shift);
   // A weekly limit names a date: "resets Dec 1, 4pm (Asia/Singapore)". Without this the account got a 1h cooldown
   // and every hour another run was spent finding out the subscription was still out.
-  const day = output.match(/resets?\s+(?:on\s+)?([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i);
+  const day = text.match(/resets?\s+(?:on\s+)?([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i);
   const mon = day ? MONTHS.indexOf(day[1].toLowerCase()) : -1;
   if (day && mon >= 0) {
     const h = day[5] ? +day[3] % 12 + (day[5].toLowerCase() === "pm" ? 12 : 0) : +day[3];
-    const d = new Date(now); d.setMonth(mon, +day[2]); d.setHours(h, +(day[4] ?? 0) + 2, 0, 0);
-    if (d.getTime() < now.getTime() - 86_400_000) d.setFullYear(d.getFullYear() + 1);
-    if (d > now) return d;
+    const d = new Date(wall); d.setMonth(mon, +day[2]); d.setHours(h, +(day[4] ?? 0) + 2, 0, 0);
+    if (d.getTime() < wall.getTime() - 86_400_000) d.setFullYear(d.getFullYear() + 1);
+    if (d > wall) return back(d);
   }
   // The API gateway's daily budget: "今日 Claude 模型的用量已达上限 $600（分组 vip），明天 0 点恢复". Unparsed it fell to a 1h
   // cooldown, so every machine spent another run on a key that stays refused until midnight (T-13928).
-  const cn = output.match(/(今天|明天)\s*(\d{1,2})\s*[点時时](?:\s*(\d{1,2})\s*分)?\s*恢复/);
+  const cn = text.match(/(今天|明天)\s*(\d{1,2})\s*[点時时](?:\s*(\d{1,2})\s*分)?\s*恢复/);
   if (cn) {
     const d = new Date(now); d.setHours(+cn[2], +(cn[3] ?? 0) + 2, 0, 0);
     if (cn[1] === "明天") d.setDate(d.getDate() + 1);
     if (d > now) return d;
   }
-  const m = output.match(/\bin\s+(?=\d)(?:(\d+)\s*h(?:ours?)?)?\s*(?:(\d+)\s*m(?:in(?:utes?)?)?)?/i);
-  if (m && (m[1] || m[2])) return new Date(Date.now() + ((+m[1] || 0) * 60 + (+m[2] || 0) + 2) * 60_000);
-  const at = output.match(/(?:resets?|again) at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i);
+  // Claude's 5-hour limit says "resets 7:20pm (Asia/Singapore)" with no "at": unparsed it fell to a 1h cooldown,
+  // so Settings showed "back at 16:35" for a subscription that stayed out until 19:20 (T-14132). Without am/pm
+  // the hour must carry minutes ("resets 19:20"), so a bare number elsewhere is not read as a time.
+  const at = text.match(/(?:resets?|again)\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i)
+    ?? text.match(/(?:resets?|again)\s+at\s+(\d{1,2})(?::(\d{2}))?()/i)
+    ?? text.match(/(?:resets?|again)\s+(\d{1,2}):(\d{2})()/i);
   if (at) {
-    let h = +at[1] % 12 + (at[3]?.toLowerCase() === "pm" ? 12 : at[3] ? 0 : +at[1] >= 12 ? 12 : 0);
-    if (!at[3]) h = +at[1];
-    const d = new Date(); d.setHours(h, +(at[2] ?? 0) + 2, 0, 0);
-    if (d < new Date()) d.setDate(d.getDate() + 1);
-    return d;
+    const h = at[3] ? +at[1] % 12 + (at[3].toLowerCase() === "pm" ? 12 : 0) : +at[1];
+    const d = new Date(wall); d.setHours(h, +(at[2] ?? 0) + 2, 0, 0);
+    // a time just gone (a late report, clock skew) is now, not tomorrow
+    if (d < wall) d.setTime(wall.getTime() - d.getTime() < 30 * 60_000 ? wall.getTime() + 2 * 60_000 : d.getTime() + 86_400_000);
+    return back(d);
   }
-  return new Date(Date.now() + 60 * 60_000);
+  const m = text.match(/\bin\s+(?=\d)(?:(\d+)\s*h(?:ours?)?(?![a-z]))?\s*(?:(\d+)\s*m(?:in(?:utes?)?)?(?![a-z]))?/i);
+  if (m && (m[1] || m[2])) return new Date(now.getTime() + ((+m[1] || 0) * 60 + (+m[2] || 0) + 2) * 60_000);
+  return null;
 }
 
-/** Keep concurrent failures in the same cooldown episode so they share one notification. */
+/** Keep concurrent failures in the same cooldown episode so they share one notification; a later failure that
+ *  names a reset well past the current one (the first only got the 1h guess) moves the cooldown to it. */
 export function quotaCooldownUntil(current: string | undefined, output: string): string {
-  return current && Date.parse(current) > Date.now() ? current : resetTime(output).toISOString();
+  const now = new Date();
+  if (!current || Date.parse(current) <= now.getTime()) return resetTime(output, now).toISOString();
+  const stated = statedReset(output, now);
+  return stated && stated.getTime() - Date.parse(current) > 5 * 60_000 ? stated.toISOString() : current;
 }
 
 export async function reportFailure(a: Account, kind: Failure, output: string, cfg: Cfg) {

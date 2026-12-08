@@ -4527,10 +4527,14 @@ function AccountRows(props: { settings: Settings }) {
     const out: { label: string; variant: "neutral" | "info" | "warn" | "danger"; testID: string }[] = [];
     const login = hostsOf((a) => a.state === "login");
     if (login.length) out.push({ label: L(`Sign-in needed · ${where(login)}`, `需要登录 · ${where(login)}`), variant: "danger", testID: "login" });
-    const cool = xs.filter((a) => a.state === "cooldown");
+    // Each machine keeps its own cooldown and reports it in a heartbeat that can lag: drop ones already over, and
+    // name the machines when only some are cooling, so "In use · 2 machines" beside it is not a contradiction (T-14132).
+    const cool = xs.filter((a) => a.state === "cooldown" && !(a.until && Date.parse(a.until) <= Date.now()));
     if (cool.length) {
       const until = cool.map((a) => a.until ?? "").filter(Boolean).sort()[0];
-      out.push({ label: until ? L(`Cooling down until ${dateTimeOf(until)}`, `冷却中 至 ${dateTimeOf(until)}`) : L("Cooling down", "冷却中"), variant: "warn", testID: "cooldown" });
+      const coolHosts = [...new Set(cool.map((a) => a.host))];
+      const which = coolHosts.length < new Set(xs.map((a) => a.host)).size ? ` · ${where(coolHosts)}` : "";
+      out.push({ label: until ? L(`Cooling down${which} until ${dateTimeOf(until)}`, `冷却中${which} 至 ${dateTimeOf(until)}`) : L(`Cooling down${which}`, `冷却中${which}`), variant: "warn", testID: "cooldown" });
     }
     const using = hostsOf((a) => !!a.active);
     if (using.length) out.unshift({ label: L(`In use · ${where(using)}`, `使用中 · ${where(using)}`), variant: "info", testID: "active" });
