@@ -19,8 +19,10 @@ export function needsApproval(cfg: Cfg, source: string): boolean {
   // want changed comes back as followups, which are still gated
   const rn = source.match(/^routine:(.+)$/)?.[1];
   if (rn && ((cfg.autonomy?.auto_routines ?? []).includes(rn) || (cfg.routine ?? []).some((r: any) => r.name === rn && r.readonly === true))) return false;
-  // onboarding: everything self-generated, except the hub's own housekeeping
-  return !/^idle|^routine:(evolve|triage-inbound|daily-report|learn)/.test(source);
+  // onboarding: everything self-generated, except the hub's own housekeeping. Match the exact source, not a prefix:
+  // `routine:evolve` used to pass `routine:evolve-deep` (and `learn` would pass any `learn-*` routine), so a new
+  // routine could bypass the owner's approval just by starting with one of these words.
+  return !/^(?:idle|routine:(?:evolve|evolve-deep|triage-inbound|daily-report|learn))$/.test(source);
 }
 
 const QUEUED = ["inbox", "active", "waiting", "blocked"];
