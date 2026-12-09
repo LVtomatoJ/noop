@@ -40,7 +40,7 @@ import { CODE, L, UPDATE_REQUEST, type UpdateState, setUpdateState, updateState,
 import { accountEnv, accountsStatus, classify, failoverAccount, networkBlocked, pendingLoginIds, pickAccount, reportFailure, reportNetworkBlock, retryLogins, submitLoginCode, taskAccount } from "./accounts";
 import { channelPrompt, channels, resolveChannels, taskChannels, updateChannel } from "./channels";
 import { shellBash } from "./shell";
-import { replyCmd, superviseSlack, threadCmd } from "./slack";
+import { replyCmd, sendCmd, superviseSlack, threadCmd } from "./slack";
 import { strayWorkspaces, taskWorkspace, workspaceRoot } from "./workspaces";
 
 // ------------------------------------------------------------------ routines (scheduled task generators)
@@ -1664,12 +1664,19 @@ async function main() {
       return void (await cloudDeploy(cfg));
     }
     case "slack": { // noop slack thread --channel C --thread T | noop slack reply --channel C --thread T --text … (--kind fact|precedent --evidence … | --decision D-…)
-      const { values: v } = parseArgs({ args: rest.slice(1), options: { channel: { type: "string" }, thread: { type: "string" }, text: { type: "string" }, kind: { type: "string" }, evidence: { type: "string" }, decision: { type: "string" } } });
+      const { values: v, positionals: words } = parseArgs({ args: rest.slice(1), allowPositionals: true, options: { channel: { type: "string" }, thread: { type: "string" }, text: { type: "string" }, kind: { type: "string" }, evidence: { type: "string" }, decision: { type: "string" }, to: { type: "string" } } });
+      const text = rest[0] === "send" && !v.text ? words.join(" ") : v.text;
+      // words outside --text only make up a send's message; anywhere else they are a quoting mistake, not text to drop
+      if (words.length && (rest[0] !== "send" || v.text)) { console.error(`unexpected words: ${words.join(" ")} (quote the message as one --text)`); process.exitCode = 2; return; }
+      if (rest[0] === "send" && v.to && text) { // noop slack send --to <contact> --text …: only to [slack] contacts
+        try { console.log(await sendCmd(cfg, { to: v.to, text }, hostName(cfg))); } catch (e) { console.error(String((e as Error).message ?? e)); process.exitCode = 1; }
+        return;
+      }
       if (rest[0] === "thread" && v.channel && v.thread) {
         try { console.log(await threadCmd(cfg, v.channel, v.thread)); } catch (e) { console.error(String((e as Error).message ?? e)); process.exitCode = 1; }
         return;
       }
-      if (rest[0] !== "reply" || !v.channel || !v.thread || !v.text) { console.error("usage: noop slack thread --channel <c> --thread <ts>\n       noop slack reply --channel <c> --thread <ts> --text <reply> (--kind fact|precedent --evidence <link> | --decision <D-id>)"); process.exitCode = 2; return; }
+      if (rest[0] !== "reply" || !v.channel || !v.thread || !v.text) { console.error("usage: noop slack thread --channel <c> --thread <ts>\n       noop slack reply --channel <c> --thread <ts> --text <reply> (--kind fact|precedent --evidence <link> | --decision <D-id>)\n       noop slack send --to <contact name or user ID> --text <message>"); process.exitCode = 2; return; }
       try { console.log(await replyCmd(cfg, v as any, hostName(cfg))); } catch (e) { console.error(String((e as Error).message ?? e)); process.exitCode = 1; }
       return;
     }
