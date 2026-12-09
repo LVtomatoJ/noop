@@ -379,12 +379,14 @@ export function statedReset(output: string, now = new Date()): Date | null {
   const back = (d: Date) => new Date(d.getTime() + shift);
   // A weekly limit names a date: "resets Dec 1, 4pm (Asia/Singapore)". Without this the account got a 1h cooldown
   // and every hour another run was spent finding out the subscription was still out.
-  const day = text.match(/resets?\s+(?:on\s+)?([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i);
+  // Codex names the date and year on this machine's clock: "try again at Dec 10th, 2026 3:38 PM". Unparsed, a Codex
+  // out for two days was retried, and the owner told it was "back in an hour", after every task.
+  const day = text.match(/(?:resets?|again\s+at)\s+(?:on\s+)?([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(?:(\d{4}),?\s+)?(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i);
   const mon = day ? MONTHS.indexOf(day[1].toLowerCase()) : -1;
   if (day && mon >= 0) {
-    const h = day[5] ? +day[3] % 12 + (day[5].toLowerCase() === "pm" ? 12 : 0) : +day[3];
-    const d = new Date(wall); d.setMonth(mon, +day[2]); d.setHours(h, +(day[4] ?? 0) + 2, 0, 0);
-    if (d.getTime() < wall.getTime() - 86_400_000) d.setFullYear(d.getFullYear() + 1);
+    const h = day[6] ? +day[4] % 12 + (day[6].toLowerCase() === "pm" ? 12 : 0) : +day[4];
+    const d = new Date(wall); d.setFullYear(day[3] ? +day[3] : wall.getFullYear(), mon, +day[2]); d.setHours(h, +(day[5] ?? 0) + 2, 0, 0);
+    if (!day[3] && d.getTime() < wall.getTime() - 86_400_000) d.setFullYear(d.getFullYear() + 1);
     if (d > wall) return back(d);
   }
   // The API gateway's daily budget: "今日 Claude 模型的用量已达上限 $600（分组 vip），明天 0 点恢复". Unparsed it fell to a 1h
@@ -441,7 +443,10 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
       st.told = st.cooldown_until;
       const same = accounts(cfg, a.cli).filter((other) => key(other) !== key(a) && usable(other)).map((other) => `${other.cli}/${other.name}`);
       const others = [...same, ...(cfg.clis?.preference ?? ["claude", "codex"]).filter((c: string) => c !== a.cli && Bun.which(c) && accounts(cfg, c).some(usable))];
-      const at = new Date(st.cooldown_until).toLocaleTimeString(L("en-US", "zh-CN"), { hour: "2-digit", minute: "2-digit" });
+      const until = new Date(st.cooldown_until), loc = L("en-US", "zh-CN");
+      // a reset on another day (a weekly wall) names that day, or "back around 15:40" reads as today
+      const day = until.toDateString() === new Date().toDateString() ? "" : `${until.toLocaleDateString(loc, { month: "short", day: "numeric" })} `;
+      const at = day + until.toLocaleTimeString(loc, { hour: "2-digit", minute: "2-digit" });
       void notify([L(`${cliName(a.cli)} (${host}) is out of quota, back around ${at}.`, `${cliName(a.cli)}（${host}）额度用完了，约 ${at} 恢复。`),
         others.length ? L(`Until then tasks go to ${others.join(", ")}.`, `这期间任务先交给 ${others.join("、")} 做。`) : L("No AI is available until then, tasks will queue.", "这期间没有可用的 AI，任务会排队等着。"),
         L(`To recover now: run ${loginHint(a.cli)} on this machine to switch account; it is picked up automatically.`, `想马上恢复：在这台机器上运行 ${loginHint(a.cli)} 换个账号，登录后会自动接着用，不用等。`)].join("\n"),
