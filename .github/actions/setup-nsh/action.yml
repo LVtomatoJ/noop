@@ -7,7 +7,7 @@ description: >
 inputs:
   ref:
     description: >
-      A longbridge/nsh release tag (`nightly`, `v0.8.0`, ...) to use its prebuilt CLI and runtimes, or a commit to build
+      A longbridge/nsh release tag (`nightly`, `v0.9.0`, ...) to use its prebuilt CLI and runtimes, or a commit to build
     required: true
   target:
     description: linux, windows, macos, ios, android or web
