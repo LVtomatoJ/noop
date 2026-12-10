@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { classify } from "../src/accounts";
 import { checkpointFallback, checkpointRecoveryBody, due, recordRunLimit, validEvery, waitProgressIsNew } from "../src/cli";
 import { matches, signature, type Cfg } from "../src/core";
 import { dirtyPaths } from "../src/setup";
@@ -89,6 +90,18 @@ test("result parsing", () => {
   expect(parseResult('```json\n{"status":"done"}\n```').summary).toBe("(done, no summary)");
   // codex sometimes ends its reply with a bare JSON object instead of a fenced ```json block
   expect(parseResult('{"status":"done","summary":"ok"}').status).toBe("done");
+});
+
+test("result parsing leaves an Antigravity quota error eligible for account failover", () => {
+  const error = "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 53h51m41s.";
+  const out = `ERROR: ${error}\n\n[exit 3] AGY_ERROR: ${JSON.stringify({
+    short_error: error,
+    status: "RESOURCE_EXHAUSTED",
+    error_code: 429,
+    retryable: true,
+  })}`;
+  expect(parseResult(out).status).toBe("failed");
+  expect(classify(out)).toBe("quota");
 });
 
 test("result parsing keeps a lone backslash such as a Windows drive path", () => {

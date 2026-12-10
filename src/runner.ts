@@ -17,8 +17,10 @@ import { claudeMcpConfig, codexMcpLaunch, mcpServers, usableMcp, withOAuth } fro
 import { accountEnv, claudeAuthArgs, onAccounts } from "./accounts";
 import { sharedSecrets } from "./secrets";
 
+const RESULT_STATUSES = ["done", "needs_decision", "failed", "delegated", "waiting"] as const;
+
 export type Result = {
-  status: "done" | "needs_decision" | "failed" | "delegated" | "waiting";
+  status: (typeof RESULT_STATUSES)[number];
   wait_minutes?: number;
   waiting_on?: string;
   wait_check?: string;
@@ -464,7 +466,8 @@ export function parseResult(out: string): Result {
 function parsed(text: string): Result | null {
   try {
     const r = JSON.parse(text);
-    if (!r?.status) return null;
+    // CLI error payloads can also have a status. Leave those for account failure handling.
+    if (!RESULT_STATUSES.includes(r?.status)) return null;
     // a model may omit the summary (e.g. a menu run that only dispatches followups); never show "undefined" to the owner
     if (typeof r.summary !== "string" || !r.summary.trim()) {
       const titles = Array.isArray(r.followups) ? r.followups.map((f: { title?: string }) => f?.title).filter(Boolean) : [];
