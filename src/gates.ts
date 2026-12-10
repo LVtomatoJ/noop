@@ -59,24 +59,30 @@ export function claudeDisallowed(cfg: Cfg, override = false): string[] {
 const AGY_ACTION = /^(?:command|write_file|read_file|read_url|execute_url|download_url|mcp|unsandboxed)\(/;
 const escRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** Translate a Claude Code gate pattern (`Bash(cmd:*)` or wildcard `Bash(git push * main)`) into an Antigravity (`agy`)
- *  permission deny rule. Rules containing `*` or ending in `/` use `regex:` so glob/path arguments still match. */
-export function toAgyDenyRule(rule: string): string | null {
+/** Translate a Claude Code shell deny rule into an Antigravity command rule. */
+export function toAgyDenyRule(rule: string, platform = process.platform): string | null {
   if (AGY_ACTION.test(rule)) return rule;
   const m = rule.match(/^Bash\((.+?)(?::\*)?\)$/);
   if (!m) return null;
-  // agy command rules already prefix-match tokens, so a trailing ` *` wildcard is redundant
-  const prefix = m[1].trim().replace(/ \*$/, "");
-  if (!prefix) return null;
-  if (prefix.includes("*")) {
-    const pattern = prefix.split("*").map(escRegex).join(".*");
-    return `command(regex:${pattern})`;
+  const pattern = m[1].trim();
+  if (!pattern) return null;
+  // Claude's wildcard can span any number of arguments. Agy regexes on POSIX match one token at a
+  // time, so only the fixed prefix before the wildcard can be translated without narrowing the deny.
+  const wildcard = pattern.indexOf("*");
+  const prefix = wildcard === -1 ? pattern : pattern.slice(0, wildcard);
+  if (!prefix) return "command(*)";
+  const fixed = prefix.trimEnd();
+  const partialToken = prefix === fixed && (wildcard !== -1 || fixed.endsWith("/"));
+  // Agy's Windows matcher checks the full command line, including any arguments.
+  if (platform === "win32") {
+    const command = escRegex(fixed).replace(/\s+/g, "\\s+");
+    return `command(regex:${command}${partialToken ? ".*" : "(\\s+.*)?"})`;
   }
-  if (prefix.endsWith("/")) return `command(regex:${escRegex(prefix)}.*)`;
-  return `command(${prefix})`;
+  return partialToken ? `command(regex:${escRegex(fixed)}.*)` : `command(${fixed})`;
 }
 
 /** Hard-gate deny list for Antigravity CLI (`--settings` `permissions.deny`). */
-export function agyDenied(cfg: Cfg, override = false): string[] {
-  return [...new Set(claudeDisallowed(cfg, override).map(toAgyDenyRule).filter((r): r is string => !!r))];
+export function agyDenied(cfg: Cfg, override = false, platform = process.platform): string[] {
+  const rules = claudeDisallowed(cfg, override).map((rule) => toAgyDenyRule(rule, platform));
+  return [...new Set(rules.filter((r): r is string => !!r))];
 }

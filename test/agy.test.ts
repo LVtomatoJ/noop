@@ -14,28 +14,81 @@ const RESULT_OK = '{"event":"result","result":{"conversation_id":"c1","status":"
 const RESULT_REGION = '{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.","finished_reason":"error"}}';
 
 test("toAgyDenyRule and agyDenied enforce hard gates and relax approvable gates on override", () => {
-  expect(toAgyDenyRule("Bash(gh pr merge:*)")).toBe("command(gh pr merge)");
-  expect(toAgyDenyRule("Bash(gh api repos/:*)")).toBe("command(regex:gh api repos/.*)");
-  expect(toAgyDenyRule("Bash(rm -rf /:*)")).toBe("command(regex:rm -rf /.*)");
-  expect(toAgyDenyRule("Bash(git push * main)")).toBe("command(regex:git push .* main)");
-  expect(toAgyDenyRule("Bash(git push * main *)")).toBe("command(regex:git push .* main)");
-  expect(toAgyDenyRule("Bash(git push * +main)")).toBe("command(regex:git push .* \\+main)");
-  expect(toAgyDenyRule("command(kubectl delete)")).toBe("command(kubectl delete)");
-  expect(toAgyDenyRule("Write(/etc/*)")).toBeNull();
+  const translate = (rule: string) => toAgyDenyRule(rule, "linux");
+  expect(translate("Bash(gh pr merge:*)")).toBe("command(gh pr merge)");
+  expect(translate("Bash(gh api repos/:*)")).toBe("command(regex:gh api repos/.*)");
+  expect(translate("Bash(rm -rf /:*)")).toBe("command(regex:rm -rf /.*)");
+  expect(translate("Bash(git push * main)")).toBe("command(git push)");
+  expect(translate("Bash(git -C * push * main)")).toBe("command(git -C)");
+  expect(translate("Bash(curl https://example.test/* --output *)")).toBe("command(regex:curl https://example\\.test/.*)");
+  expect(translate("Bash(* publish)")).toBe("command(*)");
+  expect(translate("command(kubectl delete)")).toBe("command(kubectl delete)");
+  expect(translate("Write(/etc/*)")).toBeNull();
 
-  const cfg = { gates: { extra: ["Bash(kubectl delete:*)"] } } as any;
-  const full = agyDenied(cfg, false);
+  const cfg = { gates: { extra: ["Bash(kubectl * delete)", "command(npm access)"] } } as any;
+  const full = agyDenied(cfg, false, "linux");
   expect(full).toContain("command(gh pr merge)");
-  expect(full).toContain("command(regex:git push .* main)");
+  expect(full).toContain("command(git push)");
+  expect(full).toContain("command(git -C)");
   expect(full).toContain("command(gh repo delete)");
-  expect(full).toContain("command(kubectl delete)");
+  expect(full).toContain("command(kubectl)");
 
-  const relaxed = agyDenied(cfg, true);
+  const relaxed = agyDenied(cfg, true, "linux");
   expect(relaxed).not.toContain("command(gh pr merge)");
-  expect(relaxed).not.toContain("command(regex:git push .* main)");
+  expect(relaxed).not.toContain("command(git push)");
+  expect(relaxed).not.toContain("command(git -C)");
   expect(relaxed).toContain("command(gh repo delete)");
   expect(relaxed).toContain("command(pkill)");
-  expect(relaxed).toContain("command(kubectl delete)");
+  expect(relaxed).toContain("command(kubectl)");
+  expect(relaxed).toContain("command(npm access)");
+});
+
+test("agy push gates apply to token prefixes regardless of argument count", () => {
+  // Model agy's documented POSIX matcher for these unquoted test commands.
+  // It checks each subcommand and anchors each regex token independently.
+  const denies = (line: string, override = false) => {
+    return line.split(" && ").some((command) => {
+      const tokens = command.split(" ");
+      return agyDenied({} as any, override, "linux").some((rule) => {
+        if (rule === "command(*)") return true;
+        const [, regex, pattern] = rule.match(/^command\((regex:)?(.*)\)$/) ?? [];
+        if (!pattern) return false;
+        return pattern.split(" ").every((part, i) => tokens[i] !== undefined
+          && (regex ? new RegExp(`^(?:${part})$`).test(tokens[i]!) : part === tokens[i]));
+      });
+    });
+  };
+
+  for (const push of [
+    "git push origin main",
+    "cd . && git push origin main",
+    "git push -u origin main",
+    "git push origin HEAD:main --tags",
+    "git -C project push -u origin main",
+    "git push",
+    "git push origin agent/fix",
+  ]) {
+    expect([push, denies(push)]).toEqual([push, true]);
+    expect([push, denies(push, true)]).toEqual([push, false]);
+  }
+  for (const command of ["git status", "git checkout -b agent/fix", "noop push"]) {
+    expect([command, denies(command)]).toEqual([command, false]);
+  }
+});
+
+test("agy push gates match full command lines on Windows", () => {
+  const denies = (line: string, override = false) => agyDenied({} as any, override, "win32").some((rule) => {
+    const [, pattern] = rule.match(/^command\(regex:(.*)\)$/) ?? [];
+    return pattern ? new RegExp(`^(?:${pattern})$`).test(line) : rule === `command(${line})`;
+  });
+
+  for (const push of ["git push", "git push -u origin main", "git push origin HEAD:main --tags", "git -C project push origin main"]) {
+    expect([push, denies(push)]).toEqual([push, true]);
+    expect([push, denies(push, true)]).toEqual([push, false]);
+  }
+  expect(denies("noop push")).toBe(false);
+  expect(denies("git status")).toBe(false);
+  expect(denies("git push-extra")).toBe(false);
 });
 
 test("agy stream-json: parses init, tool steps, text deltas, result, and failures", () => {
@@ -78,13 +131,13 @@ test("agy command: stream-json stdin/stdout, session-only --settings with hard g
   expect(settings.toolPermission).toBe("always-proceed");
   expect(settings.allowNonWorkspaceAccess).toBe(true);
   expect(settings.artifactReviewPolicy).toBe("always-proceed");
-  expect(settings.permissions.deny).toContain("command(gh pr merge)");
-  expect(settings.permissions.deny).toContain("command(regex:git push .* main)");
+  expect(settings.permissions.deny).toContain(toAgyDenyRule("Bash(gh pr merge:*)"));
+  expect(settings.permissions.deny).toContain(toAgyDenyRule("Bash(git push * main)"));
 
   const overrideCmd = cliCommand("agy", {} as any, true);
   const overrideSettings = JSON.parse(overrideCmd[overrideCmd.indexOf("--settings") + 1]!);
-  expect(overrideSettings.permissions.deny).not.toContain("command(gh pr merge)");
-  expect(overrideSettings.permissions.deny).toContain("command(gh repo delete)");
+  expect(overrideSettings.permissions.deny).not.toContain(toAgyDenyRule("Bash(gh pr merge:*)"));
+  expect(overrideSettings.permissions.deny).toContain(toAgyDenyRule("Bash(gh repo delete:*)"));
 });
 
 test("agy accounts: a named account picks agy's signed-in account by name", () => {
