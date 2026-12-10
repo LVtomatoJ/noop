@@ -83,6 +83,13 @@ test("writes are validated once, then performed by the store's acts", async () =
   expect(readFileSync(join(DATA, "tasks/inbox/T-0190.md"), "utf8")).toContain("priority: urgent");
   expect((await runTool(st, "reassign_task", { id: "T-0190", agent: "lead" })).ok).toBe(true);
   expect(readFileSync(join(DATA, "tasks/inbox/T-0190.md"), "utf8")).toMatch(/agent: lead[\s\S]*Reassigned/);
+  // a title, open or finished: only the title changes
+  expect(await bad("rename_task", { id: "T-0999", title: "x" })).toContain("not found");
+  expect(await bad("rename_task", { id: "T-0190", title: "  " })).toContain("title required");
+  expect((await runTool(st, "rename_task", { id: "T-0100", title: "  Fix the\n typo " })).ok).toBe(true);
+  const renamed = readFileSync(join(DATA, "tasks/done/T-0100.md"), "utf8");
+  expect(renamed).toContain("title: Fix the typo");
+  expect(renamed).not.toContain("Reassigned");
   expect((await runTool(st, "remember", { text: "Scrollbars keep the system size.", file: "memory/taste.md" })).ok).toBe(true);
   expect(((await runTool(st, "remember", { text: "Scrollbars keep the system size.", file: "memory/taste.md" })) as any).data.note).toBe("already there");
   expect(readFileSync(join(DATA, "memory/taste.md"), "utf8")).toMatch(/- Scrollbars keep the system size\. _\(owner, \d{4}-\d\d-\d\d, via chat\)_\n$/);

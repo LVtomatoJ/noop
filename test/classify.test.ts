@@ -67,8 +67,15 @@ test("the production gateway 503 is not exhausted API credit", () => {
 test("concurrent quota failures retain one cooldown and notification key", () => {
   const until = new Date(Date.now() + 3600000).toISOString();
   expect(quotaCooldownUntil(until, "usage limit")).toBe(until);
-  expect(quotaCooldownUntil(until, "try again in 2h")).toBe(until);
+  expect(quotaCooldownUntil(until, "try again in 30m")).toBe(until);
+  expect(quotaCooldownUntil(until, "try again in 62m")).toBe(until);
   expect(Date.parse(quotaCooldownUntil("2000-01-01", "usage limit"))).toBeGreaterThan(Date.now());
+});
+
+test("a stated reset past a guessed cooldown replaces the guess", () => {
+  const guess = new Date(Date.now() + 3600000).toISOString();
+  const moved = Date.parse(quotaCooldownUntil(guess, "You've hit your 5-hour limit · try again in 3h 45m"));
+  expect(moved - Date.now()).toBeGreaterThan(3.7 * 3600000);
 });
 
 test("a network Anthropic refuses is neither a login nor a quota problem", () => {

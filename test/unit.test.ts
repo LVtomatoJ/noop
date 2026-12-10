@@ -249,6 +249,26 @@ test("quota/auth failover: same CLI's other account, then the other CLI, else no
   expect(failoverAccount(solo, { cli: "codex", name: "zz-test-c", dir: "" }, ["codex", "claude"], all)?.cli).toBe("claude");
 });
 
+test("a switched-off account is skipped by every pick and by failover, and comes back when switched on", async () => {
+  const { accounts, allAccounts, failoverAccount, pickAccount } = await import("../src/accounts");
+  const all = () => true;
+  const base = { accounts: [{ cli: "claude", name: "zz-test-a" }, { cli: "claude", name: "zz-test-b" }, { cli: "codex", name: "zz-test-c" }] } as any;
+  const off = { ...base, claude_accounts: { "zz-test-a": { enabled: false } } };
+  expect(accounts(off, "claude").map((a) => a.name)).toEqual(["zz-test-b"]);
+  expect(allAccounts(off, "claude").map((a) => a.name)).toEqual(["zz-test-a", "zz-test-b"]); // still listed on the machine page
+  expect(pickAccount(off, ["claude"])?.name).toBe("zz-test-b");
+  // failover from b never lands on the switched-off a
+  expect(failoverAccount(off, { cli: "claude", name: "zz-test-b", dir: "" }, ["claude"], all)?.cli).toBe("codex");
+  // every Claude account off: the CLI has none, a Claude-only member waits instead of running on one
+  const allOff = { ...base, claude_accounts: { "zz-test-a": { enabled: false }, "zz-test-b": { enabled: false } } };
+  expect(accounts(allOff, "claude")).toEqual([]);
+  expect(pickAccount(allOff, ["claude"])).toBeNull();
+  // Codex keys its switch as "codex.<name>", never a Claude account's same name
+  expect(accounts({ ...base, claude_accounts: { "zz-test-c": { enabled: false } } }, "codex").map((a) => a.name)).toEqual(["zz-test-c"]);
+  expect(accounts({ ...base, claude_accounts: { "codex.zz-test-c": { enabled: false } } }, "codex")).toEqual([]);
+  expect(pickAccount({ ...base, claude_accounts: { "zz-test-a": { enabled: true } } }, ["claude"])?.name).toBe("zz-test-a");
+});
+
 test("classify: OpenAI 'no credits remaining' is a quota wall, so codex work falls back", async () => {
   const { classify } = await import("../src/accounts");
   expect(classify("ERROR: stream disconnected before completion: You have no credits remaining. Add credits to continue using the API at https://platform.openai.com/settings/organization/billing/.")).toBe("quota");
@@ -865,6 +885,40 @@ test("gate_override relaxes only the approvable gates", () => {
     expect(relaxed).toContain(g);
 });
 
+// Claude Code's Bash rule matching as documented: `cmd:*` at the end is a legacy prefix rule; otherwise every `*` is a
+// wildcard over the rest of the (single, already split) subcommand.
+const ruleHits = (rule: string, command: string) => {
+  const body = rule.match(/^Bash\((.*)\)$/)![1]!;
+  if (body.endsWith(":*") && !body.slice(0, -2).includes("*")) return command.startsWith(body.slice(0, -2));
+  const re = body.split("*").map((p) => p.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*");
+  return new RegExp(`^${re}$`, "s").test(command);
+};
+
+test("every way of pushing to main or master is gated; agent branches and noop push are not", () => {
+  const deny = cliCommand("claude", {} as Cfg);
+  const rules = deny.filter((a) => a.startsWith("Bash("));
+  const gated = (c: string) => rules.some((r) => ruleHits(r, c));
+  for (const c of [
+    "git push origin main", "git push origin master", "git push -u origin main", "git push --set-upstream origin main",
+    "git push origin HEAD:main", "git push origin HEAD:refs/heads/main", "git push origin HEAD:master",
+    "git push origin agent/T-1-x:main", "git push origin +main", "git push origin +HEAD:main", "git push origin :main",
+    "git push origin refs/heads/main", "git push origin main --tags", "git push --force-with-lease origin HEAD:main",
+    "git push upstream main", "git -C /tmp/repo push origin HEAD:main", "git -C /tmp/repo push origin main",
+    "git push origin HEAD:refs/heads/master --no-verify", "git push origin +refs/heads/main", "git push --all origin",
+    "git push --mirror origin", "git push --force origin agent/x", "git push -f origin agent/x",
+  ]) expect([c, gated(c)]).toEqual([c, true]);
+  for (const c of [
+    "git push origin agent/T-J0438-push-gate", "git push -u origin agent/fix-main", "git push origin HEAD:agent/main-docs",
+    "git push origin HEAD:refs/heads/agent/x", "git push origin main-docs", "git -C /tmp/repo push origin agent/x",
+    "git push", "git pull --rebase origin main", "noop push", "noop push --dry-run", "git log origin/main",
+  ]) expect([c, gated(c)]).toEqual([c, false]);
+  // a `*` rule must never end in the legacy `:*`, or Claude Code would read its `*` literally
+  for (const r of rules) expect(r.includes("*") && /:\*\)$/.test(r) && r.slice(0, -3).includes("*")).toBe(false);
+  // an owner decision relaxes them like any other approvable gate
+  const relaxed = cliCommand("claude", {} as Cfg, true).filter((a) => a.startsWith("Bash("));
+  expect(relaxed.some((r) => ruleHits(r, "git push origin HEAD:main"))).toBe(false);
+});
+
 test("a model-emitted followup without a title cannot abort the run", async () => {
   const { asText, newTask, readDoc, P } = await import("../src/core");
   const { followupsOf } = await import("../src/cli");
@@ -886,7 +940,7 @@ test("a followup whose requires is a list or another non-string cannot abort the
   // an agent told "leave requires empty" sent `"requires": []`; `.split` on an array killed the worker three times
   // (each time after a long run, so the whole run was requeued)
   expect(read(newTask("empty list", "", { requires: [] as any })).requires).toBe("");
-  expect(read(newTask("listed", "", { requires: ["os:windows", " cli:claude "] as any })).requires).toBe("os:windows,cli:claude");
+  expect(read(newTask("listed", "", { requires: ["os:macos", " cli:claude "] as any })).requires).toBe("os:macos,cli:claude");
   expect(read(newTask("string still works", "", { requires: "os:macos, host:Mac" })).requires).toBe("os:macos,host:Mac");
   // the other string-typed fields come from the same untrusted JSON
   const odd = read(newTask("odd fields", "", { requires: 7 as any, repo: [] as any, agent: 3 as any, host: ["a"] as any, priority: { p: 1 } as any }));
@@ -1077,6 +1131,15 @@ test("pickTask: an exclusive task starts only on an idle host and, as the top ca
     expect(exclusiveRunning(me, new Set(["T-1"]))).toBeNull(); // only tasks this daemon is running count
     expect(exclusiveRunning("another-host")).toBeNull();
   } finally { rmSync(P("tasks", "active", "T-9043.md"), { force: true }); }
+});
+
+test("isExclusive: a task that requires the bench capability is exclusive whatever its weight", async () => {
+  const { isExclusive } = await import("../src/core");
+  expect(isExclusive({ weight: "normal", requires: "bench,gpu" })).toBe(true);
+  expect(isExclusive({ weight: "normal", requires: " gpu , bench" })).toBe(true);
+  expect(isExclusive({ weight: "exclusive", requires: "" })).toBe(true);
+  expect(isExclusive({ weight: "normal", requires: "os:linux,benchmark" })).toBe(false);
+  expect(isExclusive({ weight: "heavy" })).toBe(false);
 });
 
 test("pickTask: a higher-priority online machine with room takes the task first; a saturated one or a long wait does not hold it", async () => {

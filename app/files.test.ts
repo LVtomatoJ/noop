@@ -13,6 +13,15 @@ test("recentDocs lists the last 7 days of reports, newest first, once each", () 
   expect(docs[0].ts).toBe("2026-12-01T00:00:00Z");
 });
 
+test("recentDocs lists a report uploaded twice once, keeping the newest upload", () => {
+  const now = Date.parse("2026-12-07T06:00:00Z");
+  const docs = recentDocs([
+    { ts: "2026-12-07T01:53:00Z", attachments: ["/m/1796600000-2026-12-07-host.md"] },
+    { ts: "2026-12-07T01:56:00Z", attachments: ["/m/1796600180-2026-12-07-host.md"] },
+  ], now);
+  expect(docs.map((d) => d.path)).toEqual(["/m/1796600180-2026-12-07-host.md"]);
+});
+
 test("docTitle reads a report's first level-1 heading as plain text", () => {
   expect(docTitle("intro\n\n# GPUI Kit **pending** list (`T-12673`)\n\n## Later\n# Second")).toBe("GPUI Kit pending list (T-12673)");
   expect(docTitle("# [Plan](https://x.test) for Q4 #")).toBe("Plan for Q4");

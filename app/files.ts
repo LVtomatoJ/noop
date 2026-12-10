@@ -18,7 +18,8 @@ export const attachmentName = (url: string) => {
 export const RECENT_DOC_DAYS = 7;
 /**
  * The Markdown reports attached to `events` in the last `RECENT_DOC_DAYS` days, newest first, each file once: the list
- * the reader switches between.
+ * the reader switches between. A file uploaded again (a report rewritten after its first post) gets a new storage
+ * timestamp, so files are told apart by their display name and only the newest upload is listed.
  */
 export function recentDocs(events: { ts: string; attachments?: string[] }[], now = Date.now()): { path: string; name: string; ts: string }[] {
   const since = new Date(now - RECENT_DOC_DAYS * 86_400_000).toISOString();
@@ -28,9 +29,10 @@ export function recentDocs(events: { ts: string; attachments?: string[] }[], now
     const e = events[i];
     if (e.ts < since) break;
     for (const path of [...(e.attachments ?? [])].reverse()) {
-      if (!isDoc(path) || seen.has(path)) continue;
-      seen.add(path);
-      out.push({ path, name: attachmentName(path), ts: e.ts });
+      const name = attachmentName(path);
+      if (!isDoc(path) || seen.has(name)) continue;
+      seen.add(name);
+      out.push({ path, name, ts: e.ts });
     }
   }
   return out;

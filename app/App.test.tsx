@@ -182,7 +182,7 @@ describe("login", () => {
       },
     });
     await app.press("id:user-menu");
-    expect(app.shows("text:****")).toBe(true);
+    expect(app.shows("text:****")).toBe(false); // the account menu shows only the user name
     expect(app.shows("example")).toBe(false);
     await app.press("id:settings");
     await app.press("id:settings-tab-account");
@@ -236,6 +236,15 @@ describe("login", () => {
     expect(app.shows("Language")).toBe(true);
     await app.press("id:settings");
     await app.waitUntil(() => !app.shows("id:user-sheet"));
+  });
+  test("the iOS account sheet opens memory and closes", async () => {
+    const app = await open("./App.tsx", { storage: STORAGE, network: hub([]), width: 390, height: 844, platform: "ios" });
+    await app.press("label:Menu");
+    await app.press("id:user-menu");
+    await app.waitFor("id:user-sheet");
+    await app.press("id:menu-memory");
+    await app.waitUntil(() => !app.shows("id:user-sheet"));
+    await app.waitFor("id:rules");
   });
   for (const platform of ["android"] as const) {
     test(`the mobile account menu on ${platform} switches appearance and language`, async () => {
@@ -839,6 +848,64 @@ describe("channel", () => {
     await app.waitFor("早就做完了");
   });
 
+  test("insights: unchecked work by machine, newest first, ignore what is finished, one verify message per group, due experiments only", async () => {
+    const posts: { text: string }[] = [];
+    const dismissed: string[][] = [];
+    const app = await open("./App.tsx", {
+      storage: STORAGE, width: 1200, height: 800, platform: "macos",
+      network: {
+        ...hub(posts),
+        [`GET ${URL}/api/insights`]: { body: {
+          generated: ts(1),
+          verify: [
+            { key: "macos", ids: ["T-2002", "T-2003", "T-2004", "T-2005"], oldestDays: 9, oldest: [
+              { id: "T-2002", title: "修复登录页", days: 9 }, { id: "T-2003", title: "调整侧栏", days: 4 }, { id: "T-2004", title: "改按钮", days: 2 }], tasks: [
+              { id: "T-2002", title: "修复登录页", days: 9 }, { id: "T-2003", title: "调整侧栏", days: 4 }, { id: "T-2004", title: "改按钮", days: 2 }, { id: "T-2005", title: "换图标", days: 1 }] },
+            { key: "other", ids: ["T-2009"], oldestDays: 3 }, // from a main machine on the old version: not shown
+          ],
+          experiments: [
+            { name: "Nightly sweep", link: "", metric: "5 issues a week", kill: "2026-12-07", state: "running", current: "3 this week", daysLeft: 2 },
+            { name: "Later one", link: "", metric: "x", kill: "2026-12-30", state: "running", daysLeft: 20 },
+          ],
+        } },
+        [`GET ${URL}/api/tasks/get?*`]: { body: { id: "T-2002", title: "修复登录页", agent: "lead", state: "done", created: ts(1), runs: [] } },
+        [`POST ${URL}/api/insights/dismiss`]: (r: { body?: string | null }) => { dismissed.push(JSON.parse(r.body!).ids); return { body: { ok: true } }; },
+      },
+    });
+    await app.waitFor("Channel");
+    await app.press("label:Insights");
+    // newest first, even from a main machine that still sends them oldest first
+    await app.waitFor("换图标");
+    expect(app.shows("4 · oldest 9 days")).toBe(true);
+    expect(app.shows("修复登录页")).toBe(false);
+    await app.press("id:insight-verify-macos-more");
+    await app.waitFor("修复登录页");
+    await app.press("id:insight-task-T-2005-ignore");
+    await app.waitFor("3 · oldest 9 days");
+    expect(dismissed).toEqual([["T-2005"]]);
+    expect(app.shows("换图标")).toBe(false);
+    expect(app.shows("Other")).toBe(false);
+    expect(app.shows("2d left")).toBe(true);
+    expect(app.shows("Now：3 this week")).toBe(true);
+    expect(app.shows("Later one")).toBe(false);
+    await app.press("id:insight-verify-macos-send");
+    await app.waitFor("Sent");
+    expect(posts.at(-1)!.text).toContain("T-2002, T-2003, T-2004");
+    expect(posts.at(-1)!.text).not.toContain("T-2005");
+    await app.press("id:insight-task-T-2002");
+    await app.waitFor("Task T-2002");
+  });
+
+  test("insights: nothing to act on reads as one left-aligned line", async () => {
+    const app = await open("./App.tsx", {
+      storage: STORAGE, width: 1200, height: 800, platform: "macos",
+      network: { ...hub([]), [`GET ${URL}/api/insights`]: { body: { generated: ts(1), verify: [], experiments: [] } } },
+    });
+    await app.waitFor("Channel");
+    await app.press("label:Insights");
+    await app.waitFor("Nothing needs you");
+  });
+
   test("all tasks: Return searches, the result line names the query, and clearing brings every task back", async () => {
     const row = (i: number) => ({ id: `T-${1000 + i}`, title: `旧任务 ${i}`, agent: "lead", state: "done", updated: ts(1) });
     const app = await open("./App.tsx", {
@@ -976,6 +1043,34 @@ describe("channel", () => {
     expect(app.shows("id:finish-task")).toBe(true);
   });
 
+  test("a task's title is renamed in place on its page", async () => {
+    const renames: unknown[] = [];
+    const task = { id: "T-0098", title: "整理设置页的布局草稿", agent: "lead", state: "nohost", needs: "os:windows", created: ts(40), updated: ts(40) };
+    const app = await open("./App.tsx", {
+      storage: STORAGE, width: 1200, height: 800, platform: "macos",
+      network: { ...hub([]), [`GET ${URL}/api/status`]: { body: { ...status, recent: [task, ...status.recent] } },
+        [`POST ${URL}/api/tasks/rename`]: (r: { body?: string | null }) => { renames.push(JSON.parse(r.body!)); return { body: { ok: true } }; } },
+    });
+    await app.waitFor("id:side-queued");
+    await app.press("label:T-0098 · Waiting for a machine");
+    await app.waitFor("id:task-title");
+    await app.press("id:rename-task");
+    await app.waitFor("id:task-title-input");
+    expect(app.value("id:task-title-input")).toBe("整理设置页的布局草稿");
+    await app.clear("id:task-title-input");
+    await app.type("id:task-title-input", "整理设置页布局");
+    await app.press("id:task-title-save");
+    await app.waitUntil(() => renames.length === 1);
+    expect(renames[0]).toEqual({ id: "T-0098", title: "整理设置页布局" });
+    await app.waitUntil(() => !app.shows("id:task-title-input"));
+    // Esc leaves the editor, not the page
+    await app.press("id:rename-task");
+    await app.waitFor("id:task-title-input");
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => !app.shows("id:task-title-input"));
+    expect(app.shows("id:task-title")).toBe(true);
+  });
+
   test("a routine run waiting on something slow stays in the list, and can be cancelled", async () => {
     const parked = { id: "T-0236", title: "macos-check · 2026-11-04 10:00", agent: "rust-maintainer", state: "parked", started: ts(40), updated: ts(40) };
     const app = await open("./App.tsx", {
@@ -987,7 +1082,7 @@ describe("channel", () => {
     await app.waitFor("id:cancel-task");
   });
 
-  test("settings offers a shell update after OTA, and it opens NSH's update window with the release notes", async () => {
+  test("a downloaded OTA keeps its restart while settings offers the newer shell in NSH's update window", async () => {
     const calls: string[] = [];
     const prompts: unknown[] = [];
     let downloads = 0;
@@ -1012,7 +1107,8 @@ describe("channel", () => {
     expect(calls).toEqual(["package-check", "package-download", "shell-check"]);
     expect(downloads).toBe(0);
     expect(app.shows("id:shell-update-dot")).toBe(true);
-    expect(app.shows("id:app-update")).toBe(false);
+    // The OTA is not hidden behind the shell: the sidebar still restarts into it.
+    expect(app.shows("id:app-update")).toBe(true);
     await app.press("label:Update shell to 0.3.19");
     // NSH's window shows the notes, then downloads and installs; the button itself downloads nothing.
     await app.waitUntil(() => prompts.some((o) => (o as { quiet?: boolean }).quiet === false));
@@ -1192,6 +1288,20 @@ describe("images", () => {
     expect(app.openedUrls()[1]).toBe(`${secure}/media/1794484440777-report.md?token=tok`);
   });
 
+  test("images page in one row and each file gets its own line below it", async () => {
+    const mixed = {
+      id: "f2", ts: ts(8), from: "lead@mac", kind: "notice", text: "图表",
+      attachments: ["/media/1-a.png", "/media/2-b.png", "/media/3-report.md", "/media/4-verify.log"],
+    };
+    const app = await open("./App.tsx", { ...desk, network: hub([], [mixed]) });
+    await app.waitFor("id:doc-attachment");
+    expect(app.count("id:media-row")).toBe(1);
+    expect(app.count("id:file-attachment")).toBe(1);
+    // the row pages only the two images; the report and the log are cards outside it
+    expect(app.count("id:media-row >> id:doc-attachment")).toBe(0);
+    expect(app.count("id:media-row >> id:file-attachment")).toBe(0);
+  });
+
   test("a zoomed image pages through its message's images in a loop", async () => {
     const shots = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png", "/media/2-b.png"] };
     const app = await open("./App.tsx", { ...desk, network: { ...hub([], [shots]) } });
@@ -1202,6 +1312,56 @@ describe("images", () => {
     await app.waitFor("text:2 / 2");
     await app.press("id:image-next");
     await app.waitFor("text:1 / 2");
+  });
+
+  test("on a phone the zoomed images page by swipe, without side arrows", async () => {
+    const shots = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png", "/media/2-b.png"] };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 390, height: 844, platform: "ios", network: { ...hub([], [shots]) } });
+    await app.waitFor("label:View full size");
+    await app.press("label:View full size >> nth=0");
+    await app.waitFor("text:1 / 2");
+    expect(app.shows("id:image-prev")).toBe(false);
+    expect(app.shows("id:image-next")).toBe(false);
+    await app.drag("label:Close image >> nth=0", { x: -300, y: 0 });
+    await app.waitFor("text:2 / 2");
+  });
+
+  test("desktops get zoom buttons over an image that fills the page; at full view a press still closes it", async () => {
+    // (a headless run does not zoom: the zoom itself was checked in a macOS window, PR #548)
+    const shot = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png"] };
+    const app = await open("./App.tsx", { ...desk, network: { ...hub([], [shot]) } });
+    await app.waitFor("label:View full size");
+    await app.press("label:View full size");
+    await app.waitFor("id:image-zoom-in");
+    expect(app.shows("id:image-zoom-out")).toBe(true);
+    const page = app.layout("id:image-zoom-0")!;
+    const img = app.layout("label:Close image")!;
+    expect(Math.abs(img.width - page.width)).toBeLessThan(1);
+    expect(Math.abs(img.height - page.height)).toBeLessThan(1);
+    await app.press("label:Close image");
+    await app.waitFor("id:image-viewer", { state: "gone" });
+  });
+
+  test("phones have no zoom buttons: images zoom by pinch", async () => {
+    const shot = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png"] };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 390, height: 844, platform: "ios", network: { ...hub([], [shot]) } });
+    await app.waitFor("label:View full size");
+    await app.press("label:View full size >> nth=0");
+    await app.waitFor("id:image-zoom-0");
+    expect(app.shows("id:image-zoom-in")).toBe(false);
+  });
+
+  test("a zoomed image fills the window, centered", async () => {
+    const shot = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png"] };
+    const app = await open("./App.tsx", { ...desk, network: { ...hub([], [shot]) } });
+    await app.waitFor("label:View full size");
+    await app.press("label:View full size");
+    await app.waitFor("id:image-viewer");
+    const v = app.layout("id:image-viewer")!;
+    const root = { x: 0, width: 1200 };
+    console.log("viewer", JSON.stringify(v), "root", JSON.stringify(root));
+    // equal margins left and right: the viewer is not pushed to one side
+    expect(Math.abs(v.x - root.x - (root.x + root.width - v.x - v.width))).toBeLessThan(1);
   });
 
   test("a video is a still with a play badge that plays full size in the viewer, paged with its message's images", async () => {
@@ -1743,6 +1903,29 @@ describe("team settings", () => {
     expect(puts).toEqual([{ fleet: { host_priority: { mini: 2 } } }]);
   });
 
+  test("edits a machine's tags", async () => {
+    const puts: unknown[] = [];
+    let view = { current: {} as Record<string, unknown>, effective: { agents: [], autonomy: "onboarding", routines: [], max_parallel: 2, hosts: [{ host: "mini", priority: 0, primary: true, tags: [], caps: ["os:macos", "host:mini", "cli:gh", "ios", "android"] }, { host: "box", priority: 0, tags: ["bench"], caps: ["os:linux", "bench"] }] }, options: { clis: [], autonomy: [] } };
+    const app = await open("./App.tsx", {
+      storage: STORAGE, width: 1200, height: 800, platform: "macos",
+      network: {
+        ...hub([]),
+        [`GET ${URL}/api/settings`]: () => ({ body: view }),
+        [`PUT ${URL}/api/settings`]: (r: { body?: string | null }) => { puts.push(JSON.parse(r.body!)); return { body: view }; },
+      },
+    });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-parallel");
+    await app.waitFor("text:Machine tags");
+    await app.waitFor("id:tags-row-mini");
+    await app.type("id:tags-mini", "Android, windows-vm");
+    expect(puts).toEqual([]); // typing stays a draft
+    await app.press("id:tags-save");
+    await app.waitUntil(() => puts.length === 1);
+    expect(puts).toEqual([{ fleet: { host_tags: { mini: ["android", "windows-vm"] } } }]);
+  });
+
   test("picks how long images are kept", async () => {
     const puts: unknown[] = [];
     let view = { current: {} as Record<string, unknown>, effective: { agents: [], autonomy: "onboarding", routines: [], max_parallel: 2 }, options: { clis: [], autonomy: [] } };
@@ -2174,7 +2357,7 @@ describe("phones", () => {
       await app.waitFor("id:composer");
       await app.press("id:settings-top");
       await app.waitFor("id:phone-settings");
-      for (const t of ["Notifications", "Members", "Routines", "Parallelism", "Commands", "MCP", "Claude", "Storage", "Version", "Rules & memory"]) expect(app.shows(`id:phone-settings >> text:${t}`)).toBe(true);
+      for (const t of ["Notifications", "Members", "Routines", "Parallelism", "Commands", "MCP", "AI accounts", "Storage", "Version", "Rules & memory"]) expect(app.shows(`id:phone-settings >> text:${t}`)).toBe(true);
       // The connection opens the index as a card: the server and its status.
       expect(app.shows("id:phone-settings >> id:settings-section-account >> text:****")).toBe(true);
       // The index lists sections only; their rows live on the pages they push.
@@ -2313,11 +2496,12 @@ describe("rules and memory", () => {
     return routes;
   }
 
-  test("desktop: the sidebar opens the grouped list; an item renders its markdown", async () => {
+  test("desktop: the account menu opens the grouped list; an item renders its markdown", async () => {
     const reads: string[] = [];
     const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: rulesServer(reads) });
     await app.waitFor("id:composer");
-    await app.press("label:Memory");
+    await app.press("id:user-menu");
+    await app.press("id:menu-memory");
     await app.waitFor("id:rules-policies");
     for (const t of ["Rules", "My preferences", "Agents", "Precedents", "fleet", "projects/app", "owner", "dev · Profile", "dev · Memory", "Nothing yet"]) expect(app.shows(`id:rules >> text:${t}`)).toBe(true);
     expect(app.shows("text:notes")).toBe(false);
@@ -2336,7 +2520,8 @@ describe("rules and memory", () => {
       network: { ...rulesServer([]), [`GET ${URL}/api/files/list?prefix=${enc("decisions/closed/")}`]: { body: { files: precedentList } } },
     });
     await app.waitFor("id:composer");
-    await app.press("label:Memory");
+    await app.press("id:user-menu");
+    await app.press("id:menu-memory");
     await app.waitFor("id:rules-decisions");
     expect(app.shows("id:rule-memory/owner.md")).toBe(true);
     expect(app.shows("id:rule-memory/archive/taste-2026-11-27.md")).toBe(false);
@@ -2567,23 +2752,251 @@ describe("commands", () => {
     await app.press("id:secret-delete");
     await app.waitUntil(() => sent.length === 2);
     expect(sent[1]).toEqual({ name: "GITHUB_TOKEN", value: null });
-    // Claude credentials live in their own tab, not under MCP
-    expect(app.count("id:claude-key-set-ANTHROPIC_API_KEY")).toBe(0);
+    // AI accounts live in their own tab, not under MCP
     await app.press("id:settings-tab-claude");
     expect(app.count("id:secret-row-GITHUB_TOKEN")).toBe(0);
-    // an unset Claude credential: its Set button opens the editor under the variable's name, with nothing to delete yet
-    await app.press("id:claude-key-set-ANTHROPIC_API_KEY");
-    await app.waitFor("id:secret-editor");
-    await app.waitFor("text:Set API Key");
-    expect(app.count("id:secret-delete")).toBe(0);
-    await app.type("id:secret-value", "sk-ant-live");
-    await app.press("id:secret-save");
+    // no fixed Claude login / API Key / Base URL rows: an account is added like any other, Codex sits beside it
+    expect(app.count("id:account-api")).toBe(0);
+    await app.waitFor("id:account-codex.default");
+    await app.press("id:account-new");
+    await app.waitFor("id:account-editor");
+    await app.type("id:account-name", "gateway");
+    await app.press("text:Claude API Key");
+    await app.type("id:account-key", "sk-ant-live");
+    await app.type("id:account-base", "https://gw.example.com");
+    await app.press("id:account-save");
+    await app.waitUntil(() => sent.length === 4);
+    expect(sent.slice(2)).toEqual([{ name: "CLAUDE_ACCOUNT_GATEWAY_API_KEY", value: "sk-ant-live" }, { name: "CLAUDE_ACCOUNT_GATEWAY_BASE_URL", value: "https://gw.example.com" }]);
+    await app.waitFor("id:account-gateway");
+    expect(app.count("id:secret-row-CLAUDE_ACCOUNT_GATEWAY_API_KEY")).toBe(0);
+  });
+
+  test("settings edits a Claude API account's one key and one host in place", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    const sent: any[] = [], asked: any[] = [];
+    let keys: { name: string; updated: string }[] = [
+      { name: "CLAUDE_ACCOUNT_GW_API_KEY", updated: "2026-12-01T00:00:00Z" },
+      { name: "CLAUDE_ACCOUNT_GW_BASE_URL", updated: "2026-12-01T00:00:00Z" },
+    ];
+    const vals: Record<string, string> = { CLAUDE_ACCOUNT_GW_API_KEY: "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-wxyz", CLAUDE_ACCOUNT_GW_BASE_URL: "https://a.example.com" };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
+      [`POST ${URL}/api/secrets/reveal`]: (r: { body?: string | null }) => {
+        const b = JSON.parse(r.body!); asked.push(b.names);
+        return { body: { values: Object.fromEntries((b.names as string[]).filter((n) => vals[n]).map((n) => [n, vals[n]])) } };
+      },
+      [`PUT ${URL}/api/secrets`]: (r: { body?: string | null }) => {
+        const b = JSON.parse(r.body!); sent.push(b);
+        keys = keys.filter((k) => k.name !== b.name);
+        if (b.value) { keys.push({ name: b.name, updated: "2026-12-07T00:00:00Z" }); vals[b.name] = b.value; }
+        return { body: { secrets: keys } };
+      },
+    } });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-claude");
+    await app.waitFor("text:Claude · API Key · Host · priority 0");
+    // the list row shows the key's first and last characters, only the middle hidden, so accounts can be told apart
+    await app.waitFor("id:account-peek-gw");
+    expect(app.shows("text:sk-ant-api03-AbCd••••wxyz")).toBe(true);
+    expect(asked[0]).toEqual(["CLAUDE_ACCOUNT_GW_API_KEY"]);
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/account-peek.png`);
+    await app.press("id:account-gw");
+    await app.waitFor("id:account-keys");
+    // stored values come back as labels: the host in full, the key masked until shown
+    await app.waitFor("text:https://a.example.com");
+    expect(asked.at(-1).sort()).toEqual(["CLAUDE_ACCOUNT_GW_API_KEY", "CLAUDE_ACCOUNT_GW_BASE_URL"]);
+    expect(app.count("text:sk-ant-api03-AbCd••••wxyz")).toBe(2); // the list row and the editor
+    expect(app.shows("text:sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-wxyz")).toBe(false);
+    await app.press("id:account-cred-claude_account_gw_api_key-show");
+    await app.waitFor("text:sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-wxyz");
+    // the only key cannot be deleted on its own (Delete removes the account)
+    expect(app.count("id:account-cred-claude_account_gw_api_key-delete")).toBe(0);
+    // one key and one host per account: nothing to add beside them
+    expect(app.count("id:account-add-key")).toBe(0);
+    expect(app.count("id:account-add-base")).toBe(0);
+    // Edit turns the key into a field showing the full stored value, not dots
+    await app.press("id:account-cred-claude_account_gw_api_key-edit");
+    expect(app.value("id:account-cred-claude_account_gw_api_key-input")).toBe("sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-wxyz");
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/account-key-edit.png`);
+    // Edit turns the host into a field holding its old value
+    await app.press("id:account-cred-claude_account_gw_base_url-edit");
+    expect(app.value("id:account-cred-claude_account_gw_base_url-input")).toBe("https://a.example.com");
+    await app.clear("id:account-cred-claude_account_gw_base_url-input");
+    await app.type("id:account-cred-claude_account_gw_base_url-input", "https://a2.example.com");
+    await app.press("id:account-save");
+    await app.waitUntil(() => sent.length === 1);
+    expect(sent).toEqual([{ name: "CLAUDE_ACCOUNT_GW_BASE_URL", value: "https://a2.example.com" }]);
+    await app.waitUntil(() => app.count("id:account-editor") === 0);
+    // an untouched editor writes no credential
+    await app.press("id:account-gw");
+    await app.waitFor("text:https://a2.example.com");
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/one-key-editor.png`);
+    await app.press("id:account-save");
+    await app.waitUntil(() => app.count("id:account-editor") === 0);
+    expect(sent.length).toBe(1);
+  });
+
+  test("saving an account left with numbered keys from 1.2.11 keeps one key under the plain name", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    const sent: any[] = [];
+    let keys: { name: string; updated: string }[] = [
+      { name: "CLAUDE_ACCOUNT_SE_API_KEY_2", updated: "2026-12-07T00:00:00Z" },
+      { name: "CLAUDE_ACCOUNT_SE_API_KEY_3", updated: "2026-12-07T00:00:00Z" },
+      { name: "CLAUDE_ACCOUNT_SE_BASE_URL", updated: "2026-12-07T00:00:00Z" },
+    ];
+    const vals: Record<string, string> = { CLAUDE_ACCOUNT_SE_API_KEY_2: "sk-two", CLAUDE_ACCOUNT_SE_API_KEY_3: "sk-three", CLAUDE_ACCOUNT_SE_BASE_URL: "https://gw.example.com" };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
+      [`POST ${URL}/api/secrets/reveal`]: (r: { body?: string | null }) => {
+        const b = JSON.parse(r.body!);
+        return { body: { values: Object.fromEntries((b.names as string[]).filter((n) => vals[n]).map((n) => [n, vals[n]])) } };
+      },
+      [`PUT ${URL}/api/secrets`]: (r: { body?: string | null }) => {
+        const b = JSON.parse(r.body!); sent.push(b);
+        keys = keys.filter((k) => k.name !== b.name);
+        if (b.value) { keys.push({ name: b.name, updated: "2026-12-07T00:00:00Z" }); vals[b.name] = b.value; }
+        return { body: { secrets: keys } };
+      },
+    } });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-claude");
+    await app.waitFor("text:Claude · API Key · Host · priority 0");
+    await app.press("id:account-se");
+    // the key in use (the lowest number) is the one shown
+    await app.waitFor("id:account-cred-claude_account_se_api_key_2-show");
+    expect(app.count("id:account-cred-claude_account_se_api_key_3-show")).toBe(0);
+    await app.waitFor("text:https://gw.example.com");
+    await app.press("id:account-save");
     await app.waitUntil(() => sent.length === 3);
-    expect(sent[2]).toEqual({ name: "ANTHROPIC_API_KEY", value: "sk-ant-live" });
-    await app.waitUntil(() => app.count("id:claude-key-set-ANTHROPIC_API_KEY") === 0);
-    // once set, pressing anywhere on its row replaces it
-    await app.press("id:claude-key-ANTHROPIC_API_KEY");
-    await app.waitFor("text:Replace API Key");
+    expect(sent).toEqual([
+      { name: "CLAUDE_ACCOUNT_SE_API_KEY", value: "sk-two" },
+      { name: "CLAUDE_ACCOUNT_SE_API_KEY_2", value: null },
+      { name: "CLAUDE_ACCOUNT_SE_API_KEY_3", value: null },
+    ]);
+    expect(keys.map((k) => k.name).sort()).toEqual(["CLAUDE_ACCOUNT_SE_API_KEY", "CLAUDE_ACCOUNT_SE_BASE_URL"]);
+  });
+
+  test("AI accounts show what the machines report, and a machine lists its accounts by the same names", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    const keys = [{ name: "CLAUDE_ACCOUNT_GW_API_KEY", updated: "2026-12-01T00:00:00Z" }];
+    const st = { ...status, hosts: [{ ...status.hosts[0], accounts: [
+      { cli: "claude", name: "gw", label: "Gateway", auth: "api", mode: "auto", identity: "gw.example.com", state: "cooldown", until: ts(90) },
+      { cli: "codex", name: "default", auth: "oauth", mode: "auto", state: "ok", active: true },
+    ] }] };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/status`]: { body: st },
+      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
+    } });
+    await app.press("label:Load 42% · Disk 120 GB free · 1 running");
+    await app.waitFor("id:auth-row-claude-gw");
+    // the name from Settings, then how it signs in; no "Available" badge on every idle row
+    expect(app.shows("text:Gateway")).toBe(true);
+    expect(app.shows("text:API Key · gw.example.com")).toBe(true);
+    expect(app.shows("text:Available")).toBe(false);
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-claude");
+    await app.waitFor("id:account-status-gw-cooldown");
+    await app.waitFor("id:account-status-codex.default-active");
+    expect(app.shows("text:In use · linux-box")).toBe(true);
+    // no switch on the rows: pausing lives in the editor
+    expect(app.count("id:account-enabled-gw")).toBe(0);
+  });
+
+  test("an account's cooldown names the machines cooling and drops one already over", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    const keys = [{ name: "CLAUDE_ACCOUNT_GW_API_KEY", updated: "2026-12-01T00:00:00Z" }, { name: "CLAUDE_ACCOUNT_OLD_API_KEY", updated: "2026-12-01T00:00:00Z" }];
+    const h = status.hosts[0];
+    const st = { ...status, hosts: [
+      { ...h, accounts: [
+        { cli: "claude", name: "gw", auth: "api", mode: "auto", state: "cooldown", until: ts(90) },
+        { cli: "claude", name: "old", auth: "api", mode: "auto", state: "cooldown", until: ts(30) },
+      ] },
+      { ...h, host: "mac-box", accounts: [
+        { cli: "claude", name: "gw", auth: "api", mode: "auto", state: "ok", active: true },
+        { cli: "claude", name: "old", auth: "api", mode: "auto", state: "ok" },
+      ] },
+    ] };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/status`]: { body: st },
+      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
+    } });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-claude");
+    await app.waitFor("id:account-status-gw-cooldown");
+    expect(app.shows("text:In use · mac-box")).toBe(true);
+    expect(app.shows("text:/^Cooling down · linux-box until /")).toBe(true);
+    // the heartbeat still says "cooldown" but its time is over: no badge claiming a past time
+    expect(app.count("id:account-status-old-cooldown")).toBe(0);
+  });
+
+  test("settings renames a Claude account and sets its priority", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    const keys = [{ name: "CLAUDE_ACCOUNT_HUACNLEE_APPLY_TOKEN", updated: "2026-12-05T00:00:00Z" }];
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
+    } });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-claude");
+    await app.press("id:account-huacnlee_apply");
+    await app.waitFor("id:account-label");
+    // the token shows as a label (masked when its value can be read, else when it was saved), not as an empty field
+    expect(app.count("id:account-token")).toBe(0);
+    await app.waitFor("id:account-cred-claude_account_huacnlee_apply_token");
+    // the on/off switch lives in the editor, not on the list row
+    expect(app.count("id:account-enabled")).toBe(1);
+    // the current name and priority are filled in, not only shown as placeholders
+    expect(app.value("id:account-label")).toBe("huacnlee_apply");
+    expect(app.value("id:account-priority")).toBe("0");
+    // Escape closes the dialog and stays on the settings page
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => app.count("id:account-label") === 0);
+    expect(app.count("id:account-huacnlee_apply")).toBe(1);
+    await app.press("id:account-huacnlee_apply");
+    await app.waitFor("id:account-label");
+    await app.clear("id:account-label");
+    await app.type("id:account-label", "Longbridge");
+    await app.clear("id:account-priority");
+    await app.type("id:account-priority", "5");
+    await app.press("id:account-save");
+    await app.waitUntil(() => puts.some((p) => p.claude_accounts));
+    expect(puts.find((p) => p.claude_accounts).claude_accounts).toEqual({ huacnlee_apply: { label: "Longbridge", priority: 5 } });
+    // Codex is configured the same way
+    await app.press("id:account-codex.default");
+    await app.clear("id:account-priority");
+    await app.type("id:account-priority", "-1");
+    await app.press("id:account-save");
+    await app.waitUntil(() => puts.some((p) => p.claude_accounts?.["codex.default"]));
+    expect(puts.find((p) => p.claude_accounts?.["codex.default"]).claude_accounts).toEqual({ "codex.default": { label: "", priority: -1 } });
+    // pausing an account is done in its editor and saved with it; the list row only says "Paused"
+    await app.waitUntil(() => app.count("id:account-editor") === 0);
+    expect(app.count("id:account-enabled-huacnlee_apply")).toBe(0);
+    await app.press("id:account-huacnlee_apply");
+    await app.waitFor("id:account-enabled");
+    await app.press("id:account-enabled");
+    await app.press("id:account-save");
+    await app.waitUntil(() => puts.some((p) => p.claude_accounts?.huacnlee_apply?.enabled === false));
+    expect(puts.find((p) => p.claude_accounts?.huacnlee_apply?.enabled === false).claude_accounts.huacnlee_apply.enabled).toBe(false);
+    await app.waitFor("id:account-status-huacnlee_apply-paused");
+    // Antigravity sits beside them, signed in on each machine
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/accounts.png`);
+    await app.press("id:account-agy.default");
+    await app.waitFor("text:Antigravity · each machine's own sign-in");
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/agy-editor.png`);
+    await app.clear("id:account-priority");
+    await app.type("id:account-priority", "2");
+    await app.press("id:account-save");
+    await app.waitUntil(() => puts.some((p) => p.claude_accounts?.["agy.default"]));
+    expect(puts.find((p) => p.claude_accounts?.["agy.default"]).claude_accounts).toEqual({ "agy.default": { label: "", priority: 2 } });
   });
 
   test("settings connects Slack: turn it on, paste the two tokens, and set what Noop may answer", async () => {
@@ -2953,52 +3366,3 @@ describe("decision notification", () => {
   }
 });
 
-describe("briefing", () => {
-  const briefs = [
-    { id: "b1", ts: ts(10), from: "lead@mac", kind: "notice", ref: "T-0201", brief: { tag: "asked" }, text: "Weekly plan is ready" },
-    { id: "b2", ts: ts(11), from: "hub", kind: "decision", ref: "D-0201", brief: { tag: "decide" }, text: "Merge #12?", options: ["A: merge", "B: wait"] },
-    { id: "b3", ts: ts(12), from: "reviewer@mac", kind: "notice", ref: "T-0202", brief: { tag: "flag", reason: "risk", why: "Release CI is broken", agent: "reviewer" }, text: "Release CI fails on every tag" },
-  ];
-  test("unread briefs are counted on the header button", async () => {
-    // marked unread by hand, so the chat showing them does not read them
-    const app = await open("./App.tsx", { storage: { ...STORAGE, "hub.markedUnread": JSON.stringify(["b1", "b2", "b3"]) }, width: 1200, height: 800, platform: "macos", network: hub([], briefs) });
-    await app.waitFor("id:briefing-count");
-    expect(app.shows("id:briefing-count >> text:3")).toBe(true);
-    await app.press("id:briefing-open");
-    await app.waitFor("id:briefing");
-    // reading them in the Briefing reads them in the chat too
-    await app.waitUntil(() => !app.shows("id:briefing-count"), { timeout: 5000 });
-    expect(app.shows("text:All read")).toBe(true);
-  });
-
-  test("the header shows unread briefs; the panel reads them in order and sends feedback on flags", async () => {
-    const app = await open("./App.tsx", {
-      storage: STORAGE, width: 1200, height: 800, platform: "macos",
-      network: { ...hub([], briefs), [`POST ${URL}/api/briefing/feedback`]: { body: { ok: true } } },
-    });
-    // the chat reads what it shows, and the Briefing shares that read state
-    await app.waitFor("id:briefing-open");
-    await app.press("id:briefing-open");
-    await app.waitFor("id:briefing");
-    expect(app.shows("text:Weekly plan is ready")).toBe(true);
-    expect(app.shows("text:Release CI is broken")).toBe(true);
-    expect(app.shows("text:You asked")).toBe(true);
-    expect(app.shows("text:Your call")).toBe(true);
-    await app.waitUntil(() => app.shows("text:All read"), { timeout: 5000 });
-    await app.press("id:brief-noise-b3");
-    await app.waitUntil(() => app.requests().some((r) => r.method === "POST" && r.url.endsWith("/api/briefing/feedback")));
-    const sent = app.requests().find((r) => r.url.endsWith("/api/briefing/feedback"))!;
-    expect(JSON.parse(sent.body!)).toEqual({ agent: "reviewer", useful: false });
-    expect(app.shows("id:brief-noise-b1")).toBe(false); // only an agent's own flag can be rated
-    await app.press("id:briefing-close");
-    await app.waitUntil(() => !app.shows("id:briefing"));
-  });
-
-  test("on a phone the Briefing opens as a sheet", async () => {
-    const app = await open("./App.tsx", { storage: STORAGE, width: 390, height: 844, network: hub([], briefs) });
-    await app.waitFor("id:briefing-open");
-    await app.press("id:briefing-open");
-    await app.waitFor("id:doc-sheet");
-    await app.waitFor("id:briefing");
-  });
-});

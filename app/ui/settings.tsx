@@ -11,12 +11,19 @@ export const cardEdge = () => alpha(colors.text, 0.08);
 
 /**
  * A titled group of settings items on one card, as the system's Settings: a bold title above, the rows on one filled
- * surface with no edge, and the `hint` as a footnote under it.
+ * surface with no edge, and the `hint` as a footnote under it. `aside` sits at the title's end (a count, a quiet action);
+ * an empty `title` leaves the card under the page's own heading.
  */
-export function SettingsGroup(props: { title: string; hint?: string; children: JSX.Element }) {
+export function SettingsGroup(props: { title: string; hint?: string; aside?: JSX.Element; testID?: string; children: JSX.Element }) {
+  const title = () => <Text style={{ paddingHorizontal: 4, fontSize: 14.5, fontWeight: "600", color: colors.text }}>{props.title}</Text>;
   return (
-    <View style={{ gap: 8 }}>
-      <Text style={{ paddingHorizontal: 4, fontSize: 14.5, fontWeight: "600", color: colors.text }}>{props.title}</Text>
+    <View testID={props.testID} style={{ gap: 8 }}>
+      {props.aside ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <View style={{ flex: 1 }}>{title()}</View>
+          {props.aside}
+        </View>
+      ) : props.title ? title() : null}
       <View style={{ borderRadius: corner.field + 4, borderCurve: "continuous", backgroundColor: cardFill(), overflow: "hidden" }}>{props.children}</View>
       {props.hint ? <Text style={{ paddingHorizontal: 4, fontSize: 12.5, lineHeight: 18, color: colors.muted }}>{props.hint}</Text> : null}
     </View>

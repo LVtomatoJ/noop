@@ -18,16 +18,17 @@ import { basename, dirname, join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { type AccountInfo, type AuthMode, AUTH_FILE, accountsInfo, validMode } from "./accounts";
 import { cliCommand, startModel } from "./runner";
-import { type Cfg, DATA, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, hostName, hostPriority, locked, list, loadConfig, onlineHosts, readDoc, UPDATE_REQUEST } from "./core";
+import { type Cfg, DATA, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, hostName, hostPriority, ownerTags, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc, UPDATE_REQUEST } from "./core";
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "../cloud/src/uploads";
 import { timingSafeEqual } from "node:crypto";
 import { readable, validPath } from "../cloud/src/files";
+import { dismissVerify, insights } from "./insights";
 import { channelDigest, channelsView, parseTaskBody, taskHistory, taskInfo } from "../cloud/src/tools";
 import { channels, updateChannel } from "./channels";
 import { localStore } from "./brain";
 import { type Brief, briefFeedback } from "./briefing";
 import { ensureWebClient } from "./webclient";
-import { localSecretList, localSecretPut } from "./secrets";
+import { localSecretList, localSecretPut, localSecretReveal } from "./secrets";
 import { checkSlack, OLD_MARK, SLACK_MANIFEST, slackOn, slackStatus } from "./slack";
 import { type McpServer, mcpProblem, mcpServers } from "../app/mcp-servers";
 
@@ -144,18 +145,30 @@ export async function uploadMedia(path: string, cfg: Cfg): Promise<string | null
   if (!url) return null;
   const fd = new FormData();
   fd.append("file", Bun.file(path), basename(path));
-  const r = await fetch(`${url.replace(/\/$/, "")}/api/media`, { method: "POST", body: fd, headers: { Authorization: `Bearer ${cfg.server?.token}` } }).catch(() => null);
-  return r?.ok ? ((await r.json()) as any).url : null;
+  try {
+    const r = await fetch(`${url.replace(/\/$/, "")}/api/media`, { method: "POST", body: fd, headers: { Authorization: `Bearer ${cfg.server?.token}` } });
+    if (!r.ok) { console.error(`uploadMedia ${url}: HTTP ${r.status}`); return null; }
+    return ((await r.json()) as any).url;
+  } catch (e) {
+    console.error(`uploadMedia ${url}: ${e}`);
+    return null;
+  }
 }
 
 /** Workers forward events to the primary so the chat timeline is complete. */
 export async function forwardEvent(e: Omit<Event, "id" | "ts">, cfg: Cfg) {
   const url = cfg.server?.url;
   if (!url) return false;
-  const r = await fetch(`${url.replace(/\/$/, "")}/api/events`, {
-    method: "POST", body: JSON.stringify(e), headers: { Authorization: `Bearer ${cfg.server?.token}`, "Content-Type": "application/json" },
-  }).catch(() => null);
-  return !!r?.ok;
+  try {
+    const r = await fetch(`${url.replace(/\/$/, "")}/api/events`, {
+      method: "POST", body: JSON.stringify(e), headers: { Authorization: `Bearer ${cfg.server?.token}`, "Content-Type": "application/json" },
+    });
+    if (!r.ok) { console.error(`forwardEvent ${url}: HTTP ${r.status}`); return false; }
+    return true;
+  } catch (e) {
+    console.error(`forwardEvent ${url}: ${e}`);
+    return false;
+  }
 }
 
 /** The last journal lines, for each task's timeline. */
@@ -251,7 +264,7 @@ export function status() {
 }
 
 // ---------------------------------------------------------------- settings (UI-adjustable, shared via data repo)
-const SETTABLE = ["clis", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet", "slack"]; // whitelisted (fleet: only host_priority; slack: only its rules, never a token) top-level keys
+const SETTABLE = ["clis", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet", "slack", "claude_accounts"]; // claude_accounts: { <account>: { label, priority, enabled } }; whitelisted (fleet: only host_priority and host_tags; slack: only its rules, never a token) top-level keys
 
 /** What an agent is for, from its profile's first line: "# Name (中文名) — what it does". */
 /** Chinese titles and one-liners for the built-in roles (a profile's own Chinese "(标题)" and text still win where present). */
@@ -333,17 +346,36 @@ export function settingsView() {
       max_parallel: cfg.host?.max_parallel ?? null,
       media_days: mediaDays(cfg),
       slack: { ...slackStatus(), rules: slackRules(cfg.slack ?? {}, true), manifest: SLACK_MANIFEST },
-      hosts: knownHosts().map((host) => ({ host, priority: hostPriority(cfg, host), primary: host === primaryHost(cfg) })),
+      hosts: knownHosts().map((host) => ({ host, priority: hostPriority(cfg, host), primary: host === primaryHost(cfg), tags: ownerTags(cfg, host), caps: beatCaps(host) })),
+      tag_glossary: TAG_GLOSSARY,
     },
-    options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"]], autonomy: ["onboarding", "assisted", "autonomous"] },
+    options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"], ["agy", "claude"], ["claude", "agy"], ["agy"]], autonomy: ["onboarding", "assisted", "autonomous"] },
   };
 }
 
 let settingsHook: ((summary: string) => Promise<void>) | null = null;
 export const onSettingsSaved = (fn: (summary: string) => Promise<void>) => { settingsHook = fn; };
 
+/** The caps a machine last reported in its heartbeat (detected and owner tags included). */
+const beatCaps = (host: string): string[] => { try { return JSON.parse(readFileSync(P("fleet", "hosts", `${host}.json`), "utf8")).caps ?? []; } catch { return []; } };
 /** Every machine that has ever sent a heartbeat (fleet/hosts/<host>.json), online or not. */
 const knownHosts = () => (existsSync(P("fleet", "hosts")) ? readdirSync(P("fleet", "hosts")).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5)).sort() : []);
+
+/** Only a short label, a bounded integer priority and an on/off switch per account name; null clears that field (or the whole entry). */
+export function accountPrefsPatch(v: unknown): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [n, p] of Object.entries(v && typeof v === "object" && !Array.isArray(v) ? v : {})) {
+    if (!/^[a-z0-9_.-]{1,40}$/.test(n)) continue;
+    const e: Record<string, unknown> = {};
+    const x = (p ?? {}) as Record<string, unknown>;
+    if (typeof x.label === "string") e.label = x.label.trim().slice(0, 40);
+    if (x.priority === null) e.priority = 0;
+    else if (x.priority !== undefined && Number.isFinite(Number(x.priority))) e.priority = Math.max(-99, Math.min(99, Math.round(Number(x.priority))));
+    if (typeof x.enabled === "boolean") e.enabled = x.enabled;
+    out[n] = e;
+  }
+  return out;
+}
 
 export async function saveSettings(patch: Record<string, unknown>) {
   const cur = existsSync(P("settings.json")) ? JSON.parse(readFileSync(P("settings.json"), "utf8")) : {};
@@ -354,13 +386,19 @@ export async function saveSettings(patch: Record<string, unknown>) {
   };
   const clean = Object.fromEntries(Object.entries(patch).filter(([k]) => SETTABLE.includes(k)));
   if ("fleet" in clean) {
-    // only the machine priority is set from the app; other [fleet] keys (primary, …) stay in config.toml
-    const table = (clean.fleet as any)?.host_priority;
-    const prio: Record<string, number> = {};
+    // only the machine priority and tags are set from the app; other [fleet] keys (primary, …) stay in config.toml
+    const table = (clean.fleet as any)?.host_priority, tagTable = (clean.fleet as any)?.host_tags;
+    const prio: Record<string, number> = {}, tags: Record<string, string[]> = {};
     for (const [h, v] of Object.entries(table && typeof table === "object" ? table : {})) if (/^[\w.-]+$/.test(h) && Number.isFinite(Number(v))) prio[h] = Math.max(-99, Math.min(99, Math.round(Number(v))));
-    if (Object.keys(prio).length) clean.fleet = { host_priority: prio }; else delete clean.fleet;
+    // a tag list replaces that machine's list; host:/os:/arch:/cli: are facts, not tags
+    for (const [h, v] of Object.entries(tagTable && typeof tagTable === "object" ? tagTable : {})) if (/^[\w.-]+$/.test(h)) tags[h] = ownerTags({ fleet: { host_tags: { [h]: v } } }, h).filter((t) => !/^-?(host|os|arch|cli):/.test(t)).slice(0, 20);
+    const fleet: Record<string, unknown> = {};
+    if (Object.keys(prio).length) fleet.host_priority = prio;
+    if (Object.keys(tags).length) fleet.host_tags = tags;
+    if (Object.keys(fleet).length) clean.fleet = fleet; else delete clean.fleet;
   }
   if ("slack" in clean) clean.slack = slackRules(clean.slack);
+  if ("claude_accounts" in clean) clean.claude_accounts = accountPrefsPatch(clean.claude_accounts);
   if ("mcp_servers" in clean) {
     // the whole list replaces the saved one. The app checks each entry first; here an entry that still fails
     // (a literal secret above all: the data repo syncs through the cloud) is left out rather than failing the save,
@@ -401,7 +439,7 @@ export async function updateFleet(): Promise<string> {
  *  reads before picking an account, so the switch reaches it with its next pull. */
 export async function setHostAuth(host: unknown, cli: unknown, mode: unknown): Promise<string> {
   if (typeof host !== "string" || !/^[\w.-]{1,64}$/.test(host)) return "host required";
-  if (cli !== "claude" && cli !== "codex") return "cli must be claude or codex";
+  if (cli !== "claude" && cli !== "codex" && cli !== "agy") return "cli must be claude, codex or agy";
   if (!validMode(mode)) return "mode must be auto, oauth, api or an account name";
   await locked(async () => {
     await _pull().catch(() => {});
@@ -586,6 +624,13 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
       }
       if (url.pathname === "/api/feed") return json({ events: feed(url.searchParams.get("since") ?? undefined) });
       if (url.pathname === "/api/status") return json(status());
+      if (url.pathname === "/api/insights" && req.method === "GET") return json(insights());
+      if (url.pathname === "/api/insights/dismiss" && req.method === "POST") { // owner: "finished, no check needed"
+        const { ids } = (await req.json().catch(() => ({}))) as { ids?: unknown };
+        if (!Array.isArray(ids) || !ids.length) return json({ error: "ids required" }, 400);
+        const done = await locked(async () => { const d = dismissVerify(ids.map(String)); if (d.length) await _commitPush(`verified by owner ${d.join(" ")}`); return d; });
+        return json({ ok: true, ids: done });
+      }
       if (url.pathname === "/api/files/list" && req.method === "GET") {
         const files = listDataFiles(url.searchParams.get("prefix") ?? "");
         return files ? json({ files }) : json({ error: "prefix not readable" }, 403);
@@ -599,6 +644,10 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         const b = (await req.json().catch(() => ({}))) as { name?: unknown; value?: unknown };
         const r = await localSecretPut(loadConfig(), b.name, b.value);
         return "error" in r ? json(r, 400) : json(r);
+      }
+      if (url.pathname === "/api/secrets/reveal" && req.method === "POST") {
+        const r = await localSecretReveal(loadConfig(), ((await req.json().catch(() => ({}))) as { names?: unknown }).names);
+        return "error" in r ? json(r, 400) : Response.json(r, { headers: { "Cache-Control": "no-store" } });
       }
       if (url.pathname === "/api/settings" && req.method === "GET") return json(settingsView());
       if (url.pathname === "/api/settings" && req.method === "PUT") return json(await saveSettings((await req.json()) as Record<string, unknown>));
@@ -615,6 +664,12 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         const { id, done } = (await req.json().catch(() => ({}))) as { id?: string; done?: boolean };
         if (!id || !/^T-[\w]*\d{4}$/.test(id)) return json({ error: "id required" }, 400);
         return json({ ok: true, result: await cancelTask(id, done === true) });
+      }
+      if (url.pathname === "/api/tasks/rename" && req.method === "POST") {
+        const { id, title } = (await req.json().catch(() => ({}))) as { id?: unknown; title?: unknown };
+        const r = (await applyOp({ tool: "rename_task", id, title })) as { ok: boolean; data?: unknown; error?: string } | null;
+        const d = (r?.ok ? r.data : null) as { ok?: boolean; error?: string } | null;
+        return d && d.ok !== false ? json({ ...d, ok: true }) : json({ error: d?.error ?? r?.error ?? "not available" }, 400);
       }
       if (url.pathname === "/api/channels" && req.method === "GET") return json(channelsView(taskStore()));
       if (url.pathname === "/api/channels/feed" && req.method === "GET") {
