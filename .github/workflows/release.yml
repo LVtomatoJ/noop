@@ -206,10 +206,9 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup-nsh
+      - uses: native-shell/setup-nsh@v1
         with:
-          ref: ${{ env.NSH_REF }}
-          target: linux
+          version: ${{ env.NSH_REF }}
       - uses: actions/download-artifact@v4
         with:
           path: assets
