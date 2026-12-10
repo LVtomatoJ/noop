@@ -28,22 +28,20 @@ test("toAgyDenyRule and agyDenied enforce hard gates and relax approvable gates 
   const cfg = { gates: { extra: ["Bash(kubectl * delete)", "command(npm access)"] } } as any;
   const full = agyDenied(cfg, false, "linux");
   expect(full).toContain("command(gh pr merge)");
-  expect(full).toContain("command(git push)");
-  expect(full).toContain("command(git -C)");
   expect(full).toContain("command(gh repo delete)");
   expect(full).toContain("command(kubectl)");
 
   const relaxed = agyDenied(cfg, true, "linux");
   expect(relaxed).not.toContain("command(gh pr merge)");
-  expect(relaxed).not.toContain("command(git push)");
-  expect(relaxed).not.toContain("command(git -C)");
   expect(relaxed).toContain("command(gh repo delete)");
   expect(relaxed).toContain("command(pkill)");
   expect(relaxed).toContain("command(kubectl)");
   expect(relaxed).toContain("command(npm access)");
+  const customPush = { gates: { extra: ["Bash(git push * main)"] } } as any;
+  expect(agyDenied(customPush, true, "linux")).toContain("command(git push)");
 });
 
-test("agy push gates apply to token prefixes regardless of argument count", () => {
+test("agy push gates deny protected destinations and allow ordinary Git commands on POSIX", () => {
   // Model agy's documented POSIX matcher for these unquoted test commands.
   // It checks each subcommand and anchors each regex token independently.
   const denies = (line: string, override = false) => {
@@ -61,17 +59,37 @@ test("agy push gates apply to token prefixes regardless of argument count", () =
 
   for (const push of [
     "git push origin main",
+    "git push origin master",
     "cd . && git push origin main",
     "git push -u origin main",
     "git push origin HEAD:main --tags",
     "git -C project push -u origin main",
-    "git push",
-    "git push origin agent/fix",
+    "git push origin +master",
+    "git -C project push origin HEAD:refs/heads/master",
+    "git -C project -C nested push origin HEAD:refs/heads/main",
+    "git push origin agent/fix HEAD:master",
+    "git push -u --atomic --porcelain upstream +refs/heads/main",
+    "git push origin --delete master",
+    "git push --all upstream",
+    "git push upstream --mirror",
+    "git -C project push -f origin agent/fix",
+    "git push origin :",
+    "git push origin refs/heads/*:refs/heads/*",
+    `git push origin${" --verbose".repeat(10)} master`,
+    `git push origin${" --verbose".repeat(11)} agent/fix`,
   ]) {
     expect([push, denies(push)]).toEqual([push, true]);
     expect([push, denies(push, true)]).toEqual([push, false]);
   }
-  for (const command of ["git status", "git checkout -b agent/fix", "noop push"]) {
+  for (const command of [
+    "git status", "git checkout -b agent/fix", "noop push",
+    "git push origin agent/fix", "git push -u origin HEAD:agent/fix",
+    "git -C project status --short", "git -C project log -1",
+    "git -C project -C nested status --short",
+    "git -C project push origin agent/fix", "git push origin main-docs",
+    "git push origin HEAD:refs/heads/agent/main",
+    `git push origin${" --verbose".repeat(10)} agent/fix`,
+  ]) {
     expect([command, denies(command)]).toEqual([command, false]);
   }
 });
@@ -82,12 +100,20 @@ test("agy push gates match full command lines on Windows", () => {
     return pattern ? new RegExp(`^(?:${pattern})$`).test(line) : rule === `command(${line})`;
   });
 
-  for (const push of ["git push", "git push -u origin main", "git push origin HEAD:main --tags", "git -C project push origin main"]) {
+  for (const push of [
+    "git push -u origin main", "git push origin HEAD:main --tags",
+    'git -C "C:/my project" push origin "HEAD:refs/heads/master"',
+    "git push origin agent/fix HEAD:master", "git -C project push origin --mirror",
+  ]) {
     expect([push, denies(push)]).toEqual([push, true]);
     expect([push, denies(push, true)]).toEqual([push, false]);
   }
   expect(denies("noop push")).toBe(false);
   expect(denies("git status")).toBe(false);
+  expect(denies("git -C project status --short")).toBe(false);
+  expect(denies('git -C "C:/my project" status --short')).toBe(false);
+  expect(denies("git -C project push origin agent/fix")).toBe(false);
+  expect(denies("git push -u origin HEAD:agent/fix")).toBe(false);
   expect(denies("git push-extra")).toBe(false);
 });
 
@@ -132,7 +158,7 @@ test("agy command: stream-json stdin/stdout, session-only --settings with hard g
   expect(settings.allowNonWorkspaceAccess).toBe(true);
   expect(settings.artifactReviewPolicy).toBe("always-proceed");
   expect(settings.permissions.deny).toContain(toAgyDenyRule("Bash(gh pr merge:*)"));
-  expect(settings.permissions.deny).toContain(toAgyDenyRule("Bash(git push * main)"));
+  expect(settings.permissions.deny).toEqual(agyDenied({} as any));
 
   const overrideCmd = cliCommand("agy", {} as any, true);
   const overrideSettings = JSON.parse(overrideCmd[overrideCmd.indexOf("--settings") + 1]!);
