@@ -175,8 +175,8 @@ test("core CLI policy and fleetClis recognize agy and preference", () => {
   expect(cliHintPatch({ agent: "lead", cli: "auto" }, undefined, "agy", ["claude"])).toEqual({});
 });
 
-test("resolveRouterChain makes chat brain configurable across claude and agy", () => {
-  const both = () => true;
+test("resolveRouterChain preserves Claude and Agy routing without Codex", () => {
+  const both = (cli: string) => cli !== "codex";
   const onlyClaude = (c: string) => c === "claude";
 
   // Default: claude primary + sonnet + agy safety net when installed
@@ -215,6 +215,18 @@ test("resolveRouterChain makes chat brain configurable across claude and agy", (
   expect(resolveRouterChain({ router: { cli: "agy", fallback: [] } } as any, both)).toEqual([
     { cli: "agy", model: AGY_FAST_MODEL },
   ]);
+});
+
+test("resolveRouterChain adds Codex by default and honors explicit chat routing", () => {
+  const all = () => true;
+  const codex = { cli: "codex", model: "gpt-6-luna" } as const;
+  expect(resolveRouterChain({}, all).at(-1)).toEqual(codex);
+  expect(resolveRouterChain({}, (cli) => cli === "codex")).toEqual([codex]);
+  expect(resolveRouterChain({ router: { cli: "codex" } }, all)[0]).toEqual(codex);
+  expect(resolveRouterChain({ router: { fallback: ["codex:gpt-6.2-sol", { cli: "codex" }] } }, all).slice(1)).toEqual([
+    { cli: "codex", model: "gpt-6.2-sol" }, codex,
+  ]);
+  expect(resolveRouterChain({ router: { fallback: [] } }, all)).toEqual([{ cli: "claude", model: "claude-haiku-5-5" }]);
 });
 
 test("guestCommand restricts agy to workspace edits with no shell, network, or MCP", () => {

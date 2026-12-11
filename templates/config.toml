@@ -51,10 +51,10 @@ model = "claude-opus-5-5"
 # model = "gemini-4-neon-high"        # Antigravity CLI (`agy`); hard gates apply via session-only --settings permissions.deny
 # effort = "high"                     # optional: low | medium | high | xhigh | max
 
-# [router]                            # chat brain + task placement router (defaults to Claude Haiku → Sonnet → Agy Carbon Low)
-# cli = "claude"                      # "claude" | "agy"
-# model = "claude-haiku-5-5"          # default: claude-haiku-5-5 (claude) or gemini-4-carbon-low (agy)
-# fallback = ["claude-sonnet-5-5", "agy:gemini-4-carbon-low"]
+# [router]                            # chat brain + task placement router
+# cli = "claude"                      # "claude" | "agy" | "codex"
+# model = "claude-haiku-5-5"          # default chat order: Claude Haiku → Sonnet → Agy Carbon Low → Codex GPT-6 Luna
+# fallback = ["claude-sonnet-5-5", "agy:gemini-4-carbon-low", "codex:gpt-6-luna"]
 
 [autonomy]
 level = "onboarding"                  # onboarding → assisted → autonomous. Only the owner changes this

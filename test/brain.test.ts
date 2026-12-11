@@ -1,9 +1,9 @@
 // The shared tool layer (cloud/src/tools.ts) over the local data repo, and the chat brain's loop with a scripted model.
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { type Model, addFollowUp, context, dataActs, localStamp, localStore, reopenTask, parseTurn, think } from "../src/brain";
-import { type Cfg, DATA, readDoc } from "../src/core";
+import { type Model, addFollowUp, context, createChatModel, dataActs, localStamp, localStore, reopenTask, parseTurn, think } from "../src/brain";
+import { type Cfg, DATA, HOME_DIR, readDoc } from "../src/core";
 import { claudeDisallowed } from "../src/gates";
 import { runTool, taskInfo, toolsFor, TOOLS, type WriteOp, listRoutines } from "../cloud/src/tools";
 
@@ -131,6 +131,42 @@ test("brain: reads, then answers; writes run after the reply is posted", async (
   expect(model.seen[1]).toContain("T-0184 tests pass"); // the tool result went back to the model
   expect(did).toEqual([{ tool: "amend_task", id: "T-0184", text: "顺便加上测试" }]);
   expect(out.rounds).toBe(2);
+});
+
+test.skipIf(process.platform === "win32")("brain: Codex answers after Claude and Agy cool down", async () => {
+  mkdirSync(HOME_DIR, { recursive: true });
+  const bin = mkdtempSync(join(HOME_DIR, "chat-bin-"));
+  const state = join(HOME_DIR, "accounts", "state.json");
+  const previousState = existsSync(state) ? readFileSync(state) : undefined;
+  const previousPath = process.env.PATH;
+  try {
+    const cooldown = { cooldown_until: new Date(Date.now() + 3_600_000).toISOString() };
+    mkdirSync(dirname(state), { recursive: true });
+    writeFileSync(state, JSON.stringify({ seq: 0, accounts: { "claude-default": cooldown, "claude-api": cooldown, "agy-default": cooldown, "agy-api": cooldown } }));
+    writeFileSync(join(bin, "codex"), `#!${process.execPath}
+const prompt = await Bun.stdin.text();
+if (!process.argv.includes("gpt-6-luna")) throw new Error("wrong chat model");
+const request = { calls: [{ tool: "get_task", args: { id: "T-0184" } }], reply: "" };
+const turn = prompt.includes("Tool results:")
+  ? { calls: [], reply: prompt.includes(JSON.stringify(request)) && prompt.includes("Build it.") ? "Codex found the task." : "Missing chat context." }
+  : request;
+console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: JSON.stringify(turn) } }));
+`, { mode: 0o700 });
+    process.env.PATH = `${bin}:${previousPath ?? ""}`;
+    const { st, did } = store();
+    const { model } = createChatModel({}, () => true);
+    const posted: string[] = [];
+    const out = await think({ text: "T-0184 怎么样了？" }, st, model, (reply) => posted.push(reply));
+    expect(posted).toEqual(["Codex found the task."]);
+    expect(out.calls.map(({ tool, ok }) => ({ tool, ok }))).toEqual([{ tool: "get_task", ok: true }]);
+    expect(did).toEqual([]);
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    if (previousState) writeFileSync(state, previousState);
+    else rmSync(state, { force: true });
+    rmSync(bin, { recursive: true, force: true });
+  }
 });
 
 test("brain: nothing to say → nothing posted; invalid writes go back to the model", async () => {

@@ -1269,7 +1269,7 @@ async function daemon(cfg: Cfg) {
     },
   });
   setApplyOp((op) => runTool(store, op?.tool, op));
-  // the chat model, then fallbacks (`[router]` cli/model/fallback): configurable across Claude and Agy, with cross-CLI
+  // the chat model, then fallbacks (`[router]` cli/model/fallback): configurable across Claude, Agy, and Codex, with cross-CLI
   // fallback so a cooldown on one provider no longer drops the owner into "chat assistant unavailable"
   const chatBrain = createChatModel(cfg);
   const model = chatBrain.model;
