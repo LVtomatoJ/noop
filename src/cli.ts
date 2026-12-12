@@ -1001,9 +1001,10 @@ export async function tick(cfg: Cfg, background = false) {
   const jobs: Promise<void>[] = [];
   const tried = new Set<string>();
   const queued = queuedNow;
+  const workerDisabled = (cfg.host?.max_parallel ?? 1) <= 0;
   let stall = ""; // why this tick started nothing, for the journal below
   for (;;) {
-    if (draining) break; // stopping: finish what runs, start nothing new
+    if (draining || workerDisabled) break; // stopping or coordinator-only host: start nothing new
     const s = sample(cfg);
     const max = allowedParallel(s, cfg, running);
     if (running >= max) { stall = `${L("resources", "资源")}: ${running} running, ${max} allowed (mem free ${s.memFreePct}%, disk ${s.diskFreeGB}GB, load ${s.load1}/${s.cores})`; break; }
