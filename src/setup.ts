@@ -168,6 +168,26 @@ export function rejectionKind(depsExit: number, testOutput: string): { kind: "ti
   return { kind: depsExit === 0 && failed > 0 && timedOut >= failed ? "timeout" : "failure", failed, timedOut };
 }
 
+/** How long self-update waits for the release's test suite. The tick loop awaits self-update, so a suite that never
+ *  exits stops the heartbeat and the fleet shows the machine offline (2026-12-07: a `bun test` under load 20/10 cores
+ *  hung for 35 h; the host left the hosts list and its inbox stopped dispatching). Generous: a loaded Mac has needed
+ *  20 min for a suite CI runs in a few. */
+export const SUITE_DEADLINE_MS = 30 * 60_000;
+
+/** Run a command to completion, or kill its whole process group once `ms` passes (caffeinate and bun test's own
+ *  workers included, so nothing is left holding the code directory). */
+export async function runWithDeadline(cmd: string[], cwd: string, ms: number): Promise<{ exitCode: number; stdout: string; stderr: string; timedOut: boolean }> {
+  const p = Bun.spawn(cmd, { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: process.platform !== "win32", windowsHide: true });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try { process.platform === "win32" ? p.kill("SIGKILL") : process.kill(-p.pid, "SIGKILL"); } catch { try { p.kill("SIGKILL"); } catch {} }
+  }, ms);
+  const [stdout, stderr, exitCode] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+  clearTimeout(timer);
+  return { exitCode: timedOut ? 124 : exitCode, stdout, stderr, timedOut };
+}
+
 /** The host's load for the owner's eyes, e.g. "under load 18/8 cores, CPU 68% busy, 16% memory free". */
 function hostLoad(cfg: Cfg): string {
   try {
@@ -251,11 +271,14 @@ export async function selfUpdate(opts: { busy?: number; force?: boolean; deploy?
   // A sleeping Mac can exhaust test timeouts during maintenance wakes. Keep it awake only for validation
   // (-s also prevents system sleep on AC); caffeinate releases its assertions and preserves the test exit code.
   const testCmd = process.platform === "darwin" ? ["/usr/bin/caffeinate", "-is", "bun", "test"] : ["bun", "test"];
-  const test = await $`${testCmd}`.cwd(CODE).quiet().nothrow();
+  const test = await runWithDeadline(testCmd, CODE, SUITE_DEADLINE_MS);
   if (deps.exitCode !== 0 || test.exitCode !== 0) {
     await g("reset", "--hard", "-q", head); // roll back a bad release
     await $`bun install --frozen-lockfile`.cwd(CODE).quiet().nothrow();
-    const { kind, timedOut } = rejectionKind(deps.exitCode, `${test.stdout.toString()}\n${test.stderr.toString()}`);
+    // A suite that outlived its deadline counts as a timeout: it is retried later rather than refused for good
+    const { kind, timedOut } = test.timedOut && deps.exitCode === 0
+      ? { kind: "timeout" as const, timedOut: 1 }
+      : rejectionKind(deps.exitCode, `${test.stdout}\n${test.stderr}`);
     try { mkdirSync(HOME_DIR, { recursive: true }); writeFileSync(REJECTED(), `${up} ${Date.now()} ${kind}`); } catch {}
     console.error(`self-update to ${up.slice(0, 7)} failed tests → rolled back to ${head.slice(0, 7)}`);
     const { hostName, journal, loadConfig } = await import("./core");
@@ -264,7 +287,8 @@ export async function selfUpdate(opts: { busy?: number; force?: boolean; deploy?
       // Nothing for the medic to fix: the same suite passed CI, and the timeouts measure this host, not the code
       // (2026-12-02: a Mac with 600 MB of swap left took 20 min over the budget simulation's 2; each attempt woke
       // the medic, which only confirmed the load). Tell the owner, who can free the machine, and retry later.
-      try { journal(hostName(cfg), `⏳ self-update to ${up.slice(0, 7)} deferred — ${timedOut} test${timedOut === 1 ? "" : "s"} timed out ${hostLoad(cfg)}, which measures this machine, not the release. Retrying in ${TIMEOUT_RETRY_MS / 3600_000} h, or run \`noop update\` once the machine is free.`); } catch {}
+      const what = test.timedOut ? `the test suite did not finish within ${SUITE_DEADLINE_MS / 60_000} min and was stopped` : `${timedOut} test${timedOut === 1 ? "" : "s"} timed out`;
+      try { journal(hostName(cfg), `⏳ self-update to ${up.slice(0, 7)} deferred — ${what} ${hostLoad(cfg)}, which measures this machine, not the release. Retrying in ${TIMEOUT_RETRY_MS / 3600_000} h, or run \`noop update\` once the machine is free.`); } catch {}
       return false;
     }
     const { medic } = await import("./medic");

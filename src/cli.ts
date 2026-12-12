@@ -31,7 +31,7 @@ import { prMergeCmd, pushCmd } from "./merge";
 import { sharedSecrets } from "./secrets";
 import { doctor, visual } from "./visual";
 import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, handleOwnerMessage, mediaDays, wordsToAnsweredCard, pendingInbound, pruneMedia, recentChat, setApplyOp, setCancelTask, setUpdateFleet, onSettingsSaved, startServer, status as hubStatus } from "./server";
-import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, ClaudeModel, FallbackModel, systemPrompt, dataActs, localStore, logBrain, think } from "./brain";
+import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, ClaudeModel, FallbackModel, systemPrompt, dataActs, localStore, githubItem, logBrain, think } from "./brain";
 import { isWrite, runTool } from "../cloud/src/tools";
 import { cloudDeploy, startCloudBridge } from "./cloud";
 import { adoptCloudUrl, clockSkewMs, readHubToml } from "./sync";
@@ -40,7 +40,7 @@ import { CODE, L, UPDATE_REQUEST, type UpdateState, setUpdateState, updateState,
 import { accountEnv, accountsStatus, classify, failoverAccount, networkBlocked, pendingLoginIds, pickAccount, reportFailure, reportNetworkBlock, retryLogins, submitLoginCode, taskAccount } from "./accounts";
 import { channelPrompt, channels, resolveChannels, taskChannels, updateChannel } from "./channels";
 import { shellBash } from "./shell";
-import { replyCmd, superviseSlack, threadCmd } from "./slack";
+import { replyCmd, sendCmd, superviseSlack, threadCmd } from "./slack";
 import { strayWorkspaces, taskWorkspace, workspaceRoot } from "./workspaces";
 
 // ------------------------------------------------------------------ routines (scheduled task generators)
@@ -682,9 +682,14 @@ async function ownerUpdate(c: Cfg, host: string) {
 /** What a failed run blames. No keyword matching for the task itself: when the agent could not even report a
  *  result, the medic (AI) decides whether the tooling broke. A network the model API refuses is the exception —
  *  no medic run can repair the owner's VPN, and every medic run sent to look at it dies of the same 403. */
-export function failureKind(summary: string, out: string): "network" | "tooling" | "task" {
+export function failureKind(summary: string, out: string): "network" | "gateway" | "tooling" | "task" {
   if (networkBlocked(out)) return "network";
-  return /agent returned no result block/.test(summary) ? "tooling" : "task";
+  if (!/agent returned no result block/.test(summary)) return "task";
+  // The model API or its gateway answered 5xx ("a server-side issue, usually temporary", "No available accounts"):
+  // nothing on this machine is broken, and a medic sent to look at it hits the same outage. Just retry.
+  const tail = out.slice(-4000);
+  if (/API Error: 5\d\d\b/.test(tail) && classify(tail) === null) return "gateway";
+  return "tooling";
 }
 
 /** A good report doesn't forward raw errors. Retry, call the medic for tooling problems, and only after that
@@ -704,7 +709,7 @@ async function handleFailure(meta: Record<string, string>, body: string, summary
       if (existsSync(f)) unlinkSync(f);
       writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, claimed_by: undefined, status: undefined, attempt: String(attempt + 1) },
         `${body}\n\n> Attempt ${attempt} failed: ${summary.slice(0, 300)}. Try a different approach.\n`);
-      journal(host, `↻ ${meta.id} retry ${attempt + 1} (${blocked ? "network refused by the model API" : tooling ? "tooling issue → medic" : "task failure"})`);
+      journal(host, `↻ ${meta.id} retry ${attempt + 1} (${blocked ? "network refused by the model API" : kind === "gateway" ? "model API outage" : tooling ? "tooling issue → medic" : "task failure"})`);
       await _commitPush(`[${host}] retry ${meta.id}`);
     });
     return;
@@ -1244,7 +1249,7 @@ async function daemon(cfg: Cfg) {
     return { ok: true, id, ...(prevFile ? { follows: prev } : {}) };
   });
   const store = localStore({
-    status: hubStatus, feed: () => feed("", 2000),
+    status: hubStatus, feed: () => feed("", 2000), github: githubItem,
     acts: {
       ...dataActs(host),
       // said on a task's page: it stays in that conversation, however the model read it
@@ -1660,12 +1665,19 @@ async function main() {
       return void (await cloudDeploy(cfg));
     }
     case "slack": { // noop slack thread --channel C --thread T | noop slack reply --channel C --thread T --text … (--kind fact|precedent --evidence … | --decision D-…)
-      const { values: v } = parseArgs({ args: rest.slice(1), options: { channel: { type: "string" }, thread: { type: "string" }, text: { type: "string" }, kind: { type: "string" }, evidence: { type: "string" }, decision: { type: "string" } } });
+      const { values: v, positionals: words } = parseArgs({ args: rest.slice(1), allowPositionals: true, options: { channel: { type: "string" }, thread: { type: "string" }, text: { type: "string" }, kind: { type: "string" }, evidence: { type: "string" }, decision: { type: "string" }, to: { type: "string" } } });
+      const text = rest[0] === "send" && !v.text ? words.join(" ") : v.text;
+      // words outside --text only make up a send's message; anywhere else they are a quoting mistake, not text to drop
+      if (words.length && (rest[0] !== "send" || v.text)) { console.error(`unexpected words: ${words.join(" ")} (quote the message as one --text)`); process.exitCode = 2; return; }
+      if (rest[0] === "send" && v.to && text) { // noop slack send --to <contact> --text …: only to [slack] contacts
+        try { console.log(await sendCmd(cfg, { to: v.to, text }, hostName(cfg))); } catch (e) { console.error(String((e as Error).message ?? e)); process.exitCode = 1; }
+        return;
+      }
       if (rest[0] === "thread" && v.channel && v.thread) {
         try { console.log(await threadCmd(cfg, v.channel, v.thread)); } catch (e) { console.error(String((e as Error).message ?? e)); process.exitCode = 1; }
         return;
       }
-      if (rest[0] !== "reply" || !v.channel || !v.thread || !v.text) { console.error("usage: noop slack thread --channel <c> --thread <ts>\n       noop slack reply --channel <c> --thread <ts> --text <reply> (--kind fact|precedent --evidence <link> | --decision <D-id>)"); process.exitCode = 2; return; }
+      if (rest[0] !== "reply" || !v.channel || !v.thread || !v.text) { console.error("usage: noop slack thread --channel <c> --thread <ts>\n       noop slack reply --channel <c> --thread <ts> --text <reply> (--kind fact|precedent --evidence <link> | --decision <D-id>)\n       noop slack send --to <contact name or user ID> --text <message>"); process.exitCode = 2; return; }
       try { console.log(await replyCmd(cfg, v as any, hostName(cfg))); } catch (e) { console.error(String((e as Error).message ?? e)); process.exitCode = 1; }
       return;
     }

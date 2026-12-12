@@ -330,6 +330,19 @@ test("a run refused only on timeouts is the host's load, anything else is the co
   expect(rejectionKind(0, "").kind).toBe("failure"); // no test ran at all
 });
 
+test("a release's test suite that never exits is stopped at its deadline, children included", async () => {
+  const { runWithDeadline } = await import("../src/setup");
+  // 2026-12-07: a hung `bun test` held self-update, and with it the heartbeat, for 35 h
+  const started = Date.now();
+  const hung = await runWithDeadline(["sh", "-c", "echo started; sleep 30 & wait"], tmpdir(), 300);
+  expect(hung.timedOut).toBe(true);
+  expect(hung.exitCode).not.toBe(0);
+  expect(hung.stdout).toContain("started");
+  expect(Date.now() - started).toBeLessThan(5_000);
+  const ok = await runWithDeadline(["sh", "-c", "echo done"], tmpdir(), 5_000);
+  expect(ok).toEqual({ exitCode: 0, stdout: "done\n", stderr: "", timedOut: false });
+});
+
 test("a release refused only on timeouts is retried after a cooldown", async () => {
   const { mkdtempSync, writeFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");

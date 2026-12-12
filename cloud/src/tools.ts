@@ -34,6 +34,8 @@ export interface ToolStore {
   lastSeq(): number;
   /** Performs (local) or forwards (cloud) a write; returns what happened. */
   act(op: WriteOp): Promise<Record<string, unknown>>;
+  /** Live state of a GitHub PR or issue (only where `gh` runs: the daemon). */
+  github?(repo: string, number: number): Promise<Record<string, unknown>>;
 }
 
 export const TASK_STATES = ["inbox", "active", "waiting", "blocked", "failed", "done"] as const;
@@ -280,6 +282,9 @@ export const TOOLS: Tool[] = [
     description: "Search Noop tasks and decisions. Returns {results:[{id, title, url}]}; use fetch with an id for the full text." },
   { name: "fetch", title: "Fetch", annotations: RO, inputSchema: obj({ id: str("An id from search: a task (T-…) or decision (D-…)") }, ["id"]),
     description: "Full text of a task or decision found by search. Returns {id, title, text, url, metadata}." },
+  { name: "github_status", title: "GitHub PR/issue state", annotations: RO, only: "brain",
+    inputSchema: obj({ ref: str("A PR or issue: URL, owner/repo#123, or #123 with repo"), repo: str("owner/repo when ref is only a number") }, ["ref"]),
+    description: "Live state of a GitHub PR or issue (state, merged, review decision, checks, last commits/comments). Use it for any status question about a PR or issue." },
   // ---- write
   { name: "send_message", title: "Message the fleet", annotations: RW, write: true, only: "mcp",
     inputSchema: obj({ text: str("The message, as the owner would type it in chat"), reply_to: str("Optional: task id (T-…) or event id this replies to") }, ["text"]),
@@ -397,6 +402,14 @@ export function writeOp(name: string, a: any, st: ToolStore): WriteOp | string {
   return `unknown tool: ${name}`;
 }
 
+/** `https://github.com/o/r/pull/1`, `o/r#1`, or `#1`/`1` with `repo` → {repo, number}. */
+export function parseGithubRef(ref: string, repo = ""): { repo: string; number: number } | null {
+  const m = ref.match(/github\.com\/([\w.-]+\/[\w.-]+)\/(?:pull|issues)\/(\d+)/) ?? ref.match(/^([\w.-]+\/[\w.-]+)#(\d+)$/);
+  if (m) return { repo: m[1], number: Number(m[2]) };
+  const n = ref.match(/^#?(\d+)$/);
+  return n && /^[\w.-]+\/[\w.-]+$/.test(repo) ? { repo, number: Number(n[1]) } : null;
+}
+
 /** Runs one tool (everything but the transport-bound wait_for_events). `base`: the hub's public URL, for links. */
 export async function runTool(st: ToolStore, name: string, a: any, base = ""): Promise<ToolResult> {
   a ??= {};
@@ -409,6 +422,12 @@ export async function runTool(st: ToolStore, name: string, a: any, base = ""): P
   }
   switch (name) {
     case "get_status": return ok(statusView(st));
+    case "github_status": {
+      const r = parseGithubRef(s(a.ref), s(a.repo));
+      if (!r) return bad("ref must be a PR/issue URL, owner/repo#N, or #N with repo");
+      if (!st.github) return bad("GitHub is not reachable here");
+      try { return ok(await st.github(r.repo, r.number)); } catch (e) { return bad(`github_status failed: ${e instanceof Error ? e.message : e}`); }
+    }
     case "list_tasks": return ok({ tasks: listTasks(st, s(a.state) || "open", s(a.query), Number(a.limit) || 50, Number(a.offset) || 0) });
     case "get_task": {
       const id = s(a.id);

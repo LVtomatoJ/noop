@@ -38,6 +38,19 @@ test("the 5-hour limit's reset without 'at' is honoured, not a 1h cooldown", () 
   expect(statedReset("usage limit, retries 3", now)).toBeNull();
 });
 
+test("Codex's dated reset is honoured, not a 1h cooldown", () => {
+  // Codex out for two days was retried, and its owner told "back in an hour", after every task (2026-12-08)
+  const now = new Date(2026, 11, 9, 3, 30);
+  const d = resetTime("You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro) or try again at Dec 10th, 2026 3:38 PM.", now);
+  expect([d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes()]).toEqual([2026, 11, 10, 15, 40]);
+  // the named year carries across New Year
+  const ny = resetTime("try again at Jan 2nd, 2027 9:05 AM.", new Date(2026, 11, 30, 22, 0));
+  expect([ny.getFullYear(), ny.getMonth(), ny.getDate(), ny.getHours(), ny.getMinutes()]).toEqual([2027, 0, 2, 9, 7]);
+  // a same-day reset reads as before
+  const same = resetTime("try again at 3:38 PM.", now);
+  expect([same.getDate(), same.getHours(), same.getMinutes()]).toEqual([9, 15, 40]);
+});
+
 test("a short reset hint still works", () => {
   const d = resetTime("try again in 2h 13m");
   expect(d.getTime() - Date.now()).toBeGreaterThan(2 * 3600_000);

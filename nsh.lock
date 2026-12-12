@@ -3,26 +3,26 @@
   "packages": [
     {
       "name": "nsh-extra",
-      "version": "0.8.0",
-      "source": "git+https://github.com/longbridge/nsh?rev=22a25542190087d68dd63874d82fba50cd39ef18",
-      "commit": "22a25542190087d68dd63874d82fba50cd39ef18",
-      "dir": "github.com/longbridge/nsh/22a255421900/crates/nsh-extra",
+      "version": "0.9.0",
+      "source": "crates.io",
+      "checksum": "sha256-8654c7f68c88179f5388ebea67bf52087a52ae310c8b8a8c5947f005e8de0a35",
+      "dir": "nsh-extra/0.9.0",
       "module": "nsh-extra"
     },
     {
       "name": "nsh-icon",
-      "version": "0.2.3",
+      "version": "0.2.4",
       "source": "crates.io",
-      "checksum": "sha256-b2ea0543fbd7d2650c7c9cc26afc0c964bab2a80f3e4f70803d248d6da82906b",
-      "dir": "nsh-icon/0.2.3",
+      "checksum": "sha256-c00d480508e25545d1ca6bd0e629cf2a334479108089da7a28d8330ccc5d5b28",
+      "dir": "nsh-icon/0.2.4",
       "module": "nsh-icon"
     },
     {
       "name": "nsh-icon-lucide",
-      "version": "0.2.3",
+      "version": "0.2.4",
       "source": "crates.io",
-      "checksum": "sha256-4cb53be8cf3bfa9672db4b4bdbd9ee7b79f7e48e859c3f55bbfa0b86e198cfb1",
-      "dir": "nsh-icon-lucide/0.2.3",
+      "checksum": "sha256-51a28cff789bb4f16dea5f4ba40a0c0be676553d32ec0bef54c0b8019f940846",
+      "dir": "nsh-icon-lucide/0.2.4",
       "module": "nsh-icon-lucide/native",
       "exports": {
         "nsh-icon-lucide": "tsx/index.ts"
@@ -37,7 +37,6 @@
       "source": "crates.io",
       "checksum": "sha256-a8aac7b7185bd1605eca2297af29d7c0775ded53e7a601568fb5c51d4dce1a5e",
       "dir": "nsmetry/0.1.1",
-      "module": "nsmetry/native",
       "exports": {
         "nsmetry": "src/index.ts"
       }

@@ -8,7 +8,7 @@
 // Everything is set up from the app (Settings → Slack): the owner creates a Slack app from the manifest the app opens
 // (SLACK_MANIFEST), and pastes two tokens that are stored as the team's sealed shared keys (src/secrets.ts), never in
 // the synced data: SLACK_APP_TOKEN (xapp-, connections:write) and SLACK_USER_TOKEN (xoxp-, reads and posts as the
-// owner). The rules live in settings.json (`slack`): enabled, channels, daily_limit, signature. The primary picks up
+// owner). The rules live in settings.json (`slack`): enabled, channels, daily_limit, signature, contacts. The primary picks up
 // changes by itself within a minute, and reports its connection in the settings view (`effective.slack`).
 // Posts never go through a Slack connector of Claude/Codex (the official Slack MCP appends its own footer to every
 // message); `noop slack reply` sends the text as given, with the signature under it as muted text.
@@ -275,6 +275,38 @@ export function checkReply(r: ReplyReq, s: SlackState, cfg: Cfg, today: string, 
   return null;
 }
 
+export type SendReq = { to: string; text: string };
+
+/** The people Noop may message first, from `[slack] contacts` (settings.json or config.toml): Slack user ID → a name
+ *  the owner knows them by. The owner adds someone here; an agent cannot widen it from a task. */
+export function contacts(cfg: Cfg): Record<string, string> {
+  const c = cfg.slack?.contacts;
+  if (!c || typeof c !== "object" || Array.isArray(c)) return {};
+  return Object.fromEntries(Object.entries(c).filter(([id]) => /^[UW][A-Z0-9]{6,15}$/.test(id)).map(([id, n]) => [id, String(n ?? "")]));
+}
+
+/** `--to` as given (a user ID, or a contact's name, case-insensitive) → the contact's user ID, or null when the person
+ *  is not on the list. */
+export function contactId(cfg: Cfg, to: string): string | null {
+  const list = contacts(cfg), want = to.trim().replace(/^@/, "").toLowerCase();
+  if (!want) return null;
+  for (const [id, name] of Object.entries(list)) if (id.toLowerCase() === want || name.trim().toLowerCase() === want) return id;
+  return null;
+}
+
+/** Returns why a first message to a contact may not be sent, or null when it may. Pure, so the rules are tested
+ *  directly. The same rules as an automatic reply: no commitment for the owner, and the daily limit. */
+export function checkSend(r: SendReq, s: SlackState, cfg: Cfg, today: string): string | null {
+  if (!slackOn(cfg.slack)) return "Slack is turned off in Settings → Slack";
+  if (!contactId(cfg, r.to)) return `${r.to} is not in [slack] contacts; Noop only messages the people the owner listed there`;
+  if (!r.text.trim()) return "empty message";
+  const m = r.text.match(COMMIT_RE);
+  if (m) return `the message commits the owner ("${m[0]}"); put it on a card`;
+  const limit = Number(cfg.slack?.daily_limit ?? 10);
+  if ((s.sent[today] ?? 0) >= limit) return `daily limit of ${limit} automatic messages reached`;
+  return null;
+}
+
 type Msg = { ts: string; user: string; text: string };
 
 // ------------------------------------------------------------------ talking to Slack
@@ -305,7 +337,7 @@ function client(cfg: Cfg) {
     self: async () => (await slackApi(user, "auth.test")).user_id as string,
     thread: async (channel: string, ts: string): Promise<Msg[]> =>
       ((await slackApi(user, "conversations.replies", { channel, ts, limit: 200 })).messages ?? []).map((m: any) => ({ ts: m.ts, user: m.user ?? m.bot_id ?? "", text: m.text ?? "" })),
-    send: async (channel: string, m: { text: string; blocks: unknown[] }, thread: string) =>
+    send: async (channel: string, m: { text: string; blocks: unknown[] }, thread?: string) =>
       (await slackApi(user, "chat.postMessage", { channel, text: m.text, blocks: JSON.stringify(m.blocks), thread_ts: thread })).ts as string,
   };
 }
@@ -351,6 +383,28 @@ export async function replyCmd(cfg: Cfg, r: ReplyReq, host: string): Promise<str
   s.replies = { [today]: (s.replies?.[today] ?? 0) + 1 };
   writeState(s);
   journal(host, `💬 Slack reply sent in ${r.channel}:${r.thread}${r.decision ? ` (${r.decision})` : ` (${r.kind})`}`);
+  return ts;
+}
+
+/** `noop slack send`: a new DM to one of the owner's contacts (release news to the person who posts it, …), the only
+ *  way an agent starts a Slack conversation. Signed like a reply. */
+export async function sendCmd(cfg: Cfg, r: SendReq, host: string): Promise<string> {
+  await sharedSecrets(cfg);
+  const s = readState();
+  const today = new Date().toISOString().slice(0, 10);
+  const why = checkSend(r, s, cfg, today);
+  if (why) { journal(host, `🚫 Slack message to ${r.to} refused: ${why}`); throw new Error(`refused: ${why}`); }
+  const id = contactId(cfg, r.to)!;
+  const c = client(cfg);
+  const self = await c.self();
+  // a user ID as the channel posts in the owner's DM with that person, opening it if needed (chat:write is enough;
+  // conversations.open would need im:write, which tokens made from older manifests lack)
+  const ts = await c.send(id, replyBlocks(r.text, signature(cfg, self, process.env.NOOP_AGENT || "lead", process.env.NOOP_MODEL)));
+  s.ours = [...(s.ours ?? []), ts].slice(-500);
+  s.sent[today] = (s.sent[today] ?? 0) + 1;
+  s.replies = { [today]: (s.replies?.[today] ?? 0) + 1 };
+  writeState(s);
+  journal(host, `💬 Slack message sent to ${contacts(cfg)[id] || id}`);
   return ts;
 }
 
