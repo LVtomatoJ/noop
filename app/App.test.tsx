@@ -1489,8 +1489,9 @@ describe("images", () => {
     await app.press("id:doc-attachment");
     await app.waitFor("id:doc-side");
     await app.waitUntil(() => app.shows("text:Task findings"));
-    // back on the channel, the task's report is not shown in the channel's reader
-    await app.press("label:Back to Channel");
+    // back on the channel, the task's report is not shown in the channel's reader. The open reader covers the chat
+    // region, header included (a press there closes it), so go back from the sidebar beside it.
+    await app.press("label:Channel");
     await app.waitUntil(() => app.shows("text:开始处理 T-0007，很快完成"));
     expect(app.shows("id:doc-reader")).toBe(false);
   });
@@ -1671,7 +1672,8 @@ describe("images", () => {
     await app.waitFor("id:attachment");
     await app.type("id:composer", "see this");
     await app.submit("id:composer");
-    await app.waitFor("id:send-status");
+    // the hold for Undo is not shown; the status appears once the hub has the message
+    await app.waitFor("id:send-status >> text:Sent", { timeout: 8000 });
     expect(app.shows("text:/Channel line 59/")).toBe(false);
     await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
     expect(posts[0]).toMatchObject({ text: "see this", channel: "nsh-i18n", attachments: ["/media/shot-1.png"] });
