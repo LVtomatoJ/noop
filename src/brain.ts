@@ -10,7 +10,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { type Account, accountEnv, accounts, claudeAuthArgs, classify, reportFailure, sharedKeyId, usable } from "./accounts";
 import { AGY_FAST_FALLBACK_MODEL, AGY_FAST_MODEL, agyResult, agySettingsJson, agyUserMessage } from "./agy-output";
-import { codexMessage, codexTurnError } from "./codex-output";
+import { codexExec, codexMessage, codexTurnError } from "./codex-output";
 import { sharedSecrets } from "./secrets";
 import { channelPrompt } from "./channels";
 import { homedir } from "node:os";
@@ -324,13 +324,14 @@ class CodexModel implements Model {
   constructor(private model: string, private timeoutMs: number) {}
 
   async open(system: string) {
-    return openChatAccounts(loadConfig(), "codex", system, async (account, prompt) => {
+    const cfg = loadConfig();
+    return openChatAccounts(cfg, "codex", system, async (account, prompt) => {
       const history: string[] = [];
       const env = { ...process.env, ...accountEnv(account) };
       return {
         send: async (text) => {
           const input = `User:\n${text}`;
-          const reply = await this.exec([prompt, ...history, input].join("\n\n"), env);
+          const reply = await this.exec([prompt, ...history, input].join("\n\n"), env, cfg);
           history.push(input, `Assistant:\n${reply}`);
           return reply;
         },
@@ -339,14 +340,14 @@ class CodexModel implements Model {
     });
   }
 
-  private async exec(prompt: string, env: Record<string, string | undefined>) {
+  private async exec(prompt: string, env: Record<string, string | undefined>, cfg: Cfg) {
     mkdirSync(BRAIN_DIR, { recursive: true });
     // The CLI uses the account's login. Noop supplies and runs the chat tools.
-    const cmd = unshim(["codex", "exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules",
-      "--skip-git-repo-check", "--sandbox", "read-only", "--model", this.model,
+    const cmd = unshim([...codexExec(cfg, "low"), "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules",
+      "--sandbox", "read-only", "--model", this.model,
       "--disable", "shell_tool", "--disable", "apps", "--disable", "plugins", "--disable", "hooks",
       "--disable", "multi_agent", "--disable", "multi_agent_v2", "--disable", "image_generation", "--disable", "view_image",
-      "-c", 'approval_policy="never"', "-c", 'web_search="disabled"', "-c", 'model_reasoning_effort="low"',
+      "-c", 'approval_policy="never"', "-c", 'web_search="disabled"',
       "-c", "project_doc_max_bytes=0", "-"]);
     const input = promptStdin(prompt);
     let proc;

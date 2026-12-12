@@ -47,6 +47,8 @@ permission_mode = "bypassPermissions" # hard gates still apply via --disallowedT
 model = "claude-opus-5-5"
 [clis.codex]
 # model = "gpt-5.5-codex"
+# service_tier = "default"             # standard speed even if the interactive CLI uses Fast. "fast" opts in. Omit to inherit.
+# reasoning_effort = "high"            # use a level the selected models support. Omit to keep existing defaults (low for routing).
 [clis.agy]
 # model = "gemini-4-neon-high"        # Antigravity CLI (`agy`); hard gates apply via session-only --settings permissions.deny
 # effort = "high"                     # optional: low | medium | high | xhigh | max

@@ -138,14 +138,18 @@ test.skipIf(process.platform === "win32")("brain: Codex answers after Claude and
   const bin = mkdtempSync(join(HOME_DIR, "chat-bin-"));
   const state = join(HOME_DIR, "accounts", "state.json");
   const previousState = existsSync(state) ? readFileSync(state) : undefined;
+  const config = join(DATA, "config.local.toml");
+  const previousConfig = existsSync(config) ? readFileSync(config) : undefined;
   const previousPath = process.env.PATH;
   try {
+    writeFileSync(config, '[clis.codex]\nservice_tier = "default"\nreasoning_effort = "medium"\n');
     const cooldown = { cooldown_until: new Date(Date.now() + 3_600_000).toISOString() };
     mkdirSync(dirname(state), { recursive: true });
     writeFileSync(state, JSON.stringify({ seq: 0, accounts: { "claude-default": cooldown, "claude-api": cooldown, "agy-default": cooldown, "agy-api": cooldown } }));
     writeFileSync(join(bin, "codex"), `#!${process.execPath}
 const prompt = await Bun.stdin.text();
 if (!process.argv.includes("gpt-6-luna")) throw new Error("wrong chat model");
+if (!process.argv.includes("service_tier=default") || !process.argv.includes('model_reasoning_effort="medium"')) throw new Error("missing Codex overrides");
 const request = { calls: [{ tool: "get_task", args: { id: "T-0184" } }], reply: "" };
 const turn = prompt.includes("Tool results:")
   ? { calls: [], reply: prompt.includes(JSON.stringify(request)) && prompt.includes("Build it.") ? "Codex found the task." : "Missing chat context." }
@@ -165,6 +169,8 @@ console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_messag
     else process.env.PATH = previousPath;
     if (previousState) writeFileSync(state, previousState);
     else rmSync(state, { force: true });
+    if (previousConfig) writeFileSync(config, previousConfig);
+    else rmSync(config, { force: true });
     rmSync(bin, { recursive: true, force: true });
   }
 });
