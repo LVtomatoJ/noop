@@ -5,7 +5,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { P } from "../src/core";
-import { readState, replyCmd, slackStatus, superviseSlack } from "../src/slack";
+import { readState, replyCmd, sendCmd, slackStatus, superviseSlack } from "../src/slack";
 
 const OWNER = "U1", PEER = "U2";
 const threads: Record<string, { ts: string; user: string; text: string }[]> = {};
@@ -141,4 +141,19 @@ test("later messages go to the same Slack task instead of a new one each time", 
   const body = readFileSync(batchTask(), "utf8");
   expect(body).not.toContain("look at #14");
   expect(body).toContain("title: Slack：1 条消息待看");
+});
+
+test("noop slack send opens a DM with a listed contact and posts once, signed; anyone else is refused", async () => {
+  const cfg = { slack: { enabled: true, channels: ["C1"], daily_limit: 50, contacts: { U0PIGGY1: "猪猪bond" } } };
+  const before = posted.length;
+  const ts = await sendCmd(cfg, { to: "猪猪bond", text: "NSH 0.9.0 is being packaged: crates.io is out, macOS builds are running." }, "test-host");
+  expect(posted).toHaveLength(before + 1);
+  const p = posted.at(-1)!;
+  expect(p).toMatchObject({ channel: "U0PIGGY1", ts }); // Slack posts it in the owner's DM with that person
+  expect(p.thread).toBeUndefined(); // a new message, not a thread reply
+  expect(p.text).toContain("NSH 0.9.0 is being packaged");
+  expect(p.text).toContain("acting for <@U1>");
+  expect(readState().ours).toContain(ts);
+  await expect(sendCmd(cfg, { to: "U0STRANGER", text: "hello" }, "test-host")).rejects.toThrow("not in [slack] contacts");
+  expect(posted).toHaveLength(before + 1);
 });

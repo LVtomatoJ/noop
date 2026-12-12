@@ -335,6 +335,10 @@ test("read-only routines skip approval at onboarding; others and followups stay 
   expect(A.needsApproval(cfg, "followup:T-0001")).toBe(true);
   expect(A.needsApproval({ ...cfg, autonomy: { level: "onboarding", auto_routines: ["pr-review"] } }, "routine:pr-review")).toBe(false);
   expect(A.needsApproval(cfg, "routine:daily-report")).toBe(false); // housekeeping unchanged
+  expect(A.needsApproval(cfg, "routine:evolve-deep")).toBe(false); // weekly deep evolution is housekeeping too
+  expect(A.needsApproval(cfg, "routine:learn")).toBe(false);
+  expect(A.needsApproval(cfg, "routine:evolve-x")).toBe(true); // a prefix alone must not bypass approval
+  expect(A.needsApproval(cfg, "routine:daily-report-drafts")).toBe(true);
 });
 
 test("ids: non-primary hosts are tagged, primary skips ids taken in any state", () => {

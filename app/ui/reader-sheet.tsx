@@ -60,10 +60,10 @@ export function ReaderSheet(props: {
             handleClass="bg-border group-hover:bg-primary group-active:bg-primary"
             handleAccessibilityLabel="Resize report reader"
             onResize={({ sizes }) => { if (!props.expanded && sizes.length === 2) props.onResize(sizes[1]); }}>
-            <ResizablePanel size={props.availableWidth - props.width} minSize={0} visible={!props.expanded}>
+            <ResizablePanel minSize={0} visible={!props.expanded}>
               <View accessibilityLabel="Close reader" role="button" onPress={props.onClose} style={{ flex: 1 }} />
             </ResizablePanel>
-            <ResizablePanel size={props.expanded ? props.availableWidth : props.width} minSize={Math.min(360, props.availableWidth)}
+            <ResizablePanel fixed size={props.expanded ? props.availableWidth : props.width} minSize={Math.min(360, props.availableWidth)}
               maxSize={props.availableWidth}>
               <View testID="doc-side" style={{ flex: 1, minWidth: 0, backgroundColor: colors.background }}>
                 {props.children}

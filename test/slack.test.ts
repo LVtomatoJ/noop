@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Cfg } from "../src/core";
-import { answered, batchBody, who, named, checkReply, checkSlack, concernsOwner, explain, fromSocket, isOurs, MARK, ownerSpoke, modelLabel, nameChannels, replyBlocks, signature, SLACK_MANIFEST, slackOn, slackTokens, type SlackEvent, type SlackState, socketOnce } from "../src/slack";
+import { answered, batchBody, who, named, checkReply, checkSend, contactId, contacts, checkSlack, concernsOwner, explain, fromSocket, isOurs, MARK, ownerSpoke, modelLabel, nameChannels, replyBlocks, signature, SLACK_MANIFEST, slackOn, slackTokens, type SlackEvent, type SlackState, socketOnce } from "../src/slack";
 
 const ev = (o: Record<string, unknown> = {}) => fromSocket({ type: "message", channel: "C1", channel_type: "channel", ts: "2.2", thread_ts: "1.1", user: "U2", text: "fyi", ...o }, "U1") as SlackEvent;
 
@@ -115,7 +115,8 @@ test("Socket Mode: each envelope is acknowledged after the event was handed over
       },
       message(ws, m) {
         order.push(`ack ${JSON.parse(String(m)).envelope_id}`);
-        if (order.length === 2) ws.send(JSON.stringify({ type: "disconnect", reason: "refresh_requested" }));
+        // disconnect once both envelopes are acknowledged (not after the first ack: `order` holds the event too)
+        if (order.filter((o) => o.startsWith("ack ")).length === 2) ws.send(JSON.stringify({ type: "disconnect", reason: "refresh_requested" }));
       },
     },
   });
@@ -223,4 +224,23 @@ test("Slack watch cards are never answered by the judge", async () => {
   const { isSlackCard } = await import("../src/decisions");
   expect(isSlackCard({ source: "routine:slack-watch" })).toBe(true);
   expect(isSlackCard({ source: "owner@chat" })).toBe(false);
+});
+
+test("noop slack send messages only the owner's listed contacts, by user ID or name", () => {
+  const c = { slack: { enabled: true, daily_limit: 2, contacts: { U0PIGGY1: "猪猪bond", "not-an-id": "x" } } };
+  expect(contacts(c)).toEqual({ U0PIGGY1: "猪猪bond" });
+  expect(contactId(c, "U0PIGGY1")).toBe("U0PIGGY1");
+  expect(contactId(c, "猪猪bond")).toBe("U0PIGGY1");
+  expect(contactId(c, "@猪猪BOND")).toBe("U0PIGGY1");
+  // inside the list: allowed
+  expect(checkSend({ to: "猪猪bond", text: "NSH 0.9.0 is out: https://github.com/longbridge/nsh/releases" }, st(), c, today)).toBeNull();
+  // outside the list: refused, whatever the text
+  expect(checkSend({ to: "U0STRANGER", text: "NSH 0.9.0 is out." }, st(), c, today)).toContain("not in [slack] contacts");
+  expect(checkSend({ to: "someone", text: "hi" }, st(), c, today)).toContain("not in [slack] contacts");
+  expect(checkSend({ to: "U0PIGGY1", text: "hi" }, st(), { slack: { enabled: true } }, today)).toContain("not in [slack] contacts");
+  expect(checkSend({ to: "猪猪bond", text: "out now" }, st(), { slack: { ...c.slack, enabled: false } }, today)).toContain("turned off");
+  // the reply rules still hold: no commitment for the owner, empty text, daily limit
+  expect(checkSend({ to: "猪猪bond", text: "I will post it tomorrow" }, st(), c, today)).toContain("commits the owner");
+  expect(checkSend({ to: "猪猪bond", text: "  " }, st(), c, today)).toBe("empty message");
+  expect(checkSend({ to: "猪猪bond", text: "out now" }, st({}, { [today]: 2 }), c, today)).toContain("daily limit");
 });

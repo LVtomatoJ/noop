@@ -431,6 +431,8 @@ export function Input(props: {
   masked?: boolean;
   readonly?: boolean;
   onSubmit?: () => void;
+  /** Takes the keyboard focus once shown. */
+  autoFocus?: boolean;
   testID?: string;
   accessibilityLabel?: string;
   /** Layout only (`flex`, a width): the look is the field's. */
@@ -443,6 +445,7 @@ export function Input(props: {
       placeholder={props.placeholder}
       masked={props.masked}
       readonly={props.readonly}
+      autoFocus={props.autoFocus}
       autoComplete="off"
       accessibilityLabel={props.accessibilityLabel ?? props.placeholder}
       class="placeholder:text-faint"
