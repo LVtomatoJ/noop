@@ -36,7 +36,10 @@ export function refAgeMinutes(root = CODE): number | null {
 function rejectedTaskReason(task: Record<string, string>, batches: Map<string, Record<string, string>>) {
   if (task.cancelled) return "cancelled";
   if (task.approval === "superseded:unrunnable") return "system_unrunnable";
-  if (/^superseded:[TD]-[^\s/]+$/.test(task.approval ?? "")) return "system_superseded";
+  // `superseded:resolved` is the framework's own retirement value (rules.ts retires an open memory-budget card), so
+  // classify it with the other supersede forms. On 2026-12-10 the hub held 39 such cards and every one reported as
+  // "unclassified", i.e. as unexplained owner rejections, while the architect read the metric to judge the fleet.
+  if (/^superseded:(?:resolved|[TD]-[^\s/]+)$/.test(task.approval ?? "")) return "system_superseded";
   const batchId = task.approval?.match(/^rejected:(P-[^\s/]+)$/)?.[1];
   const batch = batchId && batches.get(batchId);
   if (!batch || !/^owner(?:\([^)]+\))?$/.test(batch.answered_by ?? "")) return "unclassified";
