@@ -2,7 +2,7 @@
 import { stallCheck } from "./stall";
 import { FLAGS_PER_DAY } from "./briefing";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { codexMessage, codexTurnError } from "./codex-output";
+import { codexExec, codexMessage, codexTurnError } from "./codex-output";
 import { agyError, agyInitModel, agyResult, agySettingsJson, agyTextDelta, agyToolStep, agyUserMessage } from "./agy-output";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -188,7 +188,7 @@ export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs:
   }
   if (cli === "codex") {
     // non-interactive: workspace-write sandbox with network, never ask for approval
-    const cmd = ["codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write",
+    const cmd = [...codexExec(cfg), "--json", "--sandbox", "workspace-write",
       "-c", 'approval_policy="never"', "-c", "sandbox_workspace_write.network_access=true"];
     for (const dir of codexWritableDirs(homedir(), [...(cfg.resources?.work_dirs ?? []), ...(cfg.resources?.workspace_dir ? [cfg.resources.workspace_dir] : [])])) cmd.push("--add-dir", dir);
     if (c.model) cmd.push("-m", c.model);
@@ -529,7 +529,7 @@ export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promi
       const env = accountEnv(a);
       const cmd = r.cli === "claude"
         ? ["claude", "-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", ...(model ? ["--model", model] : []), ...claudeAuthArgs(env)]
-        : ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", ...(model ? ["-m", model] : []), "-c", 'model_reasoning_effort="low"', "-"];
+        : [...codexExec(cfg, "low"), "--sandbox", "read-only", ...(model ? ["-m", model] : []), "-"];
       const input = promptStdin(prompt);
       const proc = Bun.spawn(unshim(cmd), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
       input.done();
@@ -564,7 +564,7 @@ export async function ask(prompt: string, cfg: Cfg, logFile: string): Promise<an
       const model = cli === primary && cfg.judge?.model ? cfg.judge.model : "claude-opus-5-5";
       const cmd = cli === "claude"
         ? ["claude", "-p", "--output-format", "text", "--model", model, "--tools", "", ...claudeAuthArgs(env)]
-        : ["codex", "exec", "--skip-git-repo-check", "-"];
+        : [...codexExec(cfg), "-"];
       const input = promptStdin(prompt);
       const proc = Bun.spawn(unshim(cmd), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
       input.done();
