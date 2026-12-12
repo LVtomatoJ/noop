@@ -220,6 +220,9 @@ test("refreshCardFace: a card that absorbed tasks states the full count, not the
   const plain = refreshCardFace(card, tasks, "ctx");
   expect(plain.body).toBe("ctx");
   expect(refreshCardFace({ id: "D-1", question: "q" }, tasks, body).question).toBe("q");
+  // a hand-written question longer than the cap survives the first heal; only a rewritten count is capped
+  const longQ = "这是一段由人写进卡片的很长的问题说明，用来确认首次刷新不会把它截断到六十个字符以内，因为它不是 supervisor 生成的。";
+  expect(refreshCardFace({ id: "D-1", question: longQ }, tasks, body).question).toBe(longQ);
 });
 
 test("supervise(): a card that absorbs a new stall rewrites its face to the full task count", () => {
