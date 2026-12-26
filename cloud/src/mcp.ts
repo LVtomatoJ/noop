@@ -78,6 +78,7 @@ export function initMcpSchema(sql: McpSql) {
   for (const col of ["version TEXT", "g_seen INTEGER DEFAULT 0"]) { // added after the first deploy
     try { sql.exec(`ALTER TABLE mcp_sessions ADD COLUMN ${col}`); } catch { /* exists */ }
   }
+  sql.exec("CREATE INDEX IF NOT EXISTS mcp_sessions_stream ON mcp_sessions (g_seen) WHERE g_seen > 0");
 }
 
 // ---------------------------------------------------------------- hub data (files table mirrors ~/.agent-hub/data)
@@ -97,18 +98,23 @@ function listDir(sql: McpSql, dir: string): FileRow[] {
   if (hit) {
     // patch only what changed under dir (a few rows) instead of re-reading the whole listing (up to 2000 rows) on every
     // task update: re-reading tasks/ after each change was most of the Hub's billed rows_read
-    const changed = sql.exec("SELECT path, rev FROM files WHERE rev > ? ORDER BY rev", hit.rev).toArray();
+    const changed = sql.exec("SELECT path, deleted, rev FROM files WHERE rev > ? ORDER BY rev", hit.rev).toArray();
     if (changed.length) hit.rev = Number(changed[changed.length - 1].rev);
-    const mine = [...new Set(changed.map((r) => String(r.path)).filter((p) => p.startsWith(dir)))];
-    if (!mine.length) return hit.rows;
-    if (mine.length > 200) cache.delete(dir);
+    const byPath = new Map<string, boolean>();
+    for (const r of changed) {
+      const p = String(r.path);
+      if (p.startsWith(dir)) byPath.set(p, !!r.deleted);
+    }
+    if (!byPath.size) return hit.rows;
+    if (byPath.size > 200) cache.delete(dir);
     else {
-      const gone = new Set(mine), fresh: FileRow[] = [];
-      for (const p of mine) {
+      const fresh: FileRow[] = [];
+      for (const [p, del] of byPath) {
+        if (del) continue;
         const r = readFile(sql, p);
         if (r) fresh.push(r);
       }
-      hit.rows = [...hit.rows.filter((r) => !gone.has(r.path)), ...fresh].sort((a, b) => (a.path < b.path ? 1 : a.path > b.path ? -1 : 0)).slice(0, 2000);
+      hit.rows = [...hit.rows.filter((r) => !byPath.has(r.path)), ...fresh].sort((a, b) => (a.path < b.path ? 1 : a.path > b.path ? -1 : 0)).slice(0, 2000);
       return hit.rows;
     }
   }
@@ -122,7 +128,16 @@ function listDir(sql: McpSql, dir: string): FileRow[] {
 // One line per task or card (ToolStore.lines), for the lists that go over all of them. Kept in memory and, a few hundred to
 // a row, in file_lines: an object that wakes up reads those rows and what changed since, not every file's text again.
 const LINES_PER_PART = 400, LINES_STALE = 200, READ_AT_ONCE = 200;
-type Lines = { rev: number; /** Files changed since the last save was tried, in any folder: what a waking object looks at. */ since: Set<string>; by: Map<string, TaskLine | CardLine> };
+type Lines = {
+  rev: number;
+  /** Files changed since the last save was tried, in any folder: what a waking object looks at. */
+  since: Set<string>;
+  /** Whether `by` changed since the last persisted `file_lines` snapshot. */
+  dirty: boolean;
+  /** Number of data parts currently stored in `file_lines` (0 = not persisted yet). */
+  savedParts: number;
+  by: Map<string, TaskLine | CardLine>;
+};
 const linesCache = new WeakMap<McpSql, Map<string, Lines>>();
 function listLines(sql: McpSql, dir: "tasks/" | "decisions/"): (TaskLine | CardLine)[] {
   const parse = dir === "tasks/" ? taskLine : cardLine;
@@ -132,8 +147,11 @@ function listLines(sql: McpSql, dir: "tasks/" | "decisions/"): (TaskLine | CardL
   const top = Number(sql.exec("SELECT MAX(rev) AS n FROM files").toArray()[0]?.n ?? 0);
   if (!hit) {
     const [head, ...parts] = sql.exec("SELECT json FROM file_lines WHERE dir = ? ORDER BY part", dir).toArray().map((r) => JSON.parse(r.json as string));
-    hit = { rev: 0, since: new Set(), by: new Map() };
-    if (head?.v === LINES_VERSION && head.parts === parts.length && head.rev <= top) { hit.rev = head.rev; for (const l of parts.flat()) hit.by.set(l.path, l); }
+    hit = { rev: 0, since: new Set(), dirty: true, savedParts: 0, by: new Map() };
+    if (head?.v === LINES_VERSION && head.parts === parts.length && head.rev <= top) {
+      hit.rev = head.rev; hit.dirty = false; hit.savedParts = parts.length;
+      for (const l of parts.flat()) hit.by.set(l.path, l);
+    }
   }
   const put = (f: FileRow) => { const l = parse(f); if (l) hit.by.set(f.path, l); else hit.by.delete(f.path); };
   const fresh = !hit.rev;
@@ -144,20 +162,29 @@ function listLines(sql: McpSql, dir: "tasks/" | "decisions/"): (TaskLine | CardL
       if (rows.length < READ_AT_ONCE) break;
       from = rows.at(-1)!.path as string;
     }
-  } else if (top > hit.rev) for (const { path } of sql.exec("SELECT path FROM files WHERE rev > ?", hit.rev).toArray() as { path: string }[]) {
+  } else if (top > hit.rev) for (const { path, deleted } of sql.exec("SELECT path, deleted FROM files WHERE rev > ?", hit.rev).toArray() as { path: string; deleted: number }[]) {
     hit.since.add(path);
     if (!path.startsWith(dir)) continue;
+    hit.dirty = true;
+    if (deleted) { hit.by.delete(path); continue; }
     const f = readFile(sql, path);
     if (f) put(f); else hit.by.delete(path);
   }
   hit.rev = top;
   cache.set(dir, hit);
   if (hit.by.size > LINES_STALE && (fresh || hit.since.size > LINES_STALE)) {
-    const all = [...hit.by.values()], parts = Array.from({ length: Math.ceil(all.length / LINES_PER_PART) }, (_, i) => all.slice(i * LINES_PER_PART, (i + 1) * LINES_PER_PART));
     hit.since.clear();
     try { // a day whose writes are used up still reads its lists; half a save does not count (`parts`)
-      sql.exec("DELETE FROM file_lines WHERE dir = ?", dir);
-      for (const [i, json] of [{ v: LINES_VERSION, rev: hit.rev, parts: parts.length }, ...parts].entries()) sql.exec("INSERT INTO file_lines (dir, part, json) VALUES (?, ?, ?)", dir, i, JSON.stringify(json));
+      if (!hit.dirty && hit.savedParts > 0) {
+        // Only unrelated files changed since the last save: advance the header's rev in one row instead of rewriting every part.
+        sql.exec("UPDATE file_lines SET json = ? WHERE dir = ? AND part = 0", JSON.stringify({ v: LINES_VERSION, rev: hit.rev, parts: hit.savedParts }), dir);
+      } else {
+        const all = [...hit.by.values()], parts = Array.from({ length: Math.ceil(all.length / LINES_PER_PART) }, (_, i) => all.slice(i * LINES_PER_PART, (i + 1) * LINES_PER_PART));
+        sql.exec("DELETE FROM file_lines WHERE dir = ?", dir);
+        for (const [i, json] of [{ v: LINES_VERSION, rev: hit.rev, parts: parts.length }, ...parts].entries()) sql.exec("INSERT INTO file_lines (dir, part, json) VALUES (?, ?, ?)", dir, i, JSON.stringify(json));
+        hit.dirty = false;
+        hit.savedParts = parts.length;
+      }
     } catch (e) { console.error(`file_lines: ${e}`); }
   }
   return [...hit.by.values()];
@@ -190,7 +217,7 @@ export class Mcp {
   keepAliveMs = 15_000;
   progressEveryMs = 5_000;
   private listSig: string | undefined;
-  constructor(private h: McpHost) { initMcpSchema(h.sql); }
+  constructor(private h: McpHost, skipInit = false) { if (!skipInit) initMcpSchema(h.sql); }
 
   // -------- live events
   /** Called by the Hub for every appended event. */
@@ -200,10 +227,16 @@ export class Mcp {
     for (const id of new Set([ev.ref, ...String(ev.text ?? "").matchAll(/\bT-[\w]*\d{4}\b/g)].map((x) => (Array.isArray(x) ? x[0] : x)).filter((x): x is string => typeof x === "string" && TASK_ID.test(x))))
       uris.push(`noob://tasks/${id}`);
     if (ev.kind === "decision") uris.push("noob://decisions");
-    this.broadcast({ level: ev.kind === "decision" ? "warning" : ev.kind === "system" ? "debug" : "info", data: ev }, uris, ev.kind === "decision" && this.listChanged());
+    this.broadcast(
+      { level: ev.kind === "decision" ? "warning" : ev.kind === "system" ? "debug" : "info", data: ev },
+      uris,
+      ev.kind === "decision" ? () => this.listChanged() : false,
+    );
   }
   /** Status snapshot or task/decision files changed. */
-  onChanged(uris: string[]) { this.broadcast(null, uris, uris.some((u) => u.startsWith("noob://tasks/") || u === "noob://decisions") && this.listChanged()); }
+  onChanged(uris: string[]) {
+    this.broadcast(null, uris, uris.some((u) => u.startsWith("noob://tasks/") || u === "noob://decisions") ? () => this.listChanged() : false);
+  }
 
   /** Did the set of listed resources (open tasks, open decisions) change since we last looked? */
   listChanged() {
@@ -213,18 +246,22 @@ export class Mcp {
     return changed;
   }
 
-  broadcast(log: { level: string; data: unknown } | null, uris: string[], listChanged = false) {
+  broadcast(log: { level: string; data: unknown } | null, uris: string[], listChanged: boolean | (() => boolean) = false) {
     const now = Date.now();
-    const rows = this.h.sql.exec("SELECT id, level, subs, g_seen FROM mcp_sessions WHERE g_seen > 0").toArray();
-    for (const row of rows) {
+    // Use the partial index on g_seen: with no active or recently disconnected SSE stream, skip scanning open tasks/decisions.
+    const rows = this.conns.size
+      ? this.h.sql.exec("SELECT id, level, subs, g_seen FROM mcp_sessions WHERE g_seen > 0").toArray()
+      : this.h.sql.exec("SELECT id, level, subs, g_seen FROM mcp_sessions WHERE g_seen > 0 AND g_seen >= ?", now - REPLAY_KEEP_MS).toArray();
+    const active = rows.filter((row) => this.conns.has(`${row.id as string} g`) || now - Number(row.g_seen) <= REPLAY_KEEP_MS);
+    if (!active.length) return;
+    const changed = typeof listChanged === "function" ? listChanged() : listChanged;
+    for (const row of active) {
       const sid = row.id as string;
-      // Keep writing for a disconnected stream for a while, so a reconnect with Last-Event-ID can replay it.
-      if (!this.conns.has(`${sid} g`) && now - Number(row.g_seen) > REPLAY_KEEP_MS) continue;
       const min = LEVELS.indexOf((row.level as string) || "info");
       if (log && LEVELS.indexOf(log.level) >= min) this.send(sid, "g", { jsonrpc: "2.0", method: "notifications/message", params: { level: log.level, logger: "noob", data: log.data } });
       const subs: string[] = JSON.parse(row.subs as string || "[]");
       for (const uri of subs.filter((u) => uris.includes(u.replace(/^noop:/, "noob:")))) this.send(sid, "g", { jsonrpc: "2.0", method: "notifications/resources/updated", params: { uri, title: uri } });
-      if (listChanged) this.send(sid, "g", { jsonrpc: "2.0", method: "notifications/resources/list_changed" });
+      if (changed) this.send(sid, "g", { jsonrpc: "2.0", method: "notifications/resources/list_changed" });
     }
   }
 
@@ -359,7 +396,6 @@ export class Mcp {
     const v = PROTOCOL_VERSIONS.includes(msg.params?.protocolVersion) ? msg.params.protocolVersion : PROTOCOL_VERSIONS[0];
     for (const r of this.h.sql.exec("SELECT id FROM mcp_sessions WHERE last < ?", now - SESSION_IDLE_MS).toArray()) this.endSession(r.id as string);
     this.h.sql.exec("INSERT INTO mcp_sessions (id, level, subs, created, last, version, g_seen) VALUES (?, 'info', '[]', ?, ?, ?, 0)", id, now, now, v);
-    if (this.listSig === undefined) this.listChanged();
     return json(await this.rpc(msg, id, who, base), 200, { "mcp-session-id": id });
   }
 
@@ -382,11 +418,15 @@ export class Mcp {
       if (!m) return rpcErr(400, -32600, "bad Last-Event-ID");
       const [, stream, seq] = m;
       const { live, res } = this.connect(sess.id, stream, sess.version, req, Number(seq));
-      if (stream === "g") this.h.sql.exec("UPDATE mcp_sessions SET g_seen = ? WHERE id = ?", Date.now(), sess.id);
+      if (stream === "g") {
+        if (this.listSig === undefined) this.listChanged();
+        this.h.sql.exec("UPDATE mcp_sessions SET g_seen = ? WHERE id = ?", Date.now(), sess.id);
+      }
       // A finished POST stream: replay, then close (its response was the last message).
       else if (![...this.inflight.values()].some((f) => f.stream === stream)) queueMicrotask(() => live.close());
       return res;
     }
+    if (this.listSig === undefined) this.listChanged();
     this.h.sql.exec("UPDATE mcp_sessions SET g_seen = ? WHERE id = ?", Date.now(), sess.id);
     return this.connect(sess.id, "g", sess.version, req).res;
   }
@@ -480,7 +520,7 @@ export class Mcp {
   store(): ToolStore {
     const h = this.h;
     return {
-      read: (p) => readFile(h.sql, p), list: (d) => listDir(h.sql, d), lines: ((d: "tasks/" | "decisions/") => listLines(h.sql, d)) as ToolStore["lines"], status: () => h.status(),
+      read: (p) => readFile(h.sql, p), exists: (p) => h.sql.exec("SELECT 1 FROM files WHERE path = ? AND deleted = 0", p).toArray().length > 0, list: (d) => listDir(h.sql, d), lines: ((d: "tasks/" | "decisions/") => listLines(h.sql, d)) as ToolStore["lines"], status: () => h.status(),
       events: (after, limit) => h.events(after, limit), lastSeq: () => this.lastSeq(),
       skills: async (p) => {
         const url = new URL(p, "http://hub");

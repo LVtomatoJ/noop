@@ -27,13 +27,14 @@ const rand = (n: number) => hex(crypto.getRandomValues(new Uint8Array(n)));
 const json = (b: unknown, status = 200) => Response.json(b, { status });
 const clean = (s: unknown, n: number) => String(s ?? "").replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "").slice(0, n);
 
-export type GuestWho = { guest: string };
+export type GuestWho = { guest: string; touched?: boolean };
 
 export function initGuestSchema(sql: SqlStorage) {
   sql.exec(`CREATE TABLE IF NOT EXISTS guests (id TEXT PRIMARY KEY, label TEXT, token_hash TEXT UNIQUE, created INTEGER, last_seen INTEGER, revoked INTEGER);
     CREATE TABLE IF NOT EXISTS guest_codes (hash TEXT PRIMARY KEY, label TEXT, expires INTEGER);
     CREATE TABLE IF NOT EXISTS guest_tasks (id TEXT PRIMARY KEY, guest TEXT, task TEXT, state TEXT, claimed INTEGER, result TEXT, ts INTEGER);
-    CREATE INDEX IF NOT EXISTS guest_tasks_q ON guest_tasks (guest, state);`);
+    CREATE INDEX IF NOT EXISTS guest_tasks_q ON guest_tasks (guest, state);
+    CREATE INDEX IF NOT EXISTS guest_tasks_done ON guest_tasks (ts) WHERE state = 'done';`);
 }
 
 /** The guest behind a token, or null (unknown or revoked). */
@@ -41,8 +42,9 @@ export async function guestWho(sql: SqlStorage, token: string): Promise<GuestWho
   if (!GUEST_TOKEN.test(token)) return null;
   const r = sql.exec("SELECT id, revoked, last_seen FROM guests WHERE token_hash = ?", await sha256(token)).toArray()[0];
   if (!r || r.revoked) return null;
-  if (Date.now() - Number(r.last_seen) > 60_000) sql.exec("UPDATE guests SET last_seen = ? WHERE id = ?", Date.now(), r.id);
-  return { guest: String(r.id) };
+  const touched = Date.now() - Number(r.last_seen) > 60_000;
+  if (touched) sql.exec("UPDATE guests SET last_seen = ? WHERE id = ?", Date.now(), r.id);
+  return { guest: String(r.id), ...(touched ? { touched: true } : {}) };
 }
 
 /** Unauthenticated: trade a one-time code for a guest token. Codes are single use and expire in 10 minutes. */
@@ -63,7 +65,7 @@ export async function guestJoin(sql: SqlStorage, req: Request, notice: (t: strin
 /** Everything a guest token may do. */
 export async function guestApi(sql: SqlStorage, req: Request, url: URL, who: GuestWho, onResult: (id: string, guest: string) => void): Promise<Response> {
   const p = url.pathname, m = req.method, g = who.guest;
-  if (p === "/api/guest/heartbeat" && m === "PUT") { sql.exec("UPDATE guests SET last_seen = ? WHERE id = ?", Date.now(), g); return json({ ok: true }); }
+  if (p === "/api/guest/heartbeat" && m === "PUT") { if (!who.touched) sql.exec("UPDATE guests SET last_seen = ? WHERE id = ?", Date.now(), g); return json({ ok: true }); }
   if (p === "/api/guest/next" && m === "GET") {
     sql.exec("UPDATE guest_tasks SET state = 'queued', claimed = NULL WHERE guest = ? AND state = 'claimed' AND claimed < ?", g, Date.now() - CLAIM_TIMEOUT);
     const r = sql.exec("SELECT id, task FROM guest_tasks WHERE guest = ? AND state = 'queued' ORDER BY ts LIMIT 1", g).toArray()[0];

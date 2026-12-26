@@ -37,6 +37,7 @@ export function localStore(o: { acts: Acts; status: () => any; feed: () => { ts:
   const safe = (p: string) => !p.includes("..") && !p.startsWith("/");
   return {
     read: (p) => (safe(p) && existsSync(join(root, p)) && statSync(join(root, p)).isFile() ? row(join(root, p)) : null),
+    exists: (p) => safe(p) && existsSync(join(root, p)) && statSync(join(root, p)).isFile(),
     list: (d) => (safe(d) ? walk(join(root, d)).sort().reverse().slice(0, 2000).map(row) : []),
     lines: ((dir: "tasks/" | "decisions/") => {
       const parse = dir === "tasks/" ? taskLine : cardLine;

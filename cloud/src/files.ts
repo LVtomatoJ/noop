@@ -42,7 +42,7 @@ const KEEP_SQL = `CASE WHEN path LIKE 'policies/%' OR path LIKE 'memory/%' OR pa
 /** Paths rewritten every tick that keep no history at all. Memory logs (memory/lessons.md, memory/experience/*) still
  *  push lazily via latestOnly, but keep up to 10 versions (KEEP_SQL) so the owner can see what a run added and undo it. */
 const noHistory = (p: string) => p.startsWith("journal/") || p.startsWith("logs/") || p.startsWith("fleet/");
-const NO_HISTORY_SQL = `(path LIKE 'journal/%' OR path LIKE 'logs/%' OR path LIKE 'fleet/%')`;
+const NO_HISTORY_SQL = `((path >= 'journal/' AND path < 'journal0') OR (path >= 'logs/' AND path < 'logs0') OR (path >= 'fleet/' AND path < 'fleet0'))`;
 const MAX_USED_TASKS = 20;
 export type UsedLine = { id: string; updated?: string; files_used?: string };
 
@@ -83,8 +83,7 @@ export function validPath(p: unknown): p is string {
   return p.split("/").every((s) => s && s !== "." && s !== ".." && s !== ".git");
 }
 
-function curRev(sql: FilesSql): number { return Number(sql.exec("SELECT v FROM files_meta WHERE k = 'rev'").toArray()[0]?.v ?? 0); }
-function setRev(sql: FilesSql, r: number) { sql.exec("INSERT OR REPLACE INTO files_meta (k, v) VALUES ('rev', ?)", r); }
+function curRev(sql: FilesSql): number { return Number(sql.exec("SELECT COALESCE(MAX(rev), 0) AS n FROM files").toArray()[0]?.n ?? 0); }
 
 type Row = { path: string; version: number; deleted: number; hash: string | null };
 const rowOf = (sql: FilesSql, path: string): Row | undefined =>
@@ -129,17 +128,21 @@ export function usedBy(tasks: UsedLine[], prefix: string): Map<string, string[]>
   return out;
 }
 
+export type CommittedFile = { path: string; content: Uint8Array | null };
+
 /** Synchronous check-and-apply: no awaits inside, so the DO cannot interleave another request. */
-function applyCas(sql: FilesSql, items: Prepared[], actor: string, msg: string, historyBytes: number, explicitTask?: string): Response {
-  const conflicts = items.filter((it) => liveVersion(rowOf(sql, it.path)) !== it.base).map((it) => it.path);
+function applyCas(sql: FilesSql, items: Prepared[], actor: string, msg: string, historyBytes: number, explicitTask?: string, onCommitted?: (applied: CommittedFile[]) => void): Response {
+  const existing = new Map(items.map((it) => [it.path, rowOf(sql, it.path)]));
+  const conflicts = items.filter((it) => liveVersion(existing.get(it.path)) !== it.base).map((it) => it.path);
   if (conflicts.length) return json({ conflicts }, 409);
   let rev = curRev(sql);
   const ts = new Date().toISOString();
   const over = (sql.databaseSize ?? 0) > historyBytes;
   const task = actor === "owner" ? null : (explicitTask && /^T-[\w-]*\d+$/.test(explicitTask) ? explicitTask : taskOfMsg(msg) ?? taskFromItems(items)) ?? null;
   const out: { path: string; version: number; hash: string | null; deleted: boolean }[] = [];
+  const applied: CommittedFile[] = [];
   for (const it of items) {
-    const r = rowOf(sql, it.path);
+    const r = existing.get(it.path);
     if (!it.content && liveVersion(r) === 0) { out.push({ path: it.path, version: Number(r?.version ?? 0), hash: null, deleted: true }); continue; } // delete of nothing
     const version = Number(r?.version ?? 0) + 1;
     rev++;
@@ -154,24 +157,32 @@ function applyCas(sql: FilesSql, items: Prepared[], actor: string, msg: string, 
     if (!noHistory(it.path) && !(over && it.path.startsWith("reports/"))) sql.exec("INSERT INTO history (path, version, hash, content, ts, by, msg, task) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       it.path, version, it.hash, it.content ? blob(it.content) : null, ts, actor, msg, task);
     out.push({ path: it.path, version, hash: it.hash, deleted: !it.content });
+    applied.push({ path: it.path, content: it.content });
   }
-  setRev(sql, rev);
   pruneHistory(sql, Date.now(), sql.databaseSize ?? 0, historyBytes);
+  if (applied.length) onCommitted?.(applied);
   return json({ rev, files: out });
 }
 
+const prunedAt = new WeakMap<FilesSql, number>();
 export function pruneHistory(sql: FilesSql, now = Date.now(), dbBytes = 0, historyBytes: number = TARGET.storageBytes) {
   // the prune scans the whole history (rows_read is billed per row, tens of thousands here): once a day, not on every commit
+  const cached = prunedAt.get(sql);
+  if (cached !== undefined && now >= cached && now - cached < 86_400_000) return;
   const last = Number(sql.exec("SELECT v FROM files_meta WHERE k = 'pruned'").toArray()[0]?.v ?? 0);
-  if (now - last < 86_400_000) return;
+  if (now - last < 86_400_000) { prunedAt.set(sql, last); return; }
   sql.exec("INSERT OR REPLACE INTO files_meta (k, v) VALUES ('pruned', ?)", now);
+  prunedAt.set(sql, now);
   const cutoff = new Date(now - HISTORY_DAYS * 86400_000).toISOString();
   const over = dbBytes > historyBytes;
-  const past = (n: string | number) => `SELECT seq FROM (SELECT seq, path, ROW_NUMBER() OVER (PARTITION BY path ORDER BY seq DESC) AS rn FROM history) WHERE rn > ${n}`;
-  sql.exec(`DELETE FROM history WHERE (ts < ? OR seq <= (SELECT MAX(seq) FROM history) - ?) AND seq IN (${past(KEEP_SQL)})`, cutoff, HISTORY_ROWS);
-  sql.exec(`DELETE FROM history WHERE ${NO_HISTORY_SQL}`);
-  // older versions beyond the per-path cap (all but those of KEEP_SQL once the database is over its size)
-  sql.exec(`DELETE FROM history WHERE seq IN (${past(over ? KEEP_SQL : HISTORY_PER_PATH)})`);
+  const maxSeq = Number(sql.exec("SELECT COALESCE(MAX(seq), 0) AS n FROM history").toArray()[0]?.n ?? 0);
+  // one pass over history: drop no-history paths, rows past the per-path cap, and expired/overflow rows beyond KEEP_SQL
+  sql.exec(`DELETE FROM history WHERE seq IN (
+    SELECT seq FROM (SELECT seq, path, ts, ROW_NUMBER() OVER (PARTITION BY path ORDER BY seq DESC) AS rn FROM history)
+    WHERE ${NO_HISTORY_SQL}
+       OR rn > ${over ? KEEP_SQL : HISTORY_PER_PATH}
+       OR ((ts < ? OR seq <= ?) AND rn > ${KEEP_SQL})
+  )`, cutoff, maxSeq - HISTORY_ROWS);
   if (over) sql.exec(`DELETE FROM history WHERE seq IN (SELECT seq FROM history
     WHERE path >= 'reports/' AND path < 'reports0' ORDER BY LENGTH(content) DESC LIMIT ?)`, REPORTS_PER_PRUNE);
 }
@@ -223,8 +234,10 @@ export function handleReadFiles(sql: FilesSql, url: URL, tasks: () => UsedLine[]
     }) });
   }
   if (p === "/api/files/search") {
+    const q = url.searchParams.get("q") ?? "";
+    if (!q.trim()) return json({ files: [] });
     const rows = SEARCHED.flatMap((pre) => sql.exec("SELECT path, content, updated FROM files WHERE path >= ? AND path < ? AND deleted = 0 ORDER BY path LIMIT ?", pre, prefixEnd(pre), LIST_ROWS).toArray());
-    return json({ files: searchFiles(rows.map((r) => ({ path: String(r.path), updated: r.updated, text: new TextDecoder().decode(bytes(r.content)) })), url.searchParams.get("q") ?? "") });
+    return json({ files: searchFiles(rows.map((r) => ({ path: String(r.path), updated: r.updated, text: new TextDecoder().decode(bytes(r.content)) })), q) });
   }
   if (p === "/api/files/read") {
     const path = url.searchParams.get("path");
@@ -250,7 +263,7 @@ export async function writeOwnerFile(sql: FilesSql, req: Request, historyBytes: 
 }
 
 // ---------------------------------------------------------------- routes
-export async function handleFiles(sql: FilesSql, req: Request, url: URL, actor: string, historyBytes: number = TARGET.storageBytes): Promise<Response | null> {
+export async function handleFiles(sql: FilesSql, req: Request, url: URL, actor: string, historyBytes: number = TARGET.storageBytes, onCommitted?: (applied: CommittedFile[]) => void): Promise<Response | null> {
   const p = url.pathname;
   if (!p.startsWith("/api/files/")) return null;
 
@@ -258,19 +271,24 @@ export async function handleFiles(sql: FilesSql, req: Request, url: URL, actor: 
     const since = Math.max(0, Number(url.searchParams.get("since") ?? 0) || 0);
     const limit = Math.min(PAGE_ROWS, Math.max(1, Number(url.searchParams.get("limit") ?? PAGE_ROWS) || PAGE_ROWS));
     const head = curRev(sql);
+    if (since >= head) return json({ rev: head, more: false, files: [] });
     const files: any[] = [];
     let size = 0, last = since, more = false;
-    // one row at a time so a page never loads more than its byte budget
-    for (;;) {
-      const r = sql.exec("SELECT path, content, hash, version, deleted, rev FROM files WHERE rev > ? ORDER BY rev LIMIT 1", last).toArray()[0];
-      if (!r) break;
-      const c = r.deleted ? null : bytes(r.content);
-      if (files.length && (files.length >= limit || size + (c?.length ?? 0) > PAGE_BYTES)) { more = true; break; }
-      files.push({ path: r.path, version: Number(r.version), hash: r.hash, deleted: !!r.deleted, content: c ? b64enc(c) : null, rev: Number(r.rev) });
-      size += c?.length ?? 0;
-      last = Number(r.rev);
+    // fetch only as many rows at once as are guaranteed to fit within the remaining byte budget (each file <= MAX_FILE)
+    for (; last < head;) {
+      const batch = Math.max(1, Math.min(limit - files.length + 1, Math.floor((PAGE_BYTES - size) / MAX_FILE)));
+      const rows = sql.exec("SELECT path, content, hash, version, deleted, rev FROM files WHERE rev > ? ORDER BY rev LIMIT ?", last, batch).toArray();
+      if (!rows.length) break;
+      for (const r of rows) {
+        const c = r.deleted ? null : bytes(r.content);
+        if (files.length && (files.length >= limit || size + (c?.length ?? 0) > PAGE_BYTES)) { more = true; break; }
+        files.push({ path: r.path, version: Number(r.version), hash: r.hash, deleted: !!r.deleted, content: c ? b64enc(c) : null, rev: Number(r.rev) });
+        size += c?.length ?? 0;
+        last = Number(r.rev);
+      }
+      if (more || rows.length < batch) break;
     }
-    return json({ rev: more ? last : Math.max(last, head), more, files });
+    return json({ rev: more ? last : head, more, files });
   }
 
   if (p === "/api/files/commit" && req.method === "POST") {
@@ -292,7 +310,7 @@ export async function handleFiles(sql: FilesSql, req: Request, url: URL, actor: 
       if (content.length > MAX_FILE) return json({ error: `file too large: ${c.path} is ${content.length} bytes (max ${MAX_FILE}); keep large artifacts outside the data folder` }, 413);
       items.push({ path: c.path, base, content, hash: await sha256hex(content) });
     }
-    return applyCas(sql, items, actor, String(b.msg ?? "").slice(0, 500), historyBytes, typeof b.task === "string" ? b.task : undefined);
+    return applyCas(sql, items, actor, String(b.msg ?? "").slice(0, 500), historyBytes, typeof b.task === "string" ? b.task : undefined, onCommitted);
   }
 
   if (p === "/api/files/history" && req.method === "GET") {
@@ -300,16 +318,27 @@ export async function handleFiles(sql: FilesSql, req: Request, url: URL, actor: 
     if (!validPath(path)) return json({ error: "path required" }, 400);
     const limit = Math.min(500, Math.max(1, Number(url.searchParams.get("limit") ?? 50) || 50));
     const withContent = url.searchParams.get("content") === "1";
-    const rows = noHistory(path) ? [] : sql.exec("SELECT seq, version, hash, content, ts, by, msg, task FROM history WHERE path = ? ORDER BY seq DESC LIMIT ?", path, limit).toArray();
+    const rows = noHistory(path) ? [] : sql.exec(
+      withContent
+        ? "SELECT seq, version, hash, content, ts, by, msg, task FROM history WHERE path = ? ORDER BY seq DESC LIMIT ?"
+        : "SELECT seq, version, hash, content IS NULL AS deleted, COALESCE(LENGTH(content), 0) AS size, ts, by, msg, task FROM history WHERE path = ? ORDER BY seq DESC LIMIT ?",
+      path, limit,
+    ).toArray();
     // no history row for the current version (journals always, reports/ past the plan's historyBytes): show it from files
-    const cur = sql.exec("SELECT 0 AS seq, version, hash, CASE WHEN deleted THEN NULL ELSE content END AS content, updated AS ts, by, '' AS msg, NULL AS task FROM files WHERE path = ?", path).toArray()[0];
+    const cur = sql.exec(
+      withContent
+        ? "SELECT 0 AS seq, version, hash, CASE WHEN deleted THEN NULL ELSE content END AS content, updated AS ts, by, '' AS msg, NULL AS task FROM files WHERE path = ?"
+        : "SELECT 0 AS seq, version, hash, deleted, CASE WHEN deleted THEN 0 ELSE COALESCE(LENGTH(content), 0) END AS size, updated AS ts, by, '' AS msg, NULL AS task FROM files WHERE path = ?",
+      path,
+    ).toArray()[0];
     if (cur && Number(rows[0]?.version) !== Number(cur.version)) { rows.unshift(cur); rows.splice(limit); }
     return json({
       history: rows.map((r) => {
-        const c = r.content == null ? null : bytes(r.content);
         const task = (typeof r.task === "string" && r.task) || (r.by !== "owner" ? taskOfMsg(r.msg) : undefined);
+        if (!withContent) return { seq: Number(r.seq), version: Number(r.version), hash: r.hash, ts: r.ts, by: r.by, msg: r.msg, deleted: !!r.deleted, size: Number(r.size ?? 0), ...(task ? { task } : {}) };
+        const c = r.content == null ? null : bytes(r.content);
         return { seq: Number(r.seq), version: Number(r.version), hash: r.hash, ts: r.ts, by: r.by, msg: r.msg, deleted: c == null, size: c?.length ?? 0,
-          ...(task ? { task } : {}), ...(withContent ? { content: c ? b64enc(c) : null } : {}) };
+          ...(task ? { task } : {}), content: c ? b64enc(c) : null };
       }),
     });
   }
@@ -325,7 +354,7 @@ export async function handleFiles(sql: FilesSql, req: Request, url: URL, actor: 
     const content = h.content == null ? null : bytes(h.content);
     const base = liveVersion(rowOf(sql, b.path));
     const res = applyCas(sql, [{ path: b.path, base, content, hash: content ? String(h.hash) : null }], actor,
-      String(b.msg ?? `revert ${b.path} to v${h.version}`).slice(0, 500), historyBytes);
+      String(b.msg ?? `revert ${b.path} to v${h.version}`).slice(0, 500), historyBytes, undefined, onCommitted);
     if (res.status !== 200) return res;
     const r = await res.json() as any;
     return json({ path: b.path, rev: r.rev, version: r.files[0].version });

@@ -214,18 +214,23 @@ function readFiles(v: unknown): SkillFile[] | string {
 }
 
 function catalogue(sql: FilesSql) {
-  const pending = new Map(sql.exec("SELECT skill, version FROM skill_versions WHERE state = 'proposed'").toArray().map((r) => [String(r.skill), Number(r.version)]));
+  const pendingRows = sql.exec("SELECT skill, version, description, origin FROM skill_versions WHERE state = 'proposed'").toArray();
+  const pending = new Map(pendingRows.map((r) => [String(r.skill), { version: Number(r.version), description: r.description as string, origin: r.origin as string }]));
   // skills left join their current version: both sides by primary key
   const rows = sql.exec(`SELECT s.*, v.description AS description, v.hash AS hash, v.origin AS origin FROM skills s
     LEFT JOIN skill_versions v ON v.skill = s.id AND v.version = s.version ORDER BY s.id`).toArray();
-  return rows.map((r) => {
-    const draft = r.hash == null && pending.has(String(r.id)) ? versionOf(sql, String(r.id), pending.get(String(r.id))!) : undefined; // nothing in use yet: what waits speaks for it
-    return {
-      id: r.id, scope: r.scope, name: r.name, status: r.status, version: Number(r.version), hash: r.hash ?? "", locked: !!r.locked, origin: r.origin ?? draft?.origin ?? "",
-      description: r.description ?? draft?.description ?? "",
-      updated: r.updated, by: r.by, uses: Number(r.uses), last_used: r.last_used ?? undefined, pending: pending.get(String(r.id)),
-    };
-  });
+  return {
+    pending: pendingRows.length,
+    skills: rows.map((r) => {
+      const p = pending.get(String(r.id));
+      const draft = r.hash == null ? p : undefined; // nothing in use yet: what waits speaks for it
+      return {
+        id: r.id, scope: r.scope, name: r.name, status: r.status, version: Number(r.version), hash: r.hash ?? "", locked: !!r.locked, origin: r.origin ?? draft?.origin ?? "",
+        description: r.description ?? draft?.description ?? "",
+        updated: r.updated, by: r.by, uses: Number(r.uses), last_used: r.last_used ?? undefined, pending: p?.version,
+      };
+    }),
+  };
 }
 
 /** done / failed / reopened / blocked counts per version. */
@@ -264,7 +269,7 @@ export function recordUses(sql: FilesSql, paths: string[], read = (p: string): s
     const m = p.match(/^tasks\/(inbox|done|failed|blocked)\/(T-[^/]+)\.md$/);
     if (!m) continue;
     const file = read(p);
-    if (file === undefined) continue;
+    if (file == null) continue;
     const front = file.match(/^---\n([\s\S]*?)\n---/)?.[1] ?? "";
     const field = (k: string) => front.match(new RegExp(`^${k}:[ \\t]*(.+)$`, "m"))?.[1].trim() ?? "";
     const task = m[2], used = field("skills_used").split(",").flatMap((x) => { const [, id, v] = x.trim().match(/^(.+)@(\d+)$/) ?? []; return id ? [{ id, version: Number(v) }] : []; });
@@ -275,15 +280,15 @@ export function recordUses(sql: FilesSql, paths: string[], read = (p: string): s
       continue;
     }
     for (const u of used.slice(0, 20)) {
-      if (!versionOf(sql, u.id, u.version)) continue;
+      if (!sql.exec("SELECT 1 FROM skill_versions WHERE skill = ? AND version = ?", u.id, u.version).toArray().length) continue;
       const old = sql.exec("SELECT outcome FROM skill_uses WHERE skill = ? AND version = ? AND task = ?", u.id, u.version, task).toArray()[0];
       if (old?.outcome === m[1] || (old?.outcome === "reopened" && m[1] === "done")) continue; // needing a second round stays on record
       if (old?.outcome === "failed" && used.some((x) => x.id === u.id && x.version !== u.version)) continue; // a retry on another version says nothing for the one that failed
       sql.exec("INSERT OR REPLACE INTO skill_uses (skill, version, task, host, cli, outcome, ts) VALUES (?, ?, ?, ?, ?, ?, ?)", u.id, u.version, task, field("claimed_by"), field("cli_used"), m[1], new Date().toISOString());
       if (!old) {
-        sql.exec("UPDATE skills SET uses = uses + 1, last_used = ? WHERE id = ?", new Date().toISOString(), u.id);
+        const uses = Number(sql.exec("UPDATE skills SET uses = uses + 1, last_used = ? WHERE id = ? RETURNING uses", new Date().toISOString(), u.id).toArray()[0]?.uses ?? 0);
         // results are read per skill, so an often used one must not keep every run it ever had
-        if (Number(skillOf(sql, u.id)?.uses) % 100 === 0) sql.exec("DELETE FROM skill_uses WHERE skill = ? AND ts < ?", u.id, new Date(Date.now() - KEEP_USES_MS).toISOString());
+        if (uses > 0 && uses % 100 === 0) sql.exec("DELETE FROM skill_uses WHERE skill = ? AND ts < ?", u.id, new Date(Date.now() - KEEP_USES_MS).toISOString());
       }
       if (m[1] === "failed") { const v = checkRegression(sql, u.id); if (v) back.push({ id: u.id, version: v }); }
     }
@@ -301,7 +306,8 @@ export async function handleSkills(sql: FilesSql, req: Request, url: URL, who: {
   if (req.method === "GET" && act === "") {
     const rev = skillsRev(sql);
     if (url.searchParams.get("rev") === String(rev)) return json({ rev, unchanged: true });
-    return json({ rev, mode: learningMode(sql), pending: pendingSkills(sql), skills: catalogue(sql) });
+    const { pending, skills } = catalogue(sql);
+    return json({ rev, mode: learningMode(sql), pending, skills });
   }
   if (req.method === "GET" && act === "get") {
     const id = url.searchParams.get("id") ?? "", s = skillOf(sql, id);
@@ -311,8 +317,14 @@ export async function handleSkills(sql: FilesSql, req: Request, url: URL, who: {
     const v = versionOf(sql, id, want);
     if (!v) return json({ error: "no such version" }, 404);
     const stats = outcomes(sql, id);
+    const active = s.version ? (versions.find((x) => Number(x.version) === Number(s.version)) ?? (versions.length < 100 ? undefined : versionOf(sql, id, s.version))) : undefined;
+    const pend = versions.find((x) => x.state === "proposed")
+      ?? (versions.length < 100 ? undefined : sql.exec("SELECT version, description, origin FROM skill_versions WHERE skill = ? AND state = 'proposed' LIMIT 1", id).toArray()[0]);
+    const head = active ?? pend;
     return json({
-      ...catalogue(sql).find((x) => x.id === id), shown: want,
+      id: s.id, scope: s.scope, name: s.name, status: s.status, version: Number(s.version), hash: active?.hash ?? "", locked: !!s.locked,
+      origin: head?.origin ?? "", description: head?.description ?? "", updated: s.updated, by: s.by, uses: Number(s.uses),
+      last_used: s.last_used ?? undefined, pending: pend ? Number(pend.version) : undefined, shown: want,
       files: filesOf(sql, v).map((f) => (isText(f.path) || !f.content.includes(0) ? { path: f.path, text: text(f.content), size: f.content.length, exec: f.exec } : { path: f.path, size: f.content.length, exec: f.exec })),
       versions: versions.map(({ headline, ...x }) => ({ ...x, ...(headline ? { headline } : {}), evidence: JSON.parse(x.evidence || "[]"), risk: JSON.parse(x.risk || "null"), outcomes: stats[Number(x.version)] ?? {} })),
       recent: sql.exec("SELECT version, task, host, cli, outcome, ts FROM skill_uses WHERE skill = ? ORDER BY ts DESC LIMIT 30", id).toArray(),

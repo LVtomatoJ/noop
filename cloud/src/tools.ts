@@ -23,6 +23,8 @@ export type WriteOp =
 export interface ToolStore {
   /** One data-repo file (path relative to the data root), or null. */
   read(path: string): FileRow | null;
+  /** Whether a live file exists at `path` (avoids loading its content BLOB when only existence is needed). */
+  exists?(path: string): boolean;
   /** Files directly or indirectly under `dir` ("tasks/active/"), newest path first. */
   list(dir: string): FileRow[];
   /** Every task (`tasks/`) or card (`decisions/`) there is, as one line each. `list` stops at 2000 files and holds their whole
@@ -515,7 +517,8 @@ const s = (v: unknown) => (typeof v === "string" ? v.trim() : "");
 /** Validates a write's arguments; the op, or the problem. */
 export function writeOp(name: string, a: any, st: ToolStore): WriteOp | string {
   a ??= {};
-  const open = (id: string, dirs = ["inbox", "active", "waiting", "blocked"]) => dirs.some((d) => st.read(`tasks/${d}/${id}.md`));
+  const has = (p: string) => (st.exists ? st.exists(p) : !!st.read(p));
+  const open = (id: string, dirs = ["inbox", "active", "waiting", "blocked"]) => dirs.some((d) => has(`tasks/${d}/${id}.md`));
   switch (name) {
     case "send_message": return s(a.text) ? { tool: name, text: s(a.text).slice(0, 20_000), ...(s(a.reply_to) ? { reply_to: s(a.reply_to) } : {}) } : "text required";
     case "create_task": {
@@ -544,7 +547,7 @@ export function writeOp(name: string, a: any, st: ToolStore): WriteOp | string {
     case "remember": {
       const text = s(a.text), file = s(a.file);
       if (!text) return "text required";
-      if (!MEMORY_FILE.test(file) || (file.startsWith("agents/") && !st.read(file))) return "file must be memory/<name>.md, memory/experience/<project>.md or knowledge/<project>.md";
+      if (!MEMORY_FILE.test(file) || (file.startsWith("agents/") && !has(file))) return "file must be memory/<name>.md, memory/experience/<project>.md or knowledge/<project>.md";
       return { tool: name, text: text.slice(0, 2000), file };
     }
     case "edit_memory": {
@@ -559,7 +562,7 @@ export function writeOp(name: string, a: any, st: ToolStore): WriteOp | string {
     case "answer_decision": {
       const id = s(a.id), answer = s(a.answer);
       if (!DECISION_ID.test(id) || !answer) return "id (D-…) and answer required";
-      if (!st.read(`decisions/open/${id}.md`) && !st.read(`decisions/closed/${id}.md`)) return `decision ${id} not found`;
+      if (!has(`decisions/open/${id}.md`) && !has(`decisions/closed/${id}.md`)) return `decision ${id} not found`;
       return { tool: name, id, answer: answer.slice(0, 5000) };
     }
   }
@@ -721,7 +724,7 @@ export function channelsView(st: ToolStore, nowMs = Date.now(), limit = 100, sai
   }
   for (const d of st.lines("decisions/")) for (const c of (d.task && taskOf.get(d.task)) || [])
     items.get(c)!.push({ id: d.id, kind: "decision", title: d.title, state: folderOf(d.path), updated: d.updated, task: d.task });
-  const there = new Map<string, boolean>(), exists = (path: string) => { if (!there.has(path)) there.set(path, !!st.read(path)); return there.get(path)!; };
+  const there = new Map<string, boolean>(), exists = (path: string) => { if (!there.has(path)) there.set(path, st.exists ? st.exists(path) : !!st.read(path)); return there.get(path)!; };
   return { channels: chans.map((c) => {
     const list = items.get(c.slug)!.sort((a, b) => b.updated.localeCompare(a.updated)), refs = list.filter((i) => i.kind !== "report").map((i) => i.id);
     const last = [list[0]?.updated ?? c.created, said(c.slug) ?? ""].sort().at(-1)!;
@@ -738,6 +741,23 @@ export function channelsView(st: ToolStore, nowMs = Date.now(), limit = 100, sai
     }
     return { ...c, last_activity: last, stale, count: refs.length + top.filter((i) => i.kind === "report").length, refs, items: top };
   }) };
+}
+
+/** One project's ref ids (its tasks and the decision cards they asked), without reading other channels or checking reports. */
+export function channelRefs(st: ToolStore, slug: string): { slug: string; refs: string[] } | null {
+  if (!CHANNEL_SLUG.test(slug)) return null;
+  const f = st.read(`channels/${slug}.md`);
+  if (!f || !parseChannel(f.path, f.text)) return null;
+  const tasks = new Set<string>(), refs: string[] = [];
+  for (const t of historyLines(st)) {
+    if (!t.channels?.includes(slug)) continue;
+    tasks.add(t.id);
+    refs.push(t.id);
+  }
+  if (tasks.size) {
+    for (const d of st.lines("decisions/")) if (d.task && tasks.has(d.task)) refs.push(d.id);
+  }
+  return { slug, refs };
 }
 
 /** A channel's digest: the main-chat messages about its tasks and cards (results, decisions, the owner's words), newest

@@ -19,10 +19,10 @@
 // MCP (Claude / ChatGPT connectors): /mcp + OAuth 2.1 at /oauth/* and /.well-known/oauth-* — see mcp.ts and docs/mcp.md.
 // Every other /api/* and /media/* needs Bearer <HUB_TOKEN|session> (or ?token= for WebSocket / <img>).
 import { DurableObject } from "cloudflare:workers";
-import { b64dec, b64enc, handleFiles, handleReadFiles, initFilesSchema, writeOwnerFile } from "./files";
+import { type CommittedFile, b64dec, b64enc, handleFiles, handleReadFiles, initFilesSchema, writeOwnerFile } from "./files";
 import { BACKFILL_DAILY_STEPS, REPORT_INDEX_BYTES, backfillEvents, ensureBackfillCursor, ftsTokens, indexEvent, indexReport, initSearchSchema, isTextReport, searchHub } from "./search";
 import { FREE, LEAN, PLANS, SHED, TARGET, latestOnly } from "./budget";
-import { type ChannelEdit, channelEdit, channelFeed, channelsView, feedLimit, historyQuery, listChannelRows, parseDoc, restoreTarget, TASK_ID, taskHistory, taskInfo } from "./tools";
+import { type ChannelEdit, channelEdit, channelFeed, channelRefs, channelsView, feedLimit, historyQuery, listChannelRows, parseDoc, restoreTarget, TASK_ID, taskHistory, taskInfo } from "./tools";
 import { CODE_RE, newCode, normCode } from "./authcode";
 import { newSecret, otpauthUri, totpMatch } from "./totp";
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "./uploads";
@@ -30,7 +30,7 @@ import { sendMail, type SmtpCfg } from "./smtp";
 import { loginCodeMail, mimeBody } from "./codemail";
 import { EmailMessage } from "cloudflare:email";
 
-import { handleSkills, initSkillsSchema, learningMode, pendingSkills, recordUses, skillsRev } from "./skills";
+import { type Mode, handleSkills, initSkillsSchema, learningMode, pendingSkills, recordUses, skillsRev } from "./skills";
 import { GUEST_TOKEN, guestApi, guestJoin, guestWho, guestsAdmin, initGuestSchema } from "./guests";
 import { ACCOUNT_SECRET, seal, secretProblem, unseal } from "./secrets";
 import { type OAuthState, PENDING_TTL_MS, authorizeUrl, callbackPage, discover, displayClaims, freshTokens, oauthVar, pkceChallenge, randomToken, register, revoke, tokenRequest } from "./mcp-oauth";
@@ -45,7 +45,7 @@ async function cfMail(binding: SendEmail, from: string, to: string, subject: str
 }
 import { sendPush, type PushSub, type Vapid } from "./push";
 import { type Apns, IPHONE, cardToken, letters, providerToken, readCardToken, sendApns } from "./apns";
-import { CORS, Mcp, forgetLines } from "./mcp";
+import { CORS, Mcp, forgetLines, initMcpSchema } from "./mcp";
 import { L, setLang } from "./i18n";
 import { checkAllowEdit, ipAllowed, normalizeAllowList, parseAllowList } from "./ipallow";
 import { notificationFor, type NotifyRules } from "../../app/notify";
@@ -76,6 +76,8 @@ const STALE_MS = 3 * 60_000;
  *  what the primary itself ("hub") answers to the owner's chat message or button. */
 const sheddable = (e: Partial<Ev>) => (e.kind === "system" && e.from !== "hub") || e.kind === "daemon" || (e.kind === "notice" && !/^T-/.test(String(e.ref ?? "")));
 const HOT = new Set(["status", "host_seen"]), HOT_PERSIST_MS = 5 * 60_000;
+/** Bump whenever DO tables, columns, indexes or one-shot schema backfills change. */
+const SCHEMA_VERSION = "2";
 const CODE_TTL = 10 * 60_000, CODE_TRIES = 5, RESEND_MS = 60_000, SENDS_PER_HOUR = 10, SEEN_EVERY = 3600_000;
 // Wrong code guesses are capped per UTC day across every code (authcode.ts: 31^8 codes), so guessing can't add up over
 // weeks. Past the cap nobody can verify until 00:00 UTC — a lockout, not a way in.
@@ -204,41 +206,51 @@ export class Hub extends DurableObject<Env> {
     this.sql = { exec: (q: string, ...b: SqlStorageValue[]) => { const c = raw.exec(q, ...b); cursors.push(c); return c; }, get databaseSize() { return raw.databaseSize; } } as unknown as SqlStorage;
     // a host keeps one hibernating socket open for "inbox has something"; its keepalive never wakes this object
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, json TEXT);
-      CREATE TABLE IF NOT EXISTS inbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, json TEXT);
-      CREATE INDEX IF NOT EXISTS inbox_run ON inbox (json_extract(json, '$.name')) WHERE json_extract(json, '$.type') = 'run_routine';
-      CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
-      CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
-      CREATE TABLE IF NOT EXISTS media (id TEXT, n INTEGER, type TEXT, data BLOB, PRIMARY KEY (id, n));
-      CREATE TABLE IF NOT EXISTS auth_codes (email TEXT PRIMARY KEY, hash TEXT, expires INTEGER, attempts INTEGER);
-      CREATE TABLE IF NOT EXISTS auth_sends (email TEXT, ts INTEGER, sent INTEGER);
-      CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, email TEXT, created INTEGER, last_seen INTEGER, ua TEXT);
-      CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, session TEXT, p256dh TEXT, auth TEXT, label TEXT, created INTEGER);
-      CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, sealed TEXT, updated TEXT);
-      CREATE TABLE IF NOT EXISTS mcp_oauth (name TEXT PRIMARY KEY, sealed TEXT, updated TEXT);
-      CREATE TABLE IF NOT EXISTS mcp_oauth_pending (state TEXT PRIMARY KEY, name TEXT, verifier TEXT, created INTEGER);
-      CREATE INDEX IF NOT EXISTS mcp_oauth_pending_name ON mcp_oauth_pending (name);
-      CREATE INDEX IF NOT EXISTS mcp_oauth_pending_created ON mcp_oauth_pending (created);`);
-    initFilesSchema(this.sql);
-    initGuestSchema(this.sql);
-    initSkillsSchema(this.sql);
-    initSearchSchema(this.sql);
-    // scope: "owner" (app / browser) or "mcp" (an OAuth access token for a Claude / ChatGPT connector: /mcp only)
-    try { this.sql.exec("ALTER TABLE sessions ADD COLUMN scope TEXT"); } catch { /* exists */ }
-    try { Object.assign(this.usage, JSON.parse(String(raw.exec("SELECT v FROM kv WHERE k = 'usage'").toArray()[0]?.v ?? "{}"))); } catch { /* fresh */ }
-    // events.ref, indexed: a task's conversation is read by ref, never by scanning every event's JSON (rows_read is billed per row)
-    try { this.sql.exec("ALTER TABLE events ADD COLUMN ref TEXT"); } catch { /* exists */ }
-    this.sql.exec("CREATE INDEX IF NOT EXISTS events_ref ON events (ref)");
-    // Channel feeds use indexed room/ref lookups; opening a room never scans unrelated history.
-    this.sql.exec("CREATE INDEX IF NOT EXISTS events_channel ON events (json_extract(json, '$.channel')) WHERE json_extract(json, '$.channel') IS NOT NULL");
-    // Indexed receipt lookup: one row per retry, no event scan or polling.
-    this.sql.exec("CREATE INDEX IF NOT EXISTS events_client_id ON events (json_extract(json, '$.client_id')) WHERE json_extract(json, '$.client_id') IS NOT NULL");
-    // Event ids are the host's idempotency key (a retried POST must not store the event twice); indexed so every
-    // upload checks one row, not the whole history.
-    this.sql.exec("CREATE INDEX IF NOT EXISTS events_id ON events (json_extract(json, '$.id')) WHERE json_extract(json, '$.id') IS NOT NULL");
-    if (this.sql.exec("SELECT v FROM kv WHERE k = 'events_ref_filled'").toArray().length === 0) {
-      this.sql.exec("UPDATE events SET ref = json_extract(json, '$.ref') WHERE ref IS NULL");
-      this.sql.exec("INSERT OR REPLACE INTO kv (k, v) VALUES ('events_ref_filled', '1')");
+    let schemaV = "";
+    try {
+      for (const r of raw.exec("SELECT k, v FROM kv WHERE k IN ('usage', 'schema_v')").toArray()) {
+        if (r.k === "usage") try { Object.assign(this.usage, JSON.parse(String(r.v ?? "{}"))); } catch {}
+        else if (r.k === "schema_v") schemaV = String(r.v ?? "");
+      }
+    } catch { /* fresh DB: kv does not exist yet */ }
+    if (schemaV !== SCHEMA_VERSION) {
+      this.sql.exec(`CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, json TEXT);
+        CREATE TABLE IF NOT EXISTS inbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, json TEXT);
+        CREATE INDEX IF NOT EXISTS inbox_run ON inbox (json_extract(json, '$.name')) WHERE json_extract(json, '$.type') = 'run_routine';
+        CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
+        CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
+        CREATE TABLE IF NOT EXISTS media (id TEXT, n INTEGER, type TEXT, data BLOB, PRIMARY KEY (id, n));
+        CREATE TABLE IF NOT EXISTS auth_codes (email TEXT PRIMARY KEY, hash TEXT, expires INTEGER, attempts INTEGER);
+        CREATE TABLE IF NOT EXISTS auth_sends (email TEXT, ts INTEGER, sent INTEGER);
+        CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, email TEXT, created INTEGER, last_seen INTEGER, ua TEXT);
+        CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, session TEXT, p256dh TEXT, auth TEXT, label TEXT, created INTEGER);
+        CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, sealed TEXT, updated TEXT);
+        CREATE TABLE IF NOT EXISTS mcp_oauth (name TEXT PRIMARY KEY, sealed TEXT, updated TEXT);
+        CREATE TABLE IF NOT EXISTS mcp_oauth_pending (state TEXT PRIMARY KEY, name TEXT, verifier TEXT, created INTEGER);
+        CREATE INDEX IF NOT EXISTS mcp_oauth_pending_name ON mcp_oauth_pending (name);
+        CREATE INDEX IF NOT EXISTS mcp_oauth_pending_created ON mcp_oauth_pending (created);`);
+      initFilesSchema(this.sql);
+      initGuestSchema(this.sql);
+      initSkillsSchema(this.sql);
+      initSearchSchema(this.sql);
+      initMcpSchema(this.sql);
+      // scope: "owner" (app / browser) or "mcp" (an OAuth access token for a Claude / ChatGPT connector: /mcp only)
+      try { this.sql.exec("ALTER TABLE sessions ADD COLUMN scope TEXT"); } catch { /* exists */ }
+      // events.ref, indexed: a task's conversation is read by ref, never by scanning every event's JSON (rows_read is billed per row)
+      try { this.sql.exec("ALTER TABLE events ADD COLUMN ref TEXT"); } catch { /* exists */ }
+      this.sql.exec("CREATE INDEX IF NOT EXISTS events_ref ON events (ref)");
+      // Channel feeds use indexed room/ref lookups; opening a room never scans unrelated history.
+      this.sql.exec("CREATE INDEX IF NOT EXISTS events_channel ON events (json_extract(json, '$.channel')) WHERE json_extract(json, '$.channel') IS NOT NULL");
+      // Indexed receipt lookup: one row per retry, no event scan or polling.
+      this.sql.exec("CREATE INDEX IF NOT EXISTS events_client_id ON events (json_extract(json, '$.client_id')) WHERE json_extract(json, '$.client_id') IS NOT NULL");
+      // Event ids are the host's idempotency key (a retried POST must not store the event twice); indexed so every
+      // upload checks one row, not the whole history.
+      this.sql.exec("CREATE INDEX IF NOT EXISTS events_id ON events (json_extract(json, '$.id')) WHERE json_extract(json, '$.id') IS NOT NULL");
+      if (this.sql.exec("SELECT v FROM kv WHERE k = 'events_ref_filled'").toArray().length === 0) {
+        this.sql.exec("UPDATE events SET ref = json_extract(json, '$.ref') WHERE ref IS NULL");
+        this.sql.exec("INSERT OR REPLACE INTO kv (k, v) VALUES ('events_ref_filled', '1')");
+      }
+      this.sql.exec("INSERT OR REPLACE INTO kv (k, v) VALUES ('schema_v', ?)", SCHEMA_VERSION);
     }
     this.mcp = new Mcp({
       sql: this.sql,
@@ -252,12 +264,16 @@ export class Hub extends DurableObject<Env> {
       checkCode: (email, code, totp, ctx) => this.checkCode(email, code, totp, ctx),
       newSession: (email, ua) => this.newSession(email, ua),
       dropSession: async (raw) => { this.sql.exec("DELETE FROM sessions WHERE id = ?", await sha256(raw)); },
-    });
+    }, true);
   }
 
+  skillsMeta?: { rev: number; mode: Mode; pending: number };
+  skillsSummary() {
+    return (this.skillsMeta ??= { rev: skillsRev(this.sql), mode: learningMode(this.sql), pending: pendingSkills(this.sql) });
+  }
   statusView() {
     return { ...(this.get("status") ?? {}), hub: { online: this.hostOnline(), seen: this.get("host_seen") },
-      skills: { rev: skillsRev(this.sql), mode: learningMode(this.sql), pending: pendingSkills(this.sql) } };
+      skills: { ...this.skillsSummary() } };
   }
 
   /** Sign-in check shared by /api/auth/verify and the OAuth sign-in page: the emailed code AND the authenticator's
@@ -294,7 +310,7 @@ export class Hub extends DurableObject<Env> {
     }
     this.set("totp", { ...tf, last: step }); // each code works once
     this.sql.exec("DELETE FROM auth_codes WHERE email = ?", email);
-    this.sql.exec("DELETE FROM kv WHERE k = 'cli_code'");
+    this.del("cli_code");
     if (ctx) this.alert(L("New login", "新登录"), [L(`Account: ${email}`, `账号：${email}`), L(`Method: ${ctx.via}`, `方式：${ctx.via}`), ...this.origin(ctx.req),
       "", L("If this was you, nothing to do.", "如果是你本人，无需处理。"),
       L("If this was not you: run noob revoke-sessions on your host to sign out everything at once (phones, browsers, MCP connectors), then check whether this mailbox is compromised.", "如果不是你：在你的主机上运行 noob revoke-sessions，立即踢掉所有登录（手机、浏览器、MCP 连接器），再检查这个邮箱是否被盗。")]);
@@ -340,7 +356,7 @@ export class Hub extends DurableObject<Env> {
   // ---- budget. Past the free plan's daily allowance every DO operation of that kind errors until 00:00 UTC, so the Hub
   // meters itself (requests, and the rows each query really read and wrote) and gets frugal well before the cap:
   // "lean" persists hot state rarely, "shed" refuses fleet chatter (heartbeats, journals, routine notices).
-  mem = new Map<string, string>();
+  mem = new Map<string, string | null>();
   /** Public IPs machines called from lately (memory only, never billed): an allow-list edit that would shut one out asks twice. */
   machineIps = new Map<string, number>();
   flushed = new Map<string, number>();
@@ -383,17 +399,29 @@ export class Hub extends DurableObject<Env> {
 
   get(k: string): any {
     const m = this.mem.get(k);
-    if (m !== undefined) return JSON.parse(m);
+    if (m !== undefined) return m === null ? null : JSON.parse(m);
     const r = this.sql.exec("SELECT v FROM kv WHERE k = ?", k).toArray()[0];
-    if (r) this.mem.set(k, r.v as string);
-    return r ? JSON.parse(r.v as string) : null;
+    const v = r ? (r.v as string) : null;
+    this.mem.set(k, v);
+    return v === null ? null : JSON.parse(v);
+  }
+  del(k: string) {
+    this.sql.exec("DELETE FROM kv WHERE k = ?", k);
+    this.mem.set(k, null);
   }
   /** Writes only when the value changed. Hot keys (status, host_seen) are kept in memory and persisted at most every
    *  HOT_PERSIST_MS (longer when the budget is tight): losing a few minutes of them on eviction is harmless, the daemon re-sends. */
   set(k: string, v: unknown) {
     const s = JSON.stringify(v);
     if (this.mem.get(k) === s) return;
-    if (!this.mem.has(k) && this.sql.exec("SELECT v FROM kv WHERE k = ?", k).toArray()[0]?.v === s) { this.mem.set(k, s); return; }
+    if (!this.mem.has(k)) {
+      const old = (this.sql.exec("SELECT v FROM kv WHERE k = ?", k).toArray()[0]?.v as string | undefined) ?? null;
+      if (k === "host_seen" && old !== null) {
+        const ts = Number(old);
+        if (Number.isFinite(ts) && ts <= Date.now()) this.flushed.set(k, ts);
+      }
+      if (old === s) { this.mem.set(k, s); return; }
+    }
     this.mem.set(k, s);
     if (HOT.has(k)) {
       const lvl = this.level(), every = lvl === "ok" ? HOT_PERSIST_MS : lvl === "lean" ? HOT_PERSIST_MS * 6 : Infinity;
@@ -415,7 +443,7 @@ export class Hub extends DurableObject<Env> {
     const { nets } = parseAllowList(live);
     const ip = req.headers.get("cf-connecting-ip") ?? "";
     let pending = this.get("allow_pending") as { value: string; at: number; error?: string } | null;
-    if (pending && pending.value === live) { this.sql.exec("DELETE FROM kv WHERE k = 'allow_pending'"); this.mem.delete("allow_pending"); pending = null; }
+    if (pending && pending.value === live) { this.del("allow_pending"); pending = null; }
     const entries = live ? live.split(",") : [];
     return {
       entries: entries.map((e) => ({ value: e, mine: ipAllowed(ip, parseAllowList(e).nets) })),
@@ -467,7 +495,8 @@ export class Hub extends DurableObject<Env> {
     const want = Number(s?.current?.media_days ?? s?.effective?.media_days);
     const days = [7, 14, 30, 90].includes(want) ? want : 7;
     const cutoff = now - days * 86_400_000;
-    this.sql.exec("DELETE FROM media WHERE instr(id, '-') = 14 AND CAST(substr(id, 1, 13) AS INTEGER) < ?", cutoff);
+    const bound = `${String(Math.max(0, Math.floor(cutoff))).padStart(13, "0")}-`;
+    this.sql.exec("DELETE FROM media WHERE id >= '0000000000000-' AND id < ? AND instr(id, '-') = 14 AND CAST(substr(id, 1, 13) AS INTEGER) < ?", bound, cutoff);
     const old = this.sql.exec("SELECT seq FROM media_docs WHERE ts < ? LIMIT 200", new Date(cutoff).toISOString()).toArray();
     if (old.length) this.ctx.storage.transactionSync(() => {
       for (const r of old) {
@@ -642,8 +671,10 @@ export class Hub extends DurableObject<Env> {
   }
   /** Owner clients that asked for status frames (?v=2) get the dashboard pushed instead of polling for it. */
   pushStatus() {
+    const sockets = this.ctx.getWebSockets("v2");
+    if (!sockets.length) return;
     const s = JSON.stringify({ $status: this.statusView() });
-    for (const ws of this.ctx.getWebSockets("v2")) try { ws.send(s); } catch {}
+    for (const ws of sockets) try { ws.send(s); } catch {}
   }
 
   // ---- auth
@@ -893,7 +924,7 @@ export class Hub extends DurableObject<Env> {
     if (ga) return ga;
     const actor = who === "machine" ? (req.headers.get("x-noop-host") ?? "machine") : "owner";
     const sk = await handleSkills(this.sql, req, url, { owner: who !== "machine", actor });
-    if (sk) { if (m === "POST" && p !== "/api/skills/fetch" && sk.ok) this.pushStatus(); return sk; }
+    if (sk) { if (m === "POST" && p !== "/api/skills/fetch" && sk.ok) { this.skillsMeta = undefined; this.pushStatus(); } return sk; }
     if (p === "/api/files/write" && m === "POST") return who === "machine" ? json({ error: "forbidden" }, 403) : writeOwnerFile(this.sql, req, PLANS[this.plan()].historyBytes);
     if ((p === "/api/files/list" || p === "/api/files/read" || p === "/api/files/search") && m === "GET") { // owner (and machine) read of READABLE prefixes
       const r = handleReadFiles(this.sql, url, () => this.mcp.store().lines("tasks/"));
@@ -907,18 +938,24 @@ export class Hub extends DurableObject<Env> {
     if (p.startsWith("/api/files/")) {
       const ownerOnly = p === "/api/files/history" || p === "/api/files/revert";
       if (ownerOnly ? who === "machine" : who !== "machine") return json({ error: "forbidden" }, 403);
-      const rev0 = Number(this.sql.exec("SELECT COALESCE(MAX(rev), 0) AS n FROM files").one().n);
-      const r = await handleFiles(this.sql, req, url, actor, PLANS[this.plan()].historyBytes);
-      if (r && m === "POST") { // tasks / decisions changed → MCP resources/updated
-        const paths = this.sql.exec("SELECT path FROM files WHERE rev > ?", rev0).toArray().map((x) => String(x.path));
+      let committed: CommittedFile[] = [];
+      const r = await handleFiles(this.sql, req, url, actor, PLANS[this.plan()].historyBytes, (files) => { committed = files; });
+      if (r && m === "POST" && committed.length) { // tasks / decisions changed → MCP resources/updated
         const uris = new Set<string>();
-        for (const f of paths) {
-          const t = f.match(/^tasks\/[^/]+\/(T-[^/]+)\.md$/)?.[1];
+        const byPath = new Map<string, Uint8Array | null>();
+        for (const f of committed) {
+          byPath.set(f.path, f.content);
+          const t = f.path.match(/^tasks\/[^/]+\/(T-[^/]+)\.md$/)?.[1];
           if (t) { uris.add(`noob://tasks/${t}`); uris.add("noob://status"); }
-          if (f.startsWith("decisions/")) uris.add("noob://decisions");
+          if (f.path.startsWith("decisions/")) uris.add("noob://decisions");
         }
         if (uris.size) this.mcp.onChanged([...uris]);
-        for (const b of recordUses(this.sql, paths)) {
+        const dec = new TextDecoder();
+        for (const b of recordUses(this.sql, committed.map((f) => f.path), (path) => {
+          const c = byPath.get(path);
+          return c ? dec.decode(c) : undefined;
+        })) {
+          this.skillsMeta = undefined;
           this.append({ from: "hub", kind: "notice", text: L(`Skill ${b.id} went back to v${b.version}: the learned version did worse.`, `能力 ${b.id} 已退回 v${b.version}：学习得到的新版本表现更差。`) });
           this.pushStatus();
         }
@@ -948,7 +985,7 @@ export class Hub extends DurableObject<Env> {
         if (step === null) return json({ error: L("The 2FA code is wrong: check your phone's clock and enter the latest number in the authenticator app", "两步验证码不对：确认手机时间准确，输入验证器 App 上的最新数字") }, 400);
         const was = !!this.totp();
         this.set("totp", { secret: pend.secret, last: step, bound: Date.now() });
-        this.sql.exec("DELETE FROM kv WHERE k = 'totp_pending'"); this.mem.delete("totp_pending");
+        this.del("totp_pending");
         this.alert(L(was ? "2FA re-bound" : "2FA turned on", was ? "两步验证已换绑" : "两步验证已开启"), [L(`By: ${host}`, `操作方：${host}`), alertTime(),
           "", L(was ? "The old authenticator no longer works. If this was not you, someone has your machine key: check your host now." : "From now on, logging in needs the email code and the 2FA code from your authenticator app.", was ? "旧的验证器从现在起失效。如果不是你本人操作：有人拿到了你的机器密钥，立即检查你的主机。" : "从现在起，登录需要邮箱验证码 + 验证器 App 上的两步验证码。")]);
         return json({ ok: true, replaced: was });
@@ -1016,9 +1053,10 @@ export class Hub extends DurableObject<Env> {
             if (tok) { this.sql.exec("DELETE FROM media_docs_fts WHERE rowid = ?", r.seq); this.sql.exec("INSERT INTO media_docs_fts (rowid, body) VALUES (?, ?)", r.seq, tok); }
           }
         }
-        if (t === "events" || t === "kv") { // kv brings the other Worker's cursor along
-          this.sql.exec("DELETE FROM kv WHERE k = 'events_fts_cursor'"); this.mem.delete("events_fts_cursor"); }
+        if (t === "kv") { this.mem.clear(); this.sql.exec("DELETE FROM kv WHERE k = 'schema_v'"); }
+        if (t === "events" || t === "kv") this.del("events_fts_cursor"); // kv brings the other Worker's cursor along
         if (t === "files") forgetLines(this.sql);
+        if (t === "skills" || t === "skill_versions" || t === "skills_meta") this.skillsMeta = undefined;
       });
       return json({ ok: true, n: rows.length });
     }
@@ -1089,7 +1127,7 @@ export class Hub extends DurableObject<Env> {
           : L("Too many entries (200 at most)", "条目太多（最多 200 项）");
         return json({ error: msg, code: r.code, ips: r.ips }, r.code === "machines" ? 409 : 400);
       }
-      if (r.value === normalizeAllowList(this.env.HUB_ALLOW_IPS)) { this.sql.exec("DELETE FROM kv WHERE k = 'allow_pending'"); this.mem.delete("allow_pending"); return json(this.allowView(req)); }
+      if (r.value === normalizeAllowList(this.env.HUB_ALLOW_IPS)) { this.del("allow_pending"); return json(this.allowView(req)); }
       this.set("allow_pending", { value: r.value, at: Date.now() });
       this.toInbox({ type: "allow_ips", value: r.value });
       const n = r.value ? r.value.split(",").length : 0;
@@ -1213,12 +1251,15 @@ export class Hub extends DurableObject<Env> {
         status: n.archived ? "archived" : "active", created: now, repos: n.repos ?? [], notes: n.notes ?? "", ...(n.due ? { due: n.due } : {}), last_activity: now, stale: false, count: 0, refs: [], items: [] }))] });
     }
     if (p === "/api/channels/feed" && m === "GET") { // the channel's digest, however far back the app's feed doesn't reach
-      const slug = url.searchParams.get("slug"), c: { slug: string; refs?: string[] } | undefined = channelsView(this.mcp.store()).channels.find((c) => c.slug === slug) ?? this.newChannels().find((c) => c.slug === slug);
+      const slug = url.searchParams.get("slug") ?? "";
+      const c: { slug: string; refs?: string[] } | undefined = channelRefs(this.mcp.store(), slug) ?? this.newChannels().find((x) => x.slug === slug);
       if (!c) return json({ error: "not found" }, 404);
       // two reads: what was said here is kept for good, so it is walked by its index only as far as asked (one more tells `more`)
       const n = feedLimit(url.searchParams.get("limit"));
       const said = this.sql.exec("SELECT seq, json FROM events WHERE json_extract(json, '$.channel') = ? AND json_extract(json, '$.thread') IS NULL ORDER BY seq DESC LIMIT ?", c.slug, n + 1).toArray();
-      const about = this.sql.exec("SELECT seq, json FROM events WHERE ref IN (SELECT value FROM json_each(?)) AND json_extract(json, '$.channel') IS NULL ORDER BY seq DESC LIMIT 5000", JSON.stringify(c.refs ?? [])).toArray();
+      const about = c.refs?.length
+        ? this.sql.exec("SELECT seq, json FROM events WHERE ref IN (SELECT value FROM json_each(?)) AND COALESCE(json_extract(json, '$.channel'), '') = '' AND NOT COALESCE(json_extract(json, '$.thread'), 0) AND COALESCE(json_extract(json, '$.from'), '') NOT GLOB 'hub*' ORDER BY seq DESC LIMIT ?", JSON.stringify(c.refs), n + 1).toArray()
+        : [];
       return json(channelFeed([...said, ...about].sort((a, b) => Number(a.seq) - Number(b.seq)).map((r) => JSON.parse(r.json as string)), c, n));
     }
     if (p === "/api/channels" && m === "POST") { // owner: open a project (no slug), edit or archive one; the primary writes the file
