@@ -86,7 +86,7 @@ test("a reply the owner chose on a card goes out only after the answer, from tha
 });
 
 test("the batch task tells the agent to post only through noob slack reply", () => {
-  const b = batchBody([{ ...ev({ channel_type: "im", text: "when is the release?" }), channel: "D9", thread: "1.1" }], {});
+  const b = batchBody([{ ...ev({ channel_type: "im", text: "when is the release?" }), channel: "D9", thread: "1.1" }]);
   expect(b).toContain("noob slack reply");
   expect(b).toContain("D9 thread=1.1");
   expect(b).toContain("noob slack thread --channel <channel>");

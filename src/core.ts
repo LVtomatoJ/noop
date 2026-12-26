@@ -105,8 +105,6 @@ export function locked<T>(fn: () => Promise<T> | T): Promise<T> {
   return run;
 }
 
-export const hasRemote = async () => (await sync.syncMode()) === "remote";
-
 export const pull = (opts?: Parameters<typeof sync.pull>[0]) => locked(() => _pull(opts));
 /** Apply remote changes to DATA (remote wins on paths edited on both sides, except mergeable appends). */
 export const _pull = (opts?: Parameters<typeof sync.pull>[0]): Promise<boolean> => { beforeSync(); return sync.pull(opts); };

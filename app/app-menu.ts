@@ -49,7 +49,7 @@ export function appMenu(chat: MenuChat | null, app: MenuApp): MenuItem[] {
   const off = !chat;
   const noDecision = !chat || chat.pending === 0;
   const sep = { type: "separator" } as const;
-  const items: (MenuItem | false)[] = [
+  return [
     {
       label: "Noob",
       submenu: [
@@ -143,7 +143,6 @@ export function appMenu(chat: MenuChat | null, app: MenuApp): MenuItem[] {
       ],
     },
   ];
-  return items.filter((i): i is MenuItem => !!i);
 }
 
 /** Sets the application menu on desktops, following `chat`, the app's state and the language. */

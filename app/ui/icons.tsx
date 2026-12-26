@@ -1,6 +1,6 @@
 import type { TextStyle } from "nsh";
 import { Icon as SetIcon } from "nsh-icon";
-import { ArrowDown, ChevronUp, EyeOff, History, Images, Layers, Maximize2, Menu, Minimize2, Minus, Reply, Replace, RotateCcw, ScrollText, SunMoon, TableOfContents, ZoomIn, ZoomOut } from "nsh-icon-lucide";
+import { ArrowDown, ChevronUp, EyeOff, History, Images, Layers, Maximize2, Menu, Minimize2, Minus, Reply, Replace, RotateCcw, SunMoon, TableOfContents, ZoomIn, ZoomOut } from "nsh-icon-lucide";
 
 /** The GitHub mark, filled with the text color (Lucide ships no brand icons). */
 const GITHUB = `data:image/svg+xml,${encodeURIComponent(
@@ -81,7 +81,7 @@ const DRAWN = Object.fromEntries(Object.entries(PATHS).map(([k, d]) => [k, drawn
 const ICONS = {
   ...DRAWN,
   "noob": NOOB, "github": GITHUB,
-  "eye-off": EyeOff, "photos": Images, "scroll": ScrollText, "chevron-up": ChevronUp, "minus": Minus, "arrow-down": ArrowDown, "reply": Reply, "contents": TableOfContents, "sun-moon": SunMoon,
+  "eye-off": EyeOff, "photos": Images, "chevron-up": ChevronUp, "minus": Minus, "arrow-down": ArrowDown, "reply": Reply, "contents": TableOfContents, "sun-moon": SunMoon,
   "replace": Replace, "layers": Layers, "menu": Menu, "zoom-in": ZoomIn, "zoom-out": ZoomOut, "maximize": Maximize2, "minimize": Minimize2, "history": History, "restore": RotateCcw,
 } satisfies Record<string, string>;
 

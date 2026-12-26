@@ -220,8 +220,7 @@ export const taskOrigin = (m: Record<string, string>, state: string, summary = "
 
 /** A task as the app shows it: also one that waits for the owner's approval. Cancelled tasks live in rejected/, next to routine copies nobody approved. */
 const HISTORY_STATES = [...TASK_STATES, "proposed", "rejected"] as const;
-const historyRow = (f: FileRow, folder: string) => {
-  const { meta: m } = parseDoc(f.text);
+const historyRow = (f: FileRow, folder: string, m: Record<string, string>) => {
   const state = folder === "waiting" && m.after_run ? "inbox" : folder === "waiting" && m.wake_at ? "parked" : folder === "inbox" && m.parked && m.requires ? "nohost" : folder === "rejected" ? "cancelled" : folder;
   const summary = lastRunSummary(f.text);
   return { id: m.id || f.path.split("/").pop()!.replace(/\.md$/, ""), title: m.title ?? "", agent: m.agent, host: m.claimed_by, state, needs: state === "nohost" ? m.requires : undefined,
@@ -253,7 +252,7 @@ export function taskLine(f: FileRow): TaskLine | null {
   const folder = folderOf(f.path), { meta, body } = parseDoc(f.text);
   if (!(HISTORY_STATES as readonly string[]).includes(folder) || (folder === "rejected" && !meta.cancelled)) return null; // rejected: a routine copy nobody approved is no work
   const reports = [...new Set([...body.matchAll(/\breports\/[\w./-]+\.md\b/g)].map((m) => m[0]))].filter((p) => !p.split("/").includes(".."));
-  return { ...historyRow(f, folder), path: f.path, ...(meta.priority ? { priority: meta.priority } : {}), ...(meta.repo ? { repo: meta.repo } : {}), ...(reports.length ? { reports } : {}), ...(meta.files_used ? { files_used: meta.files_used } : {}) };
+  return { ...historyRow(f, folder, meta), path: f.path, ...(meta.priority ? { priority: meta.priority } : {}), ...(meta.repo ? { repo: meta.repo } : {}), ...(reports.length ? { reports } : {}), ...(meta.files_used ? { files_used: meta.files_used } : {}) };
 }
 export function cardLine(f: FileRow): CardLine | null {
   const { meta } = parseDoc(f.text);
@@ -267,7 +266,6 @@ function historyLines(st: ToolStore): TaskLine[] {
   return [...by.values()];
 }
 
-/** Every task the fleet has, newest first, a page at a time. */
 /** The history's status filter: each choice and the task states it covers. */
 export const HISTORY_FILTERS: Record<string, string[]> = {
   active: ["active"], waiting: ["inbox", "waiting", "nohost", "parked", "proposed"], blocked: ["blocked"], done: ["done"], failed: ["failed", "cancelled"],
@@ -333,7 +331,7 @@ export function taskInfo(st: ToolStore, id: string) {
     const { meta, body } = parseDoc(f.text);
     const details = s === "active" ? {} : { plan: taskPlan(meta), findings: taskFindings(meta) };
     const log = meta.has_log ? readRunLog(st.read(runLogPath(id))?.text) : {};
-    return { ...historyRow(f, s), ...parseTaskBody(meta.title, body), decisions, ...details, ...log };
+    return { ...historyRow(f, s, meta), ...parseTaskBody(meta.title, body), decisions, ...details, ...log };
   }
   return null;
 }

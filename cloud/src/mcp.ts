@@ -23,7 +23,6 @@
 import { L } from "./i18n";
 import { handleSkills } from "./skills";
 import { type CardLine, type Ev, type FileRow, type TaskLine, type ToolStore, type WriteOp, DECISION_ID, LINES_VERSION, cardLine, taskLine, TASK_ID, feedView, getTask, isWrite, listDecisions, listTasks, runTool, statusView, toolsFor } from "./tools";
-export { parseDoc, listTasks, getTask, listDecisions } from "./tools";
 
 export interface McpSql { exec(query: string, ...bindings: any[]): { toArray(): any[] } }
 
@@ -41,8 +40,7 @@ export interface McpHost {
   hostOnline?(): boolean;
   /** Email-code sign-in, reused from /api/auth/*. */
   startCode(email: string): Promise<{ status: number; body: any }>;
-  /** Checks the code; on success returns the email (no browser session is created). */
-  /** Email code + the authenticator's TOTP (mandatory second factor). */
+  /** Verify the email code and authenticator TOTP, returning the email without creating a browser session. */
   checkCode(email: string, code: string, totp: string, ctx?: { req: Request; via: string }): Promise<{ email?: string; error?: string }>;
   /** Creates an owner session for this email; returns the raw bearer token. */
   newSession(email: string, ua: string): Promise<string>;

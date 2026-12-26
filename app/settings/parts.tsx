@@ -4,10 +4,7 @@ import { isDemo } from "../demo";
 import { L } from "../i18n";
 import { Field, MONO } from "../parts";
 import { type Settings } from "./store";
-import { colors, SettingsGroup, Switch, IconButton, Button, SettingsChoices, T } from "../ui";
-
-/** A settings section: a title above one card, a note under it. */
-export const Group = SettingsGroup;
+import { colors, Switch, IconButton, Button, T } from "../ui";
 
 /**
  * The server address, the sign-in email, account emails and IP addresses show as `****` while private info is hidden, so a
@@ -68,9 +65,6 @@ export function CredentialRow(props: { title: string; masked: boolean; value: st
     </If>
   );
 }
-
-/** Pick one of a few: a radio set of rows, the chosen one checked. */
-export const Choices = SettingsChoices;
 
 /** In place of what the settings say, until they are read. A failure is on top of the page (`settings-note`). */
 export const NotRead = (props: { settings: Settings }) => <If when={!props.settings.error()}><T c={colors.muted}>{L("Loading…", "读取中…")}</T></If>;

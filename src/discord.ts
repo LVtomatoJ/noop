@@ -128,14 +128,12 @@ export function classify(m: any, cfg: Cfg, s: DiscordState): DiscordEvent | null
 
 /** The message text with `<@id>` / `<@&role>` mentions rendered as `@name`, as people see it in Discord. */
 export function readableText(m: any, s: DiscordState): string {
-  const users = new Map<string, string>();
-  for (const u of Array.isArray(m.mentions) ? m.mentions : []) if (u?.id) users.set(u.id, u.member?.nick || u.global_name || u.username || u.id);
   return String(m.content ?? "")
     .replace(/<@&(\d+)>/g, (x, id) => (s.roles?.[id] ? `@${s.roles[id]}` : x))
     .replace(/<@!?(\d+)>/g, (x, id) => {
       const u = (Array.isArray(m.mentions) ? m.mentions : []).find((v: any) => v?.id === id);
       // every name the user goes by, so "@huacnlee" matches whether Discord shows the nickname or the user name
-      return u ? [u.member?.nick, u.global_name, u.username].filter(Boolean).map((n: string) => `@${n}`).join(" ") : users.get(id) ? `@${users.get(id)}` : x;
+      return u ? [u.member?.nick, u.global_name, u.username].filter(Boolean).map((n: string) => `@${n}`).join(" ") : x;
     });
 }
 
@@ -267,7 +265,7 @@ export function replyContent(text: string, sig: string): string {
 }
 
 // ------------------------------------------------------------------ talking to Discord
-export const botToken = (cfg: Cfg, keys: Record<string, string> = cachedSecrets()) => process.env.NOOB_DISCORD_BOT_TOKEN || keys[TOKEN_KEY] || "";
+const botToken = () => process.env.NOOB_DISCORD_BOT_TOKEN || cachedSecrets()[TOKEN_KEY] || "";
 
 export async function discordApi(token: string, method: string, path: string, body?: unknown, fetcher: typeof fetch = fetch): Promise<any> {
   const r = await fetcher(`${API}${path}`, {
@@ -282,7 +280,7 @@ export async function discordApi(token: string, method: string, path: string, bo
 /** `noob discord thread <channel>`: the latest messages of a channel or thread, oldest first (read-only). */
 export async function threadCmd(cfg: Cfg, channel: string, fetcher: typeof fetch = fetch): Promise<string> {
   await sharedSecrets(cfg);
-  const t = botToken(cfg);
+  const t = botToken();
   if (!t) throw new Error("Discord is not connected: add the bot token in Settings → Discord");
   if (!watched(cfg).has(channel) && !watched(cfg).has(readState().threads?.[channel] ?? "")) throw new Error(`channel ${channel} is not watched`);
   const msgs = (await discordApi(t, "GET", `/channels/${channel}/messages?limit=50`, undefined, fetcher)) as any[];
@@ -296,7 +294,7 @@ export async function replyCmd(cfg: Cfg, r: ReplyReq, host: string, fetcher: typ
   const today = new Date().toISOString().slice(0, 10);
   const why = checkReply(r, s, cfg, today);
   if (why) { journal(host, `🚫 Discord reply refused in ${r.channel}/${r.message}: ${why}`); throw new Error(`refused: ${why}`); }
-  const t = botToken(cfg);
+  const t = botToken();
   if (!t) throw new Error("Discord is not connected: add the bot token in Settings → Discord");
   // reserve the message and the day's slot before posting, so two runs (or a retry) never both pass the gate
   const res = readState();
@@ -427,7 +425,7 @@ export function superviseDiscord(host: string, hub: (fn: () => string | null) =>
     const cfg = loadConfig();
     const on = discordOn(cfg);
     if (on && live.state !== "connected") await sharedSecrets(cfg).catch(() => {});
-    const token = on ? botToken(cfg) : "";
+    const token = on ? botToken() : "";
     if (running && running.sig !== token) { running.stop(); running = undefined; live = { state: "off" }; guilds.clear(); }
     if (!on) { live = { state: "off" }; return; }
     if (!token) { live = { state: "setup" }; return; }
@@ -439,6 +437,3 @@ export function superviseDiscord(host: string, hub: (fn: () => string | null) =>
   const fast = setInterval(() => void handOver(), 10_000);
   return () => { clearInterval(timer); clearInterval(fast); clearTimeout(soon); running?.stop(); };
 }
-
-export const _setLive = (v: typeof live) => { live = v; };
-export const _connectLoop = connectLoop;

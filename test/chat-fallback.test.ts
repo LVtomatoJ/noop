@@ -1,6 +1,5 @@
 // Chat without the model: where an owner message goes when the chat assistant cannot answer (CLI logged out, quota, timeout).
 import { expect, test } from "bun:test";
-import * as brain from "../src/brain";
 import { localStore, routeWithoutModel } from "../src/brain";
 import type { WriteOp } from "../cloud/src/tools";
 
@@ -24,7 +23,7 @@ test("no model, no reply target: the message becomes a new task, however recentl
   expect(did.map((o) => o.tool)).toEqual(["create_task"]); // never amend_task: a finished card is not reopened by recency
   const op = did[0] as Extract<WriteOp, { tool: "create_task" }>;
   expect(op.title).toBe("A5还没做完吗");
-  expect(op.details).toContain("model timeout"); // the lead sees why nothing triaged the message
+  expect(op.details).toContain("model timeout"); // the agent sees why nothing triaged the message
   expect(r).toMatchObject({ ok: true, id: "T-0900", amended: false });
   expect(r.note).toContain("T-0900"); // the owner is told where it went
 });
@@ -59,8 +58,4 @@ test("the failure reason is one short line", async () => {
   const r = await routeWithoutModel(st, { text: "hi", why: new Error(["API Error: 429", "stack line", "y".repeat(500)].join(nl)) });
   expect(r.why).toBe("Error: API Error: 429");
   expect(r.why).not.toContain(nl);
-});
-
-test("a message is no longer attached to 'the task the team last spoke about'", () => {
-  expect("followUpTarget" in brain).toBe(false);
 });

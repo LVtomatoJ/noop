@@ -36,7 +36,6 @@ const HISTORY_DAYS = 90, HISTORY_ROWS = 20_000, HISTORY_PER_PATH = 30;
 /** reports/ history rows dropped per daily prune past the plan's historyBytes, largest first. Each costs two billed rows
  *  written (row and index): a backlog of 100k at once would use up the free plan's day and stop every write. */
 export const REPORTS_PER_PRUNE = 2000;
-export { latestOnly };
 /** Versions of a path no prune takes: undoing a change to what steers the fleet needs more than the latest. */
 const KEEP_SQL = `CASE WHEN path LIKE 'policies/%' OR path LIKE 'memory/%' OR path LIKE 'knowledge/%' OR path IN ('config.toml', 'settings.json') THEN 10 ELSE 1 END`;
 /** Paths rewritten every tick that keep no history at all. Memory logs (memory/lessons.md, memory/experience/*) still
@@ -46,7 +45,7 @@ const NO_HISTORY_SQL = `(path LIKE 'journal/%' OR path LIKE 'logs/%' OR path LIK
 const MAX_USED_TASKS = 20;
 export type UsedLine = { id: string; updated?: string; files_used?: string };
 
-import { TARGET, latestOnly } from "./budget";
+import { TARGET } from "./budget";
 import { docTitle } from "../../app/files";
 
 const json = (d: unknown, status = 200) => Response.json(d, { status });

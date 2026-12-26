@@ -14,7 +14,6 @@
 //   GET  /api/files/list?prefix=  · GET /api/files/read?path=  · GET /api/files/history?path=  · POST /api/files/revert
 //   GET  /api/search?q=           → { messages, reports }
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { ProposalItem } from "../app/hub";
 import type { ServerWebSocket } from "bun";
@@ -138,9 +137,8 @@ export function recentChat(text = "", opts: { limit?: number; hours?: number; ch
     && (opts.channel || /^owner/.test(t.source ?? "")) && !all.some((e) => e.ref === t.id && e.from !== "owner" && Date.parse(e.ts) >= Date.parse(t.finished!)));
   evs = [...evs.slice(-(opts.limit ?? 12)), ...far.slice(0, 5).map((t): Event => ({ id: t.id, ts: new Date(t.finished!).toISOString(), from: `Noob@${t.host}`, kind: "system", ref: t.id, text: `${t.title}\n${t.summary}` }))].sort((x, y) => x.ts.localeCompare(y.ts));
   return evs.map((e) => {
-    const who = e.from === "owner" ? "owner" : e.from;
     const t = e.text.length > 700 ? `${e.text.slice(0, 700)}…` : e.text;
-    return `[${hm(e.ts)}] ${who}${e.ref ? ` (${e.ref})` : ""}: ${t.replace(/\n+/g, " ⏎ ")}`;
+    return `[${hm(e.ts)}] ${e.from}${e.ref ? ` (${e.ref})` : ""}: ${t.replace(/\n+/g, " ⏎ ")}`;
   });
 }
 
@@ -258,7 +256,6 @@ type TaskView = ReturnType<typeof taskView>;
 
 const taskStore = () => localStore({ acts: {}, status: () => ({}), feed: () => [] });
 
-/** Per host: what it runs now, what it finished lately, and (for this machine) its AI accounts. */
 /** The fleet's primary: the one [fleet] primary names, else this machine (only the primary serves the API). */
 const primaryHost = (cfg: Cfg | null) => String(cfg?.fleet?.primary ?? "") || (cfg ? hostName(cfg) : "");
 
@@ -270,6 +267,7 @@ function activeProgress(t: { id: string; host?: string; started?: string }, host
   return { activity, findings };
 }
 
+/** Each machine’s current work, recent tasks and AI accounts. */
 function hostViews(active: (TaskView & ReturnType<typeof activeProgress>)[], finished: TaskView[]) {
   let cfg: Cfg | null = null;
   try { cfg = loadConfig(); } catch {}
@@ -465,7 +463,6 @@ export async function saveSettings(patch: Record<string, unknown>) {
 
 const ID = /^\s*([DLP]-[A-Z]?\d{4,})\b[\s:：,，\-]*([\s\S]*)$/;
 
-/** Owner said something (local chat or via the cloud inbox): answer an open D-/P-/L- item, or hand it to lead. */
 let lastAnswer: { id: string; at: number } | null = null;
 let cancelHook: ((tid: string, done?: boolean) => Promise<string>) | null = null;
 export const setCancelTask = (fn: (tid: string, done?: boolean) => Promise<string>) => { cancelHook = fn; };
@@ -1067,5 +1064,3 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
   console.log(`hub server on http://${server.hostname}:${server.port}  (phone: tailscale serve --bg ${server.port})`);
   return server;
 }
-
-export const hostLabel = (cfg: Cfg) => hostName(cfg);

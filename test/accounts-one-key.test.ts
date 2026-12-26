@@ -1,14 +1,12 @@
 // One Claude API account holds one API key and one host (owner, T-13927, 2026-12-07); another key is another account.
 // Noob 1.2.11 (#587) could store extra keys as numbered siblings, and an account may be left with only those.
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { accountEnv, accounts, sharedKeyId, sharedValue } from "../src/accounts";
 import { HOME_DIR, P } from "../src/core";
 import { _resetSecretCache, sharedSecrets } from "../src/secrets";
 
-mkdtempSync(join(tmpdir(), "one-key-"));
 mkdirSync(P("journal"), { recursive: true });
 const cfg = { server: { token: "t" }, cloud: { url: "http://hub.test" }, accounts: [], clis: { preference: ["claude"] } } as any;
 const share = async (values: Record<string, string>) => {

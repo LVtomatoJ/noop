@@ -362,8 +362,6 @@ export function Message(props: {
   hub: Hub;
   event: HubEvent;
   answered: () => Set<string>;
-  /** The pending ask the keyboard acts on. */
-  target: () => string | null;
   onAnswer: (ref: string, choice: string) => void;
   onReply: (ref: string, note?: string) => void;
   /** Puts a line the agent suggested into the message box, about this task. Nothing is sent. */

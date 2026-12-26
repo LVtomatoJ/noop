@@ -116,7 +116,7 @@ printf '\`\`\`json\\n{"verdict":"hold","answer":"A","reason":"fallback claude ra
       import assert from "node:assert/strict";
       import { mkdirSync, readFileSync } from "node:fs";
       import { ask } from "./src/runner";
-      import { P, ROOT } from "./src/core";
+      import { P } from "./src/core";
       mkdirSync(P("journal"), { recursive: true });
       const cfg = { judge: { cli: "codex", model: "gpt-custom-judge" } };
       const res = await ask("judge this", cfg, P("logs", "runs", "judge.log"));

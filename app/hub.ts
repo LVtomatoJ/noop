@@ -558,7 +558,6 @@ export function settingsShown(v: SettingsView): SettingsView {
   } };
 }
 
-/** The PUT bodies the settings screen sends (whitelisted keys of the hub). */
 /** How long images are kept, in days: the choices and the one in force (7 by default). */
 export const MEDIA_DAYS = [7, 14, 30, 90];
 export const mediaDaysOf = (v: SettingsView | null | undefined): number => {
@@ -617,6 +616,7 @@ export const discordSignature = () => "🤖 Noob · Opus 5.6 acting for the main
 export const areaClis = (v: SettingsView | null, area: string): string[] | null => (v?.current as { clis?: { areas?: Record<string, string[] | null> } } | undefined)?.clis?.areas?.[area] ?? null;
 export const areaAutonomy = (v: SettingsView | null, area: string): Autonomy | null => (v?.current as { autonomy?: { areas?: Record<string, Autonomy | null> } } | undefined)?.autonomy?.areas?.[area] ?? null;
 
+/** The settings changes the app sends with PUT /api/settings. */
 export const patches = {
   discord: (rules: Partial<DiscordRules>) => ({ discord: rules }),
   slack: (rules: Partial<SlackRules>) => ({ slack: rules }),

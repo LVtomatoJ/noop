@@ -128,14 +128,14 @@ export async function migrate(argv: string[]): Promise<number> {
   if (apply) await pull();
   const scratch = mkdtempSync(join(tmpdir(), "noob-migrate-"));
   try {
-    return await locked(async () => {
+    const skills = await locked(() => {
       for (const h of holdUnapproved(host)) console.log(`! ${h.file}: a change nobody approved was undone first; it is kept in ${h.kept}`);
       const p = plan(loadConfig(), scratch, bundle);
       console.log(p.diff || "Settings and policies need no change.");
       if (p.changed.length) console.log(`\n${p.changed.length} files: ${p.changed.join(", ")}`);
       for (const n of p.notes) console.log(`! ${n}`);
       for (const s of p.skills) console.log(`skill ${s.scope ? `${s.scope}/` : ""}${s.dir.split(/[\\/]/).pop()}`);
-      if (!apply) { console.log("\nNothing was changed. Run it again with --apply on the primary to make these changes."); return 0; }
+      if (!apply) { console.log("\nNothing was changed. Run it again with --apply on the primary to make these changes."); return; }
       if (p.changed.length) {
         const kept = join(HOME_DIR, "migrated", now().replace(/[:]/g, "-"));
         for (const f of p.changed) {
@@ -147,19 +147,17 @@ export async function migrate(argv: string[]): Promise<number> {
         journal(host, `🔁 migrated to skills: ${p.changed.length} files (the former ones are in ${kept})`);
         console.log(`\nDone. The former files are in ${kept}`);
       }
-      return 0;
-    }).then(async (code) => {
-      if (!apply || code) return code;
-      await commitPush(`[${host}] migrate to skills`);
-      const p = plan(loadConfig(), join(scratch, "again"), bundle);
-      let failed = 0;
-      const first = await offerShipped(); // before the fleet's own: a store that holds anything takes no first fill
-      if (first) console.log(first);
-      for (const s of p.skills) {
-        const said = await proposeFolder(s.dir, { scope: s.scope, note: "Brought over from the fleet's former roles, policies and notes.", evidence: ["noob migrate"] }).catch((e) => { failed++; return String(e.message ?? e); });
-        console.log(said);
-      }
-      return failed ? 1 : 0;
+      return p.skills;
     });
+    if (!skills) return 0;
+    await commitPush(`[${host}] migrate to skills`);
+    let failed = 0;
+    const first = await offerShipped(); // before the fleet's own: a store that holds anything takes no first fill
+    if (first) console.log(first);
+    for (const s of skills) {
+      const said = await proposeFolder(s.dir, { scope: s.scope, note: "Brought over from the fleet's former roles, policies and notes.", evidence: ["noob migrate"] }).catch((e) => { failed++; return String(e.message ?? e); });
+      console.log(said);
+    }
+    return failed ? 1 : 0;
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }

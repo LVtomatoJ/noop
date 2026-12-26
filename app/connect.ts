@@ -28,23 +28,13 @@ export async function hostCall<T>(name: string, args?: Record<string, unknown>):
   }
 }
 
-/** Where the app was served from on the web (nsh.json `web.host`); nothing elsewhere. */
-async function pageInfo(): Promise<Page> {
-  try {
-    if (!host.available()) return {};
-    return ((await host.call("page")) ?? {}) as Page;
-  } catch {
-    return {};
-  }
-}
-
 /** The owner's server got a new address on 2026-12-25; the old one keeps answering. */
 const MOVED = { from: "https://noop.lvtomatoj.stream", to: "https://noob.lvtomatoj.stream" };
 
 type Boot = { config: Config | null; suggested: string; served: boolean; email: string; ref: string | null };
 
 export async function loadConfig(): Promise<Boot> {
-  const page = await pageInfo();
+  const page = (await hostCall<Page>("page")) ?? {};
   if (page.theme === "light" || page.theme === "dark") setColorScheme(page.theme);
   else {
     const saved = await Storage.getItem(KEYS.theme);

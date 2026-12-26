@@ -1,6 +1,5 @@
 // Wait tiers, routine silence and merge cards: pure rules the daemon applies (kept here so they are unit-tested).
 
-/** A wait on a person (owner clicks merge, answers a card, publishes by hand) vs. a wait on a machine (CI, a deploy). */
 import { L } from "./core";
 
 /** event: a days-long external event (a stable release, someone else merging upstream); wait_check wakes it, the clock is a daily fallback. */

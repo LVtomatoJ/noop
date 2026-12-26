@@ -5,7 +5,7 @@ import * as nshMobile from "nsh/mobile";
 import { type JSX, Storage, signal, setColorScheme, colorScheme } from "nsh";
 import { createHub, KEYS } from "./connect";
 import { lang, LANG_KEY, L, LANGS } from "./i18n";
-import { Choices } from "./settings/parts";
+import { SettingsChoices } from "./ui";
 
 type SegmentedControlProps = { testID?: string; items: { title: string }[]; selectedIndex: number; onChange: (event: { index: number }) => void };
 export const SegmentedControl = (nshMobile as { SegmentedControl?: (props: SegmentedControlProps) => JSX.Element }).SegmentedControl;
@@ -20,8 +20,7 @@ export function pickLang(id: string) {
 /** English or Chinese; the app speaks English until the owner picks. */
 export function LangChoices() {
   return (
-    <Choices
-      label={L("Language", "语言")}
+    <SettingsChoices
       choices={LANGS.map((l) => ({ id: l.id, label: l.label, testID: `lang-${l.id}` }))}
       selected={lang()}
       onPick={pickLang}

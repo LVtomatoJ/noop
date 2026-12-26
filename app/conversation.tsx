@@ -201,8 +201,6 @@ export function Conversation(props: {
   mounted.update((l) => [...l, me]);
   cleanup(() => mounted.update((l) => l.filter((c) => c !== me)));
 
-  /** The card the keys act on in here: the newest that waits. */
-  const target = () => me.pending()?.ref ?? null;
   const side = () => (dense() ? 32 : 16);
   const Line = (p: { text: string; c: string; testID?: string }) => (
     <View testID={p.testID} style={{ flexDirection: "row", alignItems: "center", gap: 12, marginTop: 24, marginBottom: 8 }}>
@@ -224,7 +222,7 @@ export function Conversation(props: {
     const enter = arriving ? createMotion({ enter: { keyframes: { opacity: [0, 1], translateY: [8, 0] }, duration: 180, easing: "easeOut" } }) : undefined;
     return (
       <View style={enter?.style}>
-        <Message hub={hub} event={e} answered={answered} target={target} among={shown} onAnswer={d.answer} onReply={reply}
+        <Message hub={hub} event={e} answered={answered} among={shown} onAnswer={d.answer} onReply={reply}
           onSay={(ref, line, note) => { reply(ref, note); d.boxes.of(box()).text.update((now) => addLine(now, line)); }}
           selection={proposalSelection} taskRef unread={() => d.reads.loaded() && !isRead(e, d.reads.state())} onToggleRead={() => d.reads.toggle(e)} />
       </View>

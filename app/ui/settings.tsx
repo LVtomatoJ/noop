@@ -22,7 +22,7 @@ export type SettingsChoice = { id: string; label: string; detail?: string; testI
  * A group of exclusive choices (a language, a mode) as rows of a `SettingsGroup`: the picked one checked, each row
  * taking the ghost hover fill.
  */
-export function SettingsChoices(props: { label: string; choices: SettingsChoice[]; selected: string | null; onPick: (id: string) => void }) {
+export function SettingsChoices(props: { choices: SettingsChoice[]; selected: string | null; onPick: (id: string) => void }) {
   return (
     <RadioGroup>
       <Each of={props.choices} key={(c) => c.id}>

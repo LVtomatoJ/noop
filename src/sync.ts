@@ -300,9 +300,6 @@ async function withLock<T>(fn: () => Promise<T>): Promise<T> {
 const dec = new TextDecoder("utf-8", { fatal: true });
 const text = (b: Uint8Array | null) => { if (!b) return null; try { return dec.decode(b); } catch { return null; } };
 
-/** Both sides only appended to the common base → remote + our appended tail. Journals of the same day start
- *  with the same header even without a base. Append-only paths that diverged otherwise merge by line union;
- *  anything else: null (remote wins, local edit reported lost). Never emits conflict markers. */
 /** Append-only paths: lines are only ever added, so any two versions merge by union (never conflict markers). */
 export const appendOnly = (rel: string) =>
   rel.startsWith("journal/") || rel.startsWith("logs/") || rel === "memory/lessons.md" || rel === "memory/judge-feedback.md" || rel.startsWith("memory/experience/");
@@ -324,6 +321,9 @@ export function unionLines(local: string, remote: string): string {
   return out.join("\n") + "\n";
 }
 
+/** Both sides only appended to the common base → remote + our appended tail. Journals of the same day start
+ *  with the same header even without a base. Append-only paths that diverged otherwise merge by line union;
+ *  anything else: null (remote wins, local edit reported lost). Never emits conflict markers. */
 export function mergeAppend(rel: string, base: Uint8Array | null, local: Uint8Array, remote: Uint8Array): Uint8Array | null {
   const l = text(local), r = text(remote);
   if (l == null || r == null) return null;
@@ -561,4 +561,3 @@ export async function syncStatus(): Promise<string> {
 
 /** Drop machine sync state (tests / re-init). */
 export function resetSyncState() { rmSync(STATE(), { force: true }); rmSync(BASE(), { recursive: true, force: true }); }
-export const _test = { loadState };

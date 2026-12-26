@@ -160,7 +160,7 @@ export function flush(cfg: Cfg, host: string): string | null {
   let id: string;
   const cli = watchCli(cfg.slack?.cli);
   if (!dir) {
-    id = newTask(title(events.length), batchBody(events, cfg), { cli, source: "routine:slack-watch", priority: "normal", host, extra: { origin: "owner" } });
+    id = newTask(title(events.length), batchBody(events), { cli, source: "routine:slack-watch", priority: "normal", host, extra: { origin: "owner" } });
   } else {
     id = s.task!;
     const f = P("tasks", dir, `${id}.md`);
@@ -173,7 +173,7 @@ export function flush(cfg: Cfg, host: string): string | null {
       // done, failed or waiting: back to the queue under the same id, with only the new messages as its request. It is new
       // work, so the skills of earlier runs go too: kept, the store would count those runs as sent back by the owner
       writeDoc(P("tasks", "inbox", `${id}.md`), { ...meta, title: title(events.length), cli, claimed_by: undefined, status: undefined, finished: undefined, wake_at: undefined, decision: undefined, attempt: undefined, killed_runs: undefined, skills_used: undefined, resumed: "yes" },
-        `${batchBody(events, cfg)}\n\nThis is the standing Slack task: its earlier runs handled earlier messages. Handle only the messages above.\n`);
+        `${batchBody(events)}\n\nThis is the standing Slack task: its earlier runs handled earlier messages. Handle only the messages above.\n`);
       unlinkSync(f);
     }
   }
@@ -215,7 +215,7 @@ export async function learnNames(user: string, e: Pick<SlackEvent, "channel" | "
   writeState(s);
 }
 
-export function batchBody(events: SlackEvent[], cfg: Cfg): string {
+export function batchBody(events: SlackEvent[]): string {
   return `New Slack messages that concern the owner (the listener already filtered out the owner's and Noob's own messages):
 
 ${rows(events).join("\n")}
@@ -556,7 +556,7 @@ export function explain(e: unknown): string {
 }
 
 /** One connection attempt cycle with the given tokens, reconnecting with backoff until stopped. */
-function connectLoop(cfg: Cfg, host: string, tok: { app: string; user: string }, onSpool: () => void = () => {}): () => void {
+function connectLoop(host: string, tok: { app: string; user: string }, onSpool: () => void = () => {}): () => void {
   let stopped = false, stopConn: (() => void) | undefined;
   const seen = new Set<string>(); // Slack redelivers an envelope it did not see acknowledged in time
   const onEvent = (e: SlackEvent) => {
@@ -625,7 +625,7 @@ export function superviseSlack(host: string, hub: (fn: () => void) => Promise<un
     if (running && running.sig !== sig) { running.stop(); running = undefined; live = { state: "off" }; }
     if (!on) { live = { state: "off" }; return; }
     if (!sig) { live = { state: "setup" }; return; }
-    if (!running) running = { sig, stop: connectLoop(cfg, host, { app: tok.app!, user: tok.user! }, kick) };
+    if (!running) running = { sig, stop: connectLoop(host, { app: tok.app!, user: tok.user! }, kick) };
     if (live.state === "connected") await nameChannels(tok.user!, cfg.slack?.channels ?? []);
     await handOver();
   };

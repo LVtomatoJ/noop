@@ -1,7 +1,6 @@
 // GitHub etiquette: agents use normal `gh` commands (mostly GraphQL), not per-item REST loops via `gh api`,
 // so the owner's shared quota is never exhausted. A free `gh api rate_limit` check pauses GitHub-heavy work if low.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { type Cfg, HOME_DIR } from "./core";
 import { parsePrRef, repoFromRemote } from "./merge";

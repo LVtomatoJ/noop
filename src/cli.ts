@@ -9,8 +9,12 @@ import { existsSync, readFileSync, symlinkSync, unlinkSync, writeFileSync, mkdir
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import {
-  type Cfg, type HostBeat, P, ROOT, _commitPush, _pull, agentName, asText, chooseCli, claim, commitPush, guardMemory, heartbeat, hostCaps, hostName, journal,
-  list, loadConfig, locked, lastSeen, matches, newTask, now, onlineHosts, onlineWorkers, optText, pickTask, exclusiveRunning, isExclusive, benchRunning, isBench, pull, readDoc, workerDisabled, writeDoc,
+  type Cfg, type HostBeat, type UpdateState, AGENT_CLIS, CODE, L, P, ROOT, TAG_GLOSSARY, UPDATE_REQUEST, _commitPush, _pull,
+  agentName, allowedClis, asText, benchRunning, chooseCli, claim, cliHintPatch, commitPush, exclusiveRunning, failoverAllowed,
+  fleetClis, guardMemory, heartbeat, hostCaps, hostName, idTagFor, isAgentCli, isBench, isCloudDeployHost, isExclusive, isPrimary,
+  journal, knownHostCaps, knownWorkers, lastSeen, list, loadConfig, locked, matches, newTask, normalizeRequires, now, onlineHosts,
+  onlineWorkers, optText, pickTask, pull, readDoc, runningRev, setApprovalGate, setBeforeSync, setIdTag, setUpdateState,
+  unrunnableReason, updateState, whyUnservable, workerDisabled, writeDoc,
 } from "./core";
 import { amendDecision, closeDecision, IGNORE, ignoreDecision, judge, openDecision, overrideJudge, ownerPickedMenu, recentJudgeIds, routeDecision } from "./decisions";
 import { notify, openDecisionIds, pollReplies } from "./notify";
@@ -39,10 +43,9 @@ import { doctor, visual } from "./visual";
 import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, forwardEvent, handleOwnerMessage, mediaDays, wordsToAnsweredCard, pendingInbound, pruneMedia, recentChat, routineTitle, setApplyOp, setCancelTask, setRestoreTask, setRetryTask, setUpdateFleet, setRunRoutine, onSettingsSaved, startServer, status as hubStatus, uploadMedia } from "./server";
 import { addFollowUp, hasFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, createChatModel, systemPrompt, dataActs, localStore, githubItem, logBrain, think } from "./brain";
 import { TASK_ID, isWrite, parseTaskBody, readRunLog, restoreTarget, runLogPath, runTool } from "../cloud/src/tools";
-import { cloudDeploy, startCloudBridge } from "./cloud";
+import { cloudDeploy, lastDeployError, startCloudBridge } from "./cloud";
 import { adoptCloudUrl, clockSkewMs, readHubToml } from "./sync";
 import { isPick, judgeAccuracy, level, needsApproval, newerParkedCopy, newestParkedCopies, noteStuckRoutine, proposeBatch, resolveProposals, retireParkedCopy, retireUnrunnableCopy, retireUnrunnableProposed, routineParkedOnDecision, routineQueued, routinesAwaitingApproval, supersedeProposed } from "./autonomy";
-import { AGENT_CLIS, CODE, L, UPDATE_REQUEST, type UpdateState, setUpdateState, updateState, allowedClis, failoverAllowed, cliHintPatch, fleetClis, idTagFor, isAgentCli, isPrimary, isCloudDeployHost, knownHostCaps, knownWorkers, whyUnservable, unrunnableReason, runningRev, setApprovalGate, setBeforeSync, setIdTag, normalizeRequires, TAG_GLOSSARY } from "./core";
 import { AGY_DEFAULT_MODEL, agyEligibilityEOF } from "./agy-output";
 import { accountEnv, accountsStatus, classify, failoverAccount, networkBlocked, pendingLoginIds, pickAccount, reportFailure, reportNetworkBlock, retryLogins, submitLoginCode, taskAccount } from "./accounts";
 import { channelPrompt, channels, plannedChannels, resolveChannels, taskChannels, updateChannel } from "./channels";
@@ -79,7 +82,7 @@ export function signalChanged(r: { name: string; signal?: string }, state: Recor
   return true;
 }
 
-export { unrunnableReason } from "./core";
+export { unrunnableReason };
 
 /** The task of one run of an automation. `source` says who wanted it: the schedule, or the owner ("approved:"). */
 function routineTask(r: any, source = `routine:${r.name}`, pin?: string, after?: string): string {
@@ -214,8 +217,8 @@ export function finishRun(meta: Record<string, string>, body: string, result = f
   } catch (e) { console.error(`run log ${meta.id}: ${e}`); } // never lose the result over a log
 }
 
-const pendingRoute: string[] = [];
-const cancelled = new Set<string>(); // tasks the owner cancelled while their agent ran // decisions opened by workers, routed by the next tick
+const pendingRoute: string[] = []; // decisions opened by workers, routed by the next tick
+const cancelled = new Set<string>(); // tasks the owner cancelled while their agent ran
 async function processTask(path: string, cfg: Cfg, host: string) {
   let { meta, body } = readDoc(path);
   runStarted.set(meta.id, meta.started);
@@ -779,7 +782,7 @@ export function reapStale(cfg: Cfg, host: string, ownOnly = false) {
     // claim restored from the sync base. Drop it — requeueing would overwrite the queued copy's attempt and stall
     // counters, so the task could reset its retry budget forever (2026-11-25: 69 such lines in one day).
     if (own && existsSync(P("tasks", "inbox", `${meta.id}.md`))) {
-      require("node:fs").unlinkSync(p);
+      unlinkSync(p);
       journal(host, `♻️ dropped the stale claim of ${meta.id} on ${host} (it is already queued again)`);
       continue;
     }
@@ -787,7 +790,7 @@ export function reapStale(cfg: Cfg, host: string, ownOnly = false) {
       requeue_note: own
         ? `Requeued: no run of this task is alive on ${host} (crashed or restarted). Check for partial work (branch agent/${meta.id}-*).`
         : `Requeued: host ${meta.claimed_by} went offline mid-task. Check for partial work (branch agent/${meta.id}-*).` }, body);
-    require("node:fs").unlinkSync(p);
+    unlinkSync(p);
     journal(host, own ? `♻️ requeued ${meta.id} (claimed by ${host}, but its run is gone)` : `♻️ requeued ${meta.id} (host ${meta.claimed_by} offline)`);
   }
 }
@@ -928,8 +931,7 @@ async function ownerUpdate(c: Cfg, host: string) {
   const stale = now7 !== before; // the code moved but this process could not take it (failing tests, git error)
   if (isCloudDeployHost(c, host) && c.cloud?.url) {
     await report("deploying", L("Redeploying", "重新发布线上"));
-    const cloud = await import("./cloud");
-    const err = await cloud.cloudDeploy(c).then((u) => (u ? "" : cloud.lastDeployError || "unknown"), (e) => String(e));
+    const err = await cloudDeploy(c).then((u) => (u ? "" : lastDeployError || "unknown"), (e) => String(e));
     journal(host, `⬆️ already at ${now7}; ${err ? `redeploying the Worker failed: ${err.replace(/\s+/g, " ").slice(-300)}` : "redeployed the Worker and the web app"}`);
     await report(err ? "failed" : "current", err ? L(`Code is current, redeploy failed: ${err.replace(/\s+/g, " ").slice(0, 120)}`, `代码已是最新，重新发布线上失败：${err.replace(/\s+/g, " ").slice(0, 120)}`) : L("Redeployed", "已重新发布线上"));
   } else {
@@ -1545,13 +1547,13 @@ Reply with exactly one fenced json block: {"<task id>": {"requires": "", "cli": 
   return planned > 0; // an answer that placed nothing must not wake the daemon into asking again at once
 }
 
-/** `noob start --foreground`, and what the service manager runs. A person starting a second copy by hand next to the
- *  running service would make two daemons claim the same host's work, so that is refused (the service itself has no TTY). */
 /** Machines installed before the rename have only `noop` on their PATH: put `noob` next to it. */
 function linkCommand(bin = join(homedir(), ".local/bin")) {
   try { if (existsSync(join(bin, "noop")) && !existsSync(join(bin, "noob"))) symlinkSync(join(CODE, "bin", "noob"), join(bin, "noob")); } catch {}
 }
 
+/** `noob start --foreground`, and what the service manager runs. A person starting a second copy by hand next to the
+ *  running service would make two daemons claim the same host's work, so that is refused (the service itself has no TTY). */
 async function foreground(cfg: Cfg) {
   linkCommand();
   if (process.stdin.isTTY) {
@@ -1560,7 +1562,7 @@ async function foreground(cfg: Cfg) {
     // schtasks reports no pid, so the task would otherwise see itself as "already running" and exit 1 at every start.
     if (svc.running && svc.pid && svc.pid !== process.pid && svc.pid !== process.ppid) {
       process.exitCode = 1;
-      return void console.log(`✗ noob is already running as a service${svc.pid ? ` (pid ${svc.pid})` : ""}. Stop it first (noob stop), or watch it with noob status.`);
+      return void console.log(`✗ noob is already running as a service (pid ${svc.pid}). Stop it first (noob stop), or watch it with noob status.`);
     }
   }
   return daemon(cfg);
@@ -1794,7 +1796,7 @@ async function daemon(cfg: Cfg) {
   // recent conversation and the task it continues, so terse follow-ups ("不行，…", "这个细节记下来") keep their meaning.
   // the owner message the brain is handling, per message: the app's own connection can bring a second one while the first is thought about
   const chatNow = new AsyncLocalStorage<{ message?: string; text: string; chat: string[]; reply?: string; thread?: boolean; channel?: string }>();
-  const createOwnerTask = (op: { title: string; details?: string; repo?: string; agent?: string; follows?: string; channels?: unknown[] }) => locked(async () => {
+  const createOwnerTask = (op: { title: string; details?: string; repo?: string; follows?: string; channels?: unknown[] }) => locked(async () => {
     await _pull();
     const m = chatNow.getStore();
     const prev = op.follows ?? (m?.reply && !["inbox", "active", "waiting"].some((d) => existsSync(P("tasks", d, `${m.reply}.md`))) ? m.reply : undefined);
@@ -1879,7 +1881,7 @@ async function daemon(cfg: Cfg) {
       // the note goes in meta (shown to the agent, not to the owner as part of the request)
       writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, claimed_by: undefined, requeued: now(),
         requeue_note: `Requeued after daemon restart on ${host}; check for partial work.` }, body);
-      require("node:fs").unlinkSync(p);
+      unlinkSync(p);
       journal(host, `♻️ requeued ${meta.id} after restart`);
     }
     await _commitPush(`[${host}] recover`);
@@ -1955,7 +1957,7 @@ async function status(cfg: Cfg, brief = false) {
     if (!url) return void console.log(`  ✗ ${hostName(cfg)} is not connected to your Noob yet. Run: noob init <noob-url>`);
     const hosts = onlineHosts(cfg).map((h) => h.host);
     console.log(`  ✓ ${hostName(cfg)} is part of your team${hosts.length > 1 ? ` (${hosts.length} machines online)` : ""}`);
-    if (url) console.log(`\n  Open ${url}\n  and sign in with the code sent to your email.`);
+    console.log(`\n  Open ${url}\n  and sign in with the code sent to your email.`);
     return;
   }
   const host = hostName(cfg);
