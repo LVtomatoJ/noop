@@ -32,8 +32,18 @@ describe("demo server", () => {
 
   test("history, task detail, channels, files and settings answer", async () => {
     const hub = createDemoHub({ pace: 0 });
-    const list = (await hub.handle("GET", "/api/tasks?limit=30&offset=0&q=login")).data as { tasks: { id: string }[]; total: number };
+    const list = (await hub.handle("GET", "/api/tasks?limit=30&offset=0&q=login")).data as { tasks: { id: string }[]; total: number; counts: Record<string, number> };
     expect(list.tasks.map((t) => t.id)).toEqual(["T-0116"]);
+    expect(list.counts).toMatchObject({ all: 1, done: 1, active: 0 });
+    const allTasks = (await hub.handle("GET", "/api/tasks?limit=30&offset=0")).data as { total: number; counts: Record<string, number> };
+    expect(allTasks.counts.all).toBe(allTasks.total);
+    expect(allTasks.counts.active).toBeGreaterThan(0);
+    await hub.handle("PUT", "/api/secrets", { name: "ANTHROPIC_API_KEY", value: "demo-key" });
+    expect((await hub.handle("POST", "/api/secrets/reveal", { names: ["ANTHROPIC_API_KEY"] })).data).toEqual({ values: { ANTHROPIC_API_KEY: "demo-key" } });
+    expect((await hub.handle("POST", "/api/secrets/reveal", { names: ["SLACK_APP_TOKEN"] })).status).toBe(400);
+    expect((await hub.handle("POST", "/api/slack/check")).status).toBe(200);
+    expect((await hub.handle("POST", "/api/fleet/auth", { host: "studio", cli: "claude", mode: "auto" })).status).toBe(200);
+    expect((await hub.handle("POST", "/api/briefing/feedback", { agent: "noob", useful: true })).status).toBe(200);
     const task = (await hub.handle("GET", "/api/tasks/get?id=T-0116")).data as { decisions: string[]; events: unknown[] };
     expect(task.decisions).toEqual(["D-0041"]);
     expect(task.events.length).toBeGreaterThan(0);

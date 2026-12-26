@@ -6,6 +6,7 @@ For small fixes with clear scope and acceptance criteria, make the change direct
 
 ```bash
 bun test [word…]          # unit and sync tests; a word picks files: bun test migrate names
+bun run eval              # offline invariant evals (3-impl API parity, budget, upstream-sync, naming, leaks)
 bunx tsc --noEmit
 bash test/e2e.sh          # offline: a fake agent CLI and the Worker's code over local SQLite
 bash test/skills-e2e.sh   # two machines and a whole Worker on a local port
@@ -13,6 +14,7 @@ nsh check                 # the client's types, from the repository root
 nsh test [--filter text]  # the client's tests, headless; also takes a file: nsh test app/demo.test.tsx
 ```
 
+- In a fresh clone or git worktree, run `bun install --frozen-lockfile` before `bunx tsc --noEmit` (otherwise `tsc` fails with `TS2688: Cannot find type definition file for 'bun'`).
 - Use the NSH release CI uses: the repository variable `NSH_VERSION`, else the version written in `.github/workflows/ci.yml`. Another NSH can pass here and fail there.
 - `nsh` fails with "mismatched types" in `nsh-app-…-describe` on a machine new to this repository: run `bash scripts/pin-nsh-core.sh` once. CI does it in every job that uses `nsh`.
 - Try things by hand in a scratch `NOOB_HOME` and `HUB_DATA`, never in a live data folder or against a deployed Worker.

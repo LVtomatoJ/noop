@@ -13,6 +13,7 @@
     "status": "bun src/cli.ts status",
     "demo": "bun scripts/demo-server.ts",
     "check": "bunx tsc --noEmit",
+    "eval": "bun test test/history-evals.test.ts",
     "test": "bun test"
   },
   "devDependencies": {

@@ -46,6 +46,8 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
   const skills = createDemoSkills(iso);
   const docs = new Map<string, string>();
   let demoSecrets: { name: string; updated: string }[] = [{ name: "SLACK_APP_TOKEN", updated: iso(60 * 24 * 3) }, { name: "SLACK_USER_TOKEN", updated: iso(60 * 24 * 3) }];
+  const demoSecretValues = new Map<string, string>();
+  const ACCOUNT_SECRET = /^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_(API_KEY|BASE_URL)(_([2-9]|[1-9]\d))?|CLAUDE_ACCOUNT_[A-Z0-9]+(_[A-Z0-9]+)*?_(TOKEN|API_KEY|BASE_URL)(_([2-9]|[1-9]\d))?)$/;
   const DEMO_IP = "203.0.113.7";
   let demoAllowList: string[] = [];
   const demoAllow = () => ({ entries: demoAllowList.map((value) => ({ value, mine: value === DEMO_IP || value === "203.0.113.0/24" })), on: demoAllowList.length > 0, ip: DEMO_IP, machines: [], pending: null });
@@ -378,8 +380,19 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
       case "PUT /api/secrets": {
         const name = String(b.name ?? "");
         demoSecrets = demoSecrets.filter((k) => k.name !== name);
-        if (b.value) demoSecrets = [...demoSecrets, { name, updated: new Date().toISOString() }].sort((x, y) => x.name.localeCompare(y.name));
+        if (b.value) {
+          demoSecrets = [...demoSecrets, { name, updated: new Date().toISOString() }].sort((x, y) => x.name.localeCompare(y.name));
+          demoSecretValues.set(name, String(b.value));
+        } else demoSecretValues.delete(name);
         return ok({ secrets: demoSecrets });
+      }
+      case "POST /api/secrets/reveal": {
+        const names = b.names;
+        if (!Array.isArray(names) || names.length > 200 || !names.every((n) => typeof n === "string" && ACCOUNT_SECRET.test(n)))
+          return { status: 400, data: { error: "AI account credential names only" } };
+        const values: Record<string, string> = {};
+        for (const n of new Set(names as string[])) { const v = demoSecretValues.get(n); if (v !== undefined) values[n] = v; }
+        return ok({ values });
       }
       // demo: the list applies at once (no primary to wait for); this device is 203.0.113.7
       case "GET /api/allow-ips": return ok(demoAllow());
@@ -400,14 +413,16 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
       }
       case "GET /api/tasks": {
         const needle = q("q").toLowerCase(), offset = Number(q("offset")) || 0, limit = Number(q("limit")) || 30;
-        const states = ({ active: ["active"], waiting: ["inbox", "waiting", "nohost", "parked", "proposed"], blocked: ["blocked"], done: ["done"], failed: ["failed", "cancelled"] } as Record<string, string[]>)[q("state")];
+        const filters: Record<string, string[]> = { active: ["active"], waiting: ["inbox", "waiting", "nohost", "parked", "proposed"], blocked: ["blocked"], done: ["done"], failed: ["failed", "cancelled"] };
+        const states = filters[q("state")];
         const mine = (t: Task) => t.source === `routine:${q("routine")}` || t.source === `approved:routine:${q("routine")}`;
-        const all = tasks.filter((t) => !needle || `${t.id} ${t.title} ${t.runs?.at(-1)?.summary ?? ""}`.toLowerCase().includes(needle))
-          .filter((t) => (!q("routine") || mine(t) || (q("followups") === "1" && !!t.parent && (t.parent === "T-0101" ? q("routine") === "deps" : tasks.some((x) => x.id === t.parent && mine(x))))) && (!q("channel") || !!t.channels?.includes(q("channel"))))
-          .filter((t) => !states || states.includes(String(t.state ?? "")))
+        const found = tasks.filter((t) => !needle || `${t.id} ${t.title} ${t.runs?.at(-1)?.summary ?? ""}`.toLowerCase().includes(needle))
+          .filter((t) => (!q("routine") || mine(t) || (q("followups") === "1" && !!t.parent && (t.parent === "T-0101" ? q("routine") === "deps" : tasks.some((x) => x.id === t.parent && mine(x))))) && (!q("channel") || !!t.channels?.includes(q("channel"))));
+        const counts: Record<string, number> = { all: found.length, ...Object.fromEntries(Object.entries(filters).map(([k, list]) => [k, found.filter((t) => list.includes(String(t.state ?? ""))).length])) };
+        const all = found.filter((t) => !states || states.includes(String(t.state ?? "")))
           .sort((a, c) => { const k = q("sort") === "created" ? "created" : "updated"; return String(c[k] ?? c.updated ?? "").localeCompare(String(a[k] ?? a.updated ?? "")); });
         // as the server's rows (historyRow in cloud/src/tools.ts): the runs, the request and the last step come with the task's own page
-        return ok({ tasks: all.slice(offset, offset + limit).map(({ runs, request: _request, activity: _activity, log: _log, plan: _plan, findings: _findings, ...t }) => ({ ...t, summary: runs?.at(-1)?.summary })), total: all.length });
+        return ok({ tasks: all.slice(offset, offset + limit).map(({ runs, request: _request, activity: _activity, log: _log, plan: _plan, findings: _findings, ...t }) => ({ ...t, summary: runs?.at(-1)?.summary })), total: all.length, counts });
       }
       case "GET /api/tasks/get": {
         const t = tasks.find((x) => x.id === q("id"));
@@ -481,6 +496,23 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
       case "POST /api/fleet/update":
         later(800, () => say({ from: "hub", kind: "system", text: L("Every machine is already on the latest version.", "所有机器都已经是最新版本。") }));
         return ok();
+      case "POST /api/slack/check":
+        return ok({ ok: true, check: { at: iso(), items: [
+          { id: "app_token", status: "ok", detail: L("Demo workspace", "演示工作区") },
+          { id: "user_token", status: "ok", detail: "owner" },
+        ] } });
+      case "POST /api/fleet/auth": {
+        const { host, cli, mode } = b;
+        if (typeof host !== "string" || !/^[\w.-]{1,64}$/.test(host) || (cli !== "claude" && cli !== "codex" && cli !== "agy") || typeof mode !== "string" || !/^[\w.-]{1,40}$/.test(mode))
+          return { status: 400, data: { error: "host, cli and mode required" } };
+        return ok();
+      }
+      case "POST /api/briefing/feedback": {
+        const { agent, useful } = b;
+        if (typeof agent !== "string" || !/^[\p{L}\p{N}_-]{1,60}$/u.test(agent) || typeof useful !== "boolean")
+          return { status: 400, data: { error: "agent and useful required" } };
+        return ok();
+      }
       case "GET /api/files/list": {
         const prefix = q("prefix");
         return ok({ files: [...files].filter(([path]) => path.startsWith(prefix)).map(([path, f]) => ({ path, title: titleIn(f.content), size: f.content.length, updated: f.updated, version: f.version ?? 1, by: f.by ?? "studio", ...(f.used ? { used: f.used } : {}) })) });
