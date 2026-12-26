@@ -1,7 +1,10 @@
 // What the tests of the whole app share: a hub that answers, and where they start.
 export const URL = "http://hub.test:8787";
 // most tests start in the chat (the workbench is the first page otherwise) with the projects open in the sidebar
-export const STORAGE = { "hub.url": URL, "hub.token": "tok", "hub.home": "chat", "hub.channelsOpen": "1" };
+export const STORAGE = {
+  "hub.url": URL, "hub.token": "tok", "hub.home": "chat", "hub.channelsOpen": "1",
+  "hub.test.retryMs": "150", "hub.test.undoMs": "600",
+};
 export const ts = (min: number) => new Date(Date.now() - (60 - min) * 60000).toISOString();
 
 export const events = [

@@ -6,10 +6,20 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 version=$(nsh --version | awk '{ print $2 }')
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 0   # a nightly brings its own nsh-core
-nsh check > /dev/null 2>&1 || true                     # installs the packages; fails here when the versions are apart
 # Only the versions nsh.lock names: a CI cache brings older ones along.
 dirs=$(tr -d '\r' < nsh.lock | sed -n 's/^ *"dir": "\(nsh-icon[^"]*\)".*/\1/p')
 [ -n "$dirs" ] || { echo "::error::nsh.lock names no icon package"; exit 1; }
+# Fast path: when every icon package is already downloaded and pinned to this nsh-core, skip `nsh check`.
+pinned=true
+for d in $dirs; do
+  f="${NSH_HOME:-$HOME/.nsh}/nshms/$d/Cargo.toml"
+  [ -f "$f" ] && grep -q "^version = \"=$version\"\$" "$f" || { pinned=false; break; }
+done
+if $pinned; then
+  echo "✓ the icon packages use nsh-core $version"
+  exit 0
+fi
+nsh check > /dev/null 2>&1 || true                     # installs the packages; fails here when the versions are apart
 for d in $dirs; do
   f="${NSH_HOME:-$HOME/.nsh}/nshms/$d/Cargo.toml"
   sed -i.bak "s/^version = \">\{0,1\}=[^\"]*\"\$/version = \"=$version\"/" "$f"   # -i.bak: GNU and BSD sed

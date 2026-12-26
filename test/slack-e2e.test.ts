@@ -66,8 +66,8 @@ beforeAll(async () => {
   process.env.NOOB_SLACK_USER_TOKEN = "xoxp-test";
   mkdirSync(P("journal"), { recursive: true });
   writeFileSync(P("settings.json"), JSON.stringify({ slack: { enabled: true, channels: ["C1"], daily_limit: 5 } }));
-  // a minute tick, as in the daemon: messages must still reach the task within seconds (T-12884)
-  stop = superviseSlack("test-host", async (fn) => fn(), 60_000);
+  // a minute tick, as in the daemon: messages must still reach the task via the debounce timer (T-12884)
+  stop = superviseSlack("test-host", async (fn) => fn(), 60_000, { debounceMs: 50, recheckMs: 50 });
 });
 
 afterAll(() => {
@@ -105,7 +105,7 @@ test("Slack end to end: connected, DM and @ become one task, one fact reply per 
   expect(posted[0]!.text).toContain("acting for <@U1>");
   await expect(replyCmd({ slack: { channels: ["C1"], daily_limit: 5 } }, { channel: "D9", thread: dm, kind: "fact", evidence: "#12", text: "Also: CI is green." }, "test-host")).rejects.toThrow("one reply per thread");
   // Noob's own post, echoed back as the owner's message, is not taken for the owner speaking, nor spooled again
-  await Bun.sleep(300);
+  await Bun.sleep(100);
   expect(readState().threads[`D9:${dm}`]?.owner).toBeFalsy();
   expect(slackStatus().received).toBe(2);
 

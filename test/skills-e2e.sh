@@ -35,10 +35,18 @@ F
 for c in claude codex; do printf '#!/bin/sh\nexec bun "%s" %s "$@"\n' "$W/bin/agent.ts" "$c" > "$W/bin/$c"; chmod +x "$W/bin/$c"; done
 export PATH="$W/bin:$PATH"
 cd "$SRC"
-PORT=$((20000 + RANDOM % 20000)); URL="http://127.0.0.1:$PORT"
-bun test/hub-local.ts "$W/worker.sqlite" "$PORT" > "$W/hub.json" &
-for _ in $(seq 50); do test -s "$W/hub.json" && break; sleep 0.1; done
-OWNER=$(bun -e "console.log(JSON.parse(await Bun.file('$W/hub.json').text()).session)")
+bun test/hub-local.ts "$W/worker.sqlite" 0 > "$W/hub.json" 2> "$W/hub.err" &
+HUB_PID=$!
+for _ in $(seq 200); do
+  grep -q '"session"' "$W/hub.json" 2>/dev/null && break
+  if ! kill -0 "$HUB_PID" 2>/dev/null; then
+    echo "FAIL: hub-local.ts exited early:" >&2; cat "$W/hub.err" >&2; exit 1
+  fi
+  sleep 0.05
+done
+grep -q '"session"' "$W/hub.json" || { echo "FAIL: hub-local.ts did not become ready in time:" >&2; cat "$W/hub.err" >&2; exit 1; }
+URL=$(sed -n 's/.*"url":"\([^"]*\)".*/\1/p' "$W/hub.json")
+OWNER=$(sed -n 's/.*"session":"\([^"]*\)".*/\1/p' "$W/hub.json")
 owner() { curl -fsS -H "authorization: Bearer $OWNER" -H "content-type: application/json" "$URL/api/skills/$1" -d "$2"; }
 at() { local h=$1; shift; NOOB_HOME="$W/$h" HUB_DATA="$W/$h/data" HUB_HOST=$h bun "$SRC/src/cli.ts" "$@"; }
 at one init --primary --worker "$URL" --token machine-key >/dev/null
@@ -48,6 +56,8 @@ for h in one two; do cat >> "$W/$h/data/config.local.toml" <<F
 [fleet]
 primary = "one"
 plan_wait_minutes = 0
+[server]
+url = ""
 [idle]
 enabled = false
 [resources]

@@ -13,7 +13,9 @@ test("a task requeued by a host that wrongly thinks this one is offline keeps it
     const github = { ...await import("./src/github") };
     const { P, readDoc, writeDoc } = core;
     for (const d of ["agents", "journal", "tasks/inbox", "tasks/active", "tasks/rejected", "fleet/hosts"]) mkdirSync(P(d), { recursive: true });
-    mock.module("./src/core", () => ({ ...core, hostName: () => "worker" }));
+    let clock = Date.now() - 60_000;
+    const fakeNow = () => new Date(clock).toISOString().replace(/\\.\\d+Z$/, "Z");
+    mock.module("./src/core", () => ({ ...core, hostName: () => "worker", now: fakeNow }));
     const account = { cli: "sh", name: "default", dir: P("account") };
     mock.module("./src/accounts", () => ({ ...accounts, pickAccount: () => account, taskAccount: () => account, pendingLoginIds: () => new Set(), retryLogins: async () => {} }));
     mock.module("./src/resources", () => ({ ...resources, sample: () => ({ loadRatio: 0 }), allowedParallel: () => 3, canRunHeavy: () => true, ensureDisk: async () => {} }));
@@ -32,14 +34,14 @@ test("a task requeued by a host that wrongly thinks this one is offline keeps it
     const started = () => existsSync(starts) ? readFileSync(starts, "utf8").length : 0;
     const begin = async (id) => {
       rmSync(starts, { force: true }); rmSync(go, { force: true });
-      writeDoc(file("inbox", id), { id, title: "work", agent: "lead", cli: "sh", planned: "yes", created: core.now() }, "work");
+      writeDoc(file("inbox", id), { id, title: "work", agent: "lead", cli: "sh", planned: "yes", created: fakeNow() }, "work");
       await tick(cfg, true);
       await until(() => started() === 1);
       return readDoc(file("active", id)).meta;
     };
     // the primary has not heard from this host for half an hour (reap_after_minutes 0 stands in for the task's age)
     const requeue = async (id) => {
-      await Bun.sleep(1100); // timestamps have whole seconds
+      clock += 2_000; // advance past started (timestamps have whole seconds)
       writeFileSync(P("fleet", "hosts", "worker.json"), JSON.stringify({ host: "worker", caps: [], seen: new Date(Date.now() - 1_800_000).toISOString() }));
       reapStale(cfg, "primary");
       assert.ok(existsSync(file("inbox", id)) && !existsSync(file("active", id)));
@@ -49,7 +51,7 @@ test("a task requeued by a host that wrongly thinks this one is offline keeps it
     const claim = await begin("T-9501");
     await requeue("T-9501");
     await tick(cfg, true);
-    await Bun.sleep(1500); // long enough for a second agent to start
+    await Bun.sleep(250); // long enough for a second agent to start
     assert.equal(started(), 1, "second run started");
     assert.ok(!existsSync(file("inbox", "T-9501")));
     const back = readDoc(file("active", "T-9501")).meta;
@@ -69,7 +71,8 @@ test("a task requeued by a host that wrongly thinks this one is offline keeps it
     await begin("T-9503");
     await requeue("T-9503");
     const { meta, body } = readDoc(file("inbox", "T-9503"));
-    writeDoc(file("active", "T-9503"), { ...meta, claimed_by: "other", started: core.now() }, body);
+    clock += 2_000;
+    writeDoc(file("active", "T-9503"), { ...meta, claimed_by: "other", started: fakeNow() }, body);
     rmSync(file("inbox", "T-9503"));
     writeFileSync(go, "");
     await until(() => /T-9503.*(dropped|不采用)/.test(readFileSync(P("journal", core.today() + ".md"), "utf8")));
@@ -81,7 +84,8 @@ test("a task requeued by a host that wrongly thinks this one is offline keeps it
     await begin("T-9504");
     await requeue("T-9504");
     const copy = readDoc(file("inbox", "T-9504"));
-    writeDoc(file("inbox", "T-9504"), { ...copy.meta, started: core.now() }, copy.body + "\\n\\nanswer");
+    clock += 2_000;
+    writeDoc(file("inbox", "T-9504"), { ...copy.meta, started: fakeNow() }, copy.body + "\\n\\nanswer");
     writeFileSync(go, "");
     await until(() => /T-9504.*(dropped|不采用)/.test(readFileSync(P("journal", core.today() + ".md"), "utf8")));
     assert.ok(!existsSync(file("done", "T-9504")));

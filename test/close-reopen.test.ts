@@ -39,7 +39,7 @@ test("closing a task discards only the run that was alive: the run after a reope
       reset(); writeFileSync(go, "");
       reopenTask(file("done", id), "one more thing");
       // a run that was just stopped may still be ending: the task is picked up once it has
-      for (let i = 0; i < 100 && !started(); i++) { await tick(cfg, false); if (!started()) await Bun.sleep(200); }
+      for (let i = 0; i < 200 && !started(); i++) { await tick(cfg, false); if (!started()) await Bun.sleep(50); }
       assert.equal(started(), 1, id + " agent starts");
       assert.ok(existsSync(file("done", id)), id + ": the reopened run's result was dropped");
       assert.match(readDoc(file("done", id)).body, /agent result/);
@@ -50,9 +50,9 @@ test("closing a task discards only the run that was alive: the run after a reope
     await begin("T-9601");
     assert.equal(await closeTask("worker", "T-9601"), "cancelled");
     await tick(cfg, false);
-    await Bun.sleep(500);
+    await Bun.sleep(150);
     writeFileSync(go, "");
-    await Bun.sleep(500);
+    await Bun.sleep(150);
     assert.equal(started(), 1);
     assert.ok(existsSync(file("rejected", "T-9601")) && !["active", "inbox", "done", "failed"].some((d) => existsSync(file(d, "T-9601"))));
     assert.doesNotMatch(readDoc(file("rejected", "T-9601")).body, /agent result/);

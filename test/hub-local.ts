@@ -33,8 +33,8 @@ export async function localHub(file = ":memory:", env: Record<string, string> = 
 }
 
 if (import.meta.main) {
-  const [file, port] = Bun.argv.slice(2);
+  const [file, port = "0"] = Bun.argv.slice(2);
   const h = await localHub(file);
-  Bun.serve({ hostname: "127.0.0.1", port: Number(port), fetch: (req) => h.hub.fetch(req) });
-  console.log(JSON.stringify({ url: `http://127.0.0.1:${port}`, machine: MACHINE, session: h.session }));
+  const srv = Bun.serve({ hostname: "127.0.0.1", port: Number(port), fetch: (req) => h.hub.fetch(req) });
+  console.log(JSON.stringify({ url: `http://127.0.0.1:${srv.port}`, machine: MACHINE, session: h.session }));
 }

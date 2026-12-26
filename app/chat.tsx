@@ -506,7 +506,7 @@ export function Chat(props: { hub: Hub; openRef?: string | null; onConnection: (
   };
 
   // A message reads as sent at once but leaves a few seconds later, so 撤回 (or Mod+Z) can still take it back.
-  const UNDO_MS = 5000;
+  const UNDO_MS = hub.testTimers?.undoMs ?? 5000;
   const holds = new Map<string, ReturnType<typeof setTimeout>>();
   /** The message the floating send status follows, sent while the reader was up in the history. */
   const statusId = signal<string | null>(null);

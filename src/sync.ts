@@ -23,6 +23,8 @@ export const MAX_FILE = 1_500_000;
 let dataDir = "", homeDir = "";
 /** home defaults to the folder containing the mirror. */
 export function setSyncData(dir: string, home = dirname(dir)) { dataDir = dir; homeDir = home; transport = undefined; }
+/** Set the default mirror location only when nothing has configured one yet (prevents lazy core imports from clobbering tests). */
+export function initSyncData(dir: string, home = dirname(dir)) { if (!dataDir) setSyncData(dir, home); }
 const D = () => dataDir;
 const HOME = () => homeDir;
 export const hubTomlPath = () => process.env.HUB_CONF || join(HOME(), "noop.toml");
@@ -256,7 +258,7 @@ function noteSkipped(rel: string, bytes: number) {
 export type Change = { path: string; base_version: number; content?: string; deleted?: true; _bytes?: Uint8Array; _hash?: string };
 
 /** Local changes vs. the recorded state. Updates mtime/size stamps of unchanged files in `st`. */
-export function scan(st: State): Change[] {
+export function scan(st: State, onStamp?: () => void): Change[] {
   const changes: Change[] = [];
   const seen = new Set<string>();
   for (const rel of walk()) {
@@ -271,7 +273,10 @@ export function scan(st: State): Change[] {
     if (!data) continue;
     if (data.length > MAX_FILE) { noteSkipped(rel, data.length); continue; }
     const h = hash(data);
-    if (e && e.h === h) { e.m = m; e.s = s; continue; }
+    if (e && e.h === h) {
+      if (e.m !== m || e.s !== s) { e.m = m; e.s = s; onStamp?.(); }
+      continue;
+    }
     if (isDamaged(rel, data)) { noteDamaged(rel, data, "local"); continue; } // zero-filled by a crash: keep the good copy upstream and in sync-base
     damageSeen.delete(seenKey(rel));
     changes.push({ path: rel, base_version: e?.v ?? 0, content: b64(data), _bytes: data, _hash: h });
@@ -284,16 +289,17 @@ export function scan(st: State): Change[] {
 
 // ------------------------------------------------------------------ cross-process lock (CLI commands vs. the daemon)
 async function withLock<T>(fn: () => Promise<T>): Promise<T> {
-  mkdirSync(HOME(), { recursive: true });
+  const home = HOME(), lock = LOCK();
+  mkdirSync(home, { recursive: true });
   const deadline = Date.now() + 60_000;
   for (;;) {
-    try { mkdirSync(LOCK()); break; } catch {
-      try { if (Date.now() - statSync(LOCK()).mtimeMs > 120_000) { rmSync(LOCK(), { recursive: true, force: true }); continue; } } catch { continue; }
-      if (Date.now() > deadline) throw new Error(`sync: lock ${LOCK()} held for over a minute`);
+    try { mkdirSync(lock); break; } catch {
+      try { if (Date.now() - statSync(lock).mtimeMs > 120_000) { rmSync(lock, { recursive: true, force: true }); continue; } } catch { continue; }
+      if (Date.now() > deadline) throw new Error(`sync: lock ${lock} held for over a minute`);
       await Bun.sleep(50);
     }
   }
-  try { return await fn(); } finally { rmSync(LOCK(), { recursive: true, force: true }); }
+  try { return await fn(); } finally { rmSync(lock, { recursive: true, force: true }); }
 }
 
 // ------------------------------------------------------------------ pull
@@ -390,9 +396,10 @@ async function _pull(st: State, t: Transport, progress?: PullProgress): Promise<
     const r = await t(`/api/files/changes?since=${st.rev}`);
     if (!r || r.status !== 200) { if (r) console.error(`sync: pull failed ${r.status} ${JSON.stringify(r.json).slice(0, 200)}`); return { ok: false, lost, seen }; }
     if (!Array.isArray(r.json?.files) || typeof r.json.rev !== "number") { console.error(`sync: pull got a malformed reply ${JSON.stringify(r.json).slice(0, 200)}`); return { ok: false, lost, seen }; }
+    const prevRev = st.rev;
     for (const f of r.json.files as Remote[]) { seen.add(f.path); if (applyRemote(st, f) === "lost") lost.add(f.path); }
     st.rev = r.json.rev;
-    saveState(st);
+    if (r.json.files.length || st.rev !== prevRev) saveState(st);
     if (progress) {
       files += r.json.files.length;
       for (const f of r.json.files as Remote[]) bytes += Math.floor((f.content?.length ?? 0) * 3 / 4);
@@ -496,19 +503,20 @@ export async function commitPush(msg: string, opts: { force?: boolean } = {}): P
   }
   return withLock(async () => {
     const st = loadState();
+    let dirty = false;
     for (let attempt = 0; attempt < 4; attempt++) {
-      const changes = scan(st);
-      if (!changes.length) { saveState(st); return true; }
+      const changes = scan(st, () => { dirty = true; });
+      if (!changes.length) { if (dirty) saveState(st); return true; }
       const send = pushable(changes, opts.force);
-      if (!send.length) { saveState(st); return true; } // the rest waits locally, see pushable
+      if (!send.length) { if (dirty) saveState(st); return true; } // the rest waits locally, see pushable
       const r = await t("/api/files/commit", { method: "POST", body: { msg, changes: wire(send) } });
-      if (!r) { saveState(st); return false; } // offline: changes stay pending locally
+      if (!r) { if (dirty) saveState(st); return false; } // offline: changes stay pending locally
       const pushed = (ok: boolean) => {
         const at = syncTiming.now();
         lastPush.set(HOME(), at);
         if (send.some((c) => periodic(c.path))) { lastPeriodicTry.set(HOME(), at); if (ok) lastPeriodic.set(HOME(), at); }
       };
-      if (r.status === 429) { pushed(false); saveState(st); return false; } // over the Worker's budget: later
+      if (r.status === 429) { pushed(false); if (dirty) saveState(st); return false; } // over the Worker's budget: later
       if (r.status === 200) {
         recordCommitted(st, send, r.json.files); pushed(true); saveState(st);
         if (send.some((c) => /^(?:policies|memory|knowledge|agents|decisions\/closed|reports)\//.test(c.path))) {
@@ -517,7 +525,7 @@ export async function commitPush(msg: string, opts: { force?: boolean } = {}): P
         }
         return true;
       }
-      if (r.status !== 409) { console.error(`sync: commit rejected ${r.status}: ${JSON.stringify(r.json).slice(0, 300)}`); saveState(st); return false; }
+      if (r.status !== 409) { console.error(`sync: commit rejected ${r.status}: ${JSON.stringify(r.json).slice(0, 300)}`); if (dirty) saveState(st); return false; }
       const conflicts: string[] = r.json.conflicts ?? [];
       const { ok, lost, seen } = await _pull(st, t);
       if (!ok) return false;

@@ -113,7 +113,7 @@ beforeAll(() => {
     port: 0,
     fetch(req, s) { return s.upgrade(req, { data: null }) ? undefined : new Response("no", { status: 400 }); },
     websocket: {
-      open(ws) { sockets.push(ws); ws.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 200 } })); },
+      open(ws) { sockets.push(ws); ws.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 50 } })); },
       message(ws, raw) {
         const p = JSON.parse(String(raw));
         if (p.op === 1) { heartbeats++; ws.send(JSON.stringify({ op: 11 })); }
@@ -140,7 +140,7 @@ beforeAll(() => {
   process.env.NOOB_MODEL = "claude-opus-5-6";
   mkdirSync(P("journal"), { recursive: true });
   writeFileSync(P("settings.json"), JSON.stringify({ discord: { enabled: true, guilds: [{ id: G, name: "NSH", channels: [CH, FORUM] }], daily_limit: 5 } }));
-  stop = superviseDiscord("test-host", async (fn) => fn(), 60_000);
+  stop = superviseDiscord("test-host", async (fn) => fn(), 60_000, { debounceMs: 50, recheckMs: 50 });
 });
 
 afterAll(() => {
@@ -188,6 +188,7 @@ test("Discord end to end: connected, watched messages → one standing task → 
   expect(readState().seen[q]?.replied).toBe(id);
   // once per message
   await expect(replyCmd(live, { channel: CH, message: q, text: "again https://x.y", evidence: "https://x.y" }, "test-host")).rejects.toThrow(/already answered/);
+  await until(() => heartbeats > 0);
   expect(heartbeats).toBeGreaterThan(0);
   expect(digest(false)).toContain("No new"); // the reply itself is not spooled (bot's own message)
   // finished, then a new message: the same task again, as new work and not as that run sent back

@@ -413,7 +413,9 @@ function connectLoop(host: string, token: string, onSpool: () => void, WS: typeo
 
 /** Runs on the primary: every minute re-reads the settings, (re)connects or disconnects, and hands new messages to
  *  the standing task (a few seconds after a burst). */
-export function superviseDiscord(host: string, hub: (fn: () => string | null) => Promise<unknown>, every = 60_000): () => void {
+export function superviseDiscord(host: string, hub: (fn: () => string | null) => Promise<unknown>, every = 60_000, opts: { debounceMs?: number; recheckMs?: number } = {}): () => void {
+  const debounceMs = opts.debounceMs ?? 5_000;
+  const recheckMs = opts.recheckMs ?? 10_000;
   let running: { sig: string; stop: () => void } | undefined, handing = false, soon: ReturnType<typeof setTimeout> | undefined;
   const handOver = async () => {
     if (handing) return;
@@ -422,7 +424,7 @@ export function superviseDiscord(host: string, hub: (fn: () => string | null) =>
     handing = true;
     try { await hub(() => flush(host)); } catch (e) { journal(host, `⚠️ Discord batch: ${e}`); } finally { handing = false; }
   };
-  const kick = () => { clearTimeout(soon); soon = setTimeout(() => void handOver(), 5_000); };
+  const kick = () => { clearTimeout(soon); soon = setTimeout(() => void handOver(), debounceMs); };
   const tick = async () => {
     const cfg = loadConfig();
     const on = discordOn(cfg);
@@ -436,7 +438,7 @@ export function superviseDiscord(host: string, hub: (fn: () => string | null) =>
   };
   void tick();
   const timer = setInterval(() => void tick(), every);
-  const fast = setInterval(() => void handOver(), 10_000);
+  const fast = setInterval(() => void handOver(), recheckMs);
   return () => { clearInterval(timer); clearInterval(fast); clearTimeout(soon); running?.stop(); };
 }
 

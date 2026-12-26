@@ -29,7 +29,7 @@ describe("keyboard", () => {
     expect(attempts[0].startsWith("local:")).toBe(true);
   });
 
-  for (const delay of [0, 4000]) test(`a delivery receipt clears the local bubble when the lost response takes ${delay}ms`, async () => {
+  for (const delay of [0, 500]) test(`a delivery receipt clears the local bubble when the lost response takes ${delay}ms`, async () => {
     let receipt: any = null;
     const app = await open("./App.tsx", { ...desk, network: {
       ...hub([]),
@@ -44,7 +44,7 @@ describe("keyboard", () => {
     await app.type("id:composer", "receipt regression");
     await app.submit("id:composer");
     await app.waitUntil(() => receipt !== null, { timeout: 8000 });
-    await app.wait(7500); // covers feed replay both before and after the POST failure
+    await app.wait(1200); // covers feed replay both before and after the POST failure
     expect(app.shows("Couldn’t send")).toBe(false);
     expect(app.count("text:receipt regression")).toBe(1);
     expect(app.requests().filter((r) => r.method === "POST" && r.url.endsWith("/api/messages")).length).toBe(1);
@@ -61,7 +61,7 @@ describe("keyboard", () => {
     await app.press("id:recall-send");
     await app.waitUntil(() => app.value("id:composer") === "发错了");
     await app.waitUntil(() => app.count("id:composer-sweep") === 0, { timeout: 3000 }); // nothing is under way any more
-    await app.wait(6000);
+    await app.wait(900);
     expect(posts.length).toBe(0);
   });
 
@@ -105,7 +105,7 @@ describe("keyboard", () => {
 
   test("Enter sends from the composer", async () => {
     const posts: { text: string; reply_to?: string }[] = [];
-    const app = await open("./App.tsx", { ...desk, network: hub(posts) });
+    const app = await open("./App.tsx", { ...desk, storage: { ...STORAGE, "hub.test.undoMs": "5000" }, network: hub(posts) });
     await app.waitFor("id:composer");
     await app.type("id:composer", "看一下日志");
     await app.submit("id:composer");

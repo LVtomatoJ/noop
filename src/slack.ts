@@ -602,7 +602,9 @@ function connectLoop(cfg: Cfg, host: string, tok: { app: string; user: string },
  *  the settings again, (re)connects when Slack was turned on or the tokens changed, disconnects when turned off, and
  *  hands waiting messages to the Slack task. Shared keys are fetched only while Slack is on and not connected, so
  *  tokens pasted in Settings are picked up within a minute or two (the shared-key cache lasts a minute). */
-export function superviseSlack(host: string, hub: (fn: () => void) => Promise<unknown>, every = 60_000): () => void {
+export function superviseSlack(host: string, hub: (fn: () => void) => Promise<unknown>, every = 60_000, opts: { debounceMs?: number; recheckMs?: number } = {}): () => void {
+  const debounceMs = opts.debounceMs ?? DEBOUNCE_MS;
+  const recheckMs = opts.recheckMs ?? RECHECK_MS;
   let running: { sig: string; stop: () => void } | undefined;
   // Messages are pushed by Slack in real time; hand them over within seconds instead of waiting for the minute tick
   // (owner, T-12884). A short debounce groups a burst ("你好" then the question) into one run. While the Slack task is
@@ -615,7 +617,7 @@ export function superviseSlack(host: string, hub: (fn: () => void) => Promise<un
     handing = true;
     try { await hub(() => flush(loadConfig(), host)); } catch (e) { journal(host, `⚠️ Slack batch: ${e}`); } finally { handing = false; }
   };
-  const kick = () => { clearTimeout(soon); soon = setTimeout(() => void handOver(), DEBOUNCE_MS); };
+  const kick = () => { clearTimeout(soon); soon = setTimeout(() => void handOver(), debounceMs); };
   const tick = async () => {
     const cfg = loadConfig();
     const on = slackOn(cfg.slack);
@@ -631,7 +633,7 @@ export function superviseSlack(host: string, hub: (fn: () => void) => Promise<un
   };
   void tick();
   const timer = setInterval(() => void tick(), every);
-  const fast = setInterval(() => void handOver(), Math.min(every, RECHECK_MS));
+  const fast = setInterval(() => void handOver(), Math.min(every, recheckMs));
   return () => { clearInterval(timer); clearInterval(fast); clearTimeout(soon); running?.stop(); };
 }
 

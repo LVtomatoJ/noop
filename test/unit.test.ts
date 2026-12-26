@@ -362,7 +362,7 @@ test("a release's test suite that never exits is stopped at its deadline, childr
   const { runWithDeadline } = await import("../src/setup");
   // 2026-12-07: a hung `bun test` held self-update, and with it the heartbeat, for 35 h
   const started = Date.now();
-  const hung = await runWithDeadline(["sh", "-c", "echo started; sleep 30 & wait"], tmpdir(), 2_000);
+  const hung = await runWithDeadline(["sh", "-c", "echo started; sleep 30 & wait"], tmpdir(), 500);
   expect(hung.timedOut).toBe(true);
   expect(hung.exitCode).not.toBe(0);
   expect(hung.stdout).toContain("started");

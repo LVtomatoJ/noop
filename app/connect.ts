@@ -10,7 +10,10 @@ import { revealed, PRIVATE_KEY } from "./settings/parts";
 // Email sign-in code length (cloud/src/index.ts CODE_LEN): letters and digits, case-insensitive.
 export const CODE_LEN = 8;
 
-export type Config = { url: string; token: string };
+/** RFC 2606 `.test` hostnames exist only in automated tests; never active for real hubs or the demo. */
+const isTestHost = (url: string) => /^https?:\/\/[^/]+\.test(?::\d+)?(?:\/|$)/i.test(url);
+export type TestTimers = { retryMs?: number; undoMs?: number };
+export type Config = { url: string; token: string; testTimers?: TestTimers };
 /** `token` holds the login session (sent as `Bearer`, and `?token=` on the WebSocket and media URLs). */
 export const KEYS = { url: "hub.url", token: "hub.token", email: "hub.email", theme: "hub.theme", seen: "hub.lastSeen", notifyOff: "hub.notifyOff", draft: "hub.draft", drafts: "hub.drafts", home: "hub.home" };
 /** iOS and Android draw the pages' headers (title, back, swipe back); the desktops and the web show the app's. */
@@ -67,7 +70,13 @@ export async function loadConfig(): Promise<Boot> {
   }
   const suggested = url || page.origin || "";
   const email = (await Storage.getItem(KEYS.email)) ?? "";
-  return { config: url && token ? { url: normalizeUrl(url), token } : null, suggested, served: !!page.origin, email, ref: page.ref ?? null };
+  let testTimers: TestTimers | undefined;
+  if (url && token && isTestHost(url)) {
+    const num = async (k: string) => { const v = Number(await Storage.getItem(k)); return Number.isFinite(v) && v > 0 ? v : undefined; };
+    const [retryMs, undoMs] = await Promise.all([num("hub.test.retryMs"), num("hub.test.undoMs")]);
+    if (retryMs || undoMs) testTimers = { ...(retryMs ? { retryMs } : {}), ...(undoMs ? { undoMs } : {}) };
+  }
+  return { config: url && token ? { url: normalizeUrl(url), token, ...(testTimers ? { testTimers } : {}) } : null, suggested, served: !!page.origin, email, ref: page.ref ?? null };
 }
 
 /** Where the real session waits while the owner looks around the demo, so one tap brings it back. */
@@ -155,6 +164,8 @@ export function createHub(cfg: Config) {
     }
   }
 
+  const testTimers = isTestHost(cfg.url) ? cfg.testTimers : undefined;
+  const retryMs = testTimers?.retryMs ?? 3000;
   function stream() {
     if (disposed || untracked(conn) === "unauthorized") return;
     const ws = openSocket(wsUrl(cfg.url, cfg.token));
@@ -184,7 +195,7 @@ export function createHub(cfg: Config) {
       retry = setTimeout(async () => {
         await loadFeed();
         stream();
-      }, 3000);
+      }, retryMs);
     };
   }
 
@@ -285,5 +296,5 @@ export function createHub(cfg: Config) {
     clearTimeout(retry);
     socket?.close();
   };
-  return { events, status, conn, blockedIp, loaded, send, settings, api, logout, dispose, cfg };
+  return { events, status, conn, blockedIp, loaded, send, settings, api, logout, dispose, cfg, testTimers };
 }

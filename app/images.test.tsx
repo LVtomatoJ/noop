@@ -450,7 +450,7 @@ describe("images", () => {
     await app.press("id:send"); // an image alone can be sent
     await app.keyboard.press("mod+z");
     expect(app.count("id:attachment")).toBe(1);
-    await app.wait(6000);
+    await app.wait(900);
     expect(uploads.length).toBe(0);
     expect(posts.length).toBe(0);
   });

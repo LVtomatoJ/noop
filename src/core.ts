@@ -26,7 +26,7 @@ export const DATA = resolve((process.env.HUB_DATA || join(HOME_DIR, "data")).rep
 export const ROOT = DATA;
 export const P = (...p: string[]) => join(DATA, ...p);
 // sync state (noop.toml, sync.json) lives in HOME_DIR; a custom HUB_DATA (tests, extra mirrors) keeps its own next to it
-sync.setSyncData(DATA, process.env.HUB_DATA && !process.env.NOOB_HOME ? dirname(DATA) : HOME_DIR);
+sync.initSyncData(DATA, process.env.HUB_DATA && !process.env.NOOB_HOME ? dirname(DATA) : HOME_DIR);
 
 // ------------------------------------------------------------------ config
 export type Cfg = Record<string, any>;

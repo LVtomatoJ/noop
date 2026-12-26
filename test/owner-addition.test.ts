@@ -198,9 +198,38 @@ const cases: Record<string, string> = {
     assert.match(readDoc(file("inbox", "T-9607")).body, /> try the other way/);`,
 };
 
-for (const [name, body] of Object.entries(cases)) test(name, () => {
-  const proc = Bun.spawnSync([process.execPath, "--preload", "./test/preload.ts", "--eval", `${setup}${body}\n    process.exit(0);`],
-    { cwd: resolve(import.meta.dir, ".."), stdout: "pipe", stderr: "pipe", timeout: 90_000 });
-  expect(proc.stderr.toString()).toBe("");
-  expect(proc.exitCode).toBe(0);
+// Run the isolated child processes with bounded concurrency instead of sequentially.
+const root = resolve(import.meta.dir, "..");
+const runCase = async (body: string) => {
+  const proc = Bun.spawn([process.execPath, "--preload", "./test/preload.ts", "--eval", `${setup}${body}\n    process.exit(0);`],
+    { cwd: root, stdout: "pipe", stderr: "pipe" });
+  const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 90_000);
+  try {
+    const [code, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+    return { code, stderr };
+  } finally { clearTimeout(timer); }
+};
+const pending = new Map<string, Promise<{ code: number; stderr: string }>>();
+const entries = Object.entries(cases);
+let started = false;
+function startPool() {
+  if (started) return;
+  started = true;
+  let next = 0;
+  const resolvers = new Map<string, (r: { code: number; stderr: string }) => void>();
+  for (const [name] of entries) pending.set(name, new Promise((res) => resolvers.set(name, res)));
+  const worker = async () => {
+    while (next < entries.length) {
+      const [name, body] = entries[next++]!;
+      resolvers.get(name)!(await runCase(body));
+    }
+  };
+  for (let i = 0; i < Math.min(6, entries.length); i++) void worker();
+}
+
+for (const [name] of entries) test(name, async () => {
+  startPool();
+  const res = await pending.get(name)!;
+  expect(res.stderr).toBe("");
+  expect(res.code).toBe(0);
 }, 120_000);

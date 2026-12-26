@@ -69,6 +69,7 @@ const sockets = new Set<Sock>();
 /** Owner clients that asked for status frames get the dashboard pushed, as the Cloudflare hub does; without it their
  * badge and "waiting for you" list would only change on reconnect. Change-detected, so a quiet hub sends nothing. */
 const STATUS_PUSH_MS = 5_000;
+let statusPushMs = STATUS_PUSH_MS;
 let statusPushed = "";
 let statusTimer: ReturnType<typeof setInterval> | null = null;
 async function pushStatus(force = false) {
@@ -848,7 +849,9 @@ export function readDataFile(path: string, root = DATA) {
   } catch { return undefined; }
 }
 
-export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
+export function startServer(cfg: Cfg, onOwnerTask: OwnerTask, opts: { statusPushMs?: number } = {}) {
+  statusPushMs = opts.statusPushMs ?? STATUS_PUSH_MS;
+  if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
   if (process.env.NODE_ENV !== "test") void ensureWebClient(); // served as soon as it lands
   const s = cfg.server ?? {};
   if (s.enabled === false) return;
@@ -1058,7 +1061,7 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         sockets.add(ws);
         if (!ws.data?.status) return;
         void pushStatus(true); // the dashboard as of now (even unchanged), then on every change while this client watches
-        statusTimer ??= setInterval(pushStatus, STATUS_PUSH_MS);
+        statusTimer ??= setInterval(pushStatus, statusPushMs);
       },
       close(ws) { sockets.delete(ws); void pushStatus(); }, // the last watcher leaving also stops the timer
       message(ws, m) { if (m === "ping") ws.send("pong"); }, // the app's heartbeat (the cloud hub auto-answers it)

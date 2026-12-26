@@ -15,52 +15,46 @@ cd "$W/data"
 cat > "$W/fake-agent" <<'F'
 #!/usr/bin/env bash
 p=$(cat)
-if grep -q "You are the owner.s JUDGE" <<<"$p"; then echo '```json
-{"verdict":"hold","reason":"new taste call"}
-```'; exit; fi
-if grep -q "You place tasks for an AI agent fleet" <<<"$p"; then
-  test ! -e "$NOOB_HOME/noplan" || { echo '```json
-{}
-```'; exit; }
-  echo '```json'; grep -oE '^- T-[0-9]+' <<<"$p" | sed 's/^- //' | awk 'BEGIN{printf "{"} {printf "%s\"%s\": {\"requires\": \"\", \"cli\": \"claude\", \"difficulty\": \"normal\", \"channels\": [\"website\"]}", (NR>1?",":""), $0} END{print "}"}'; echo '```'; exit
+case "$p" in
+  *"You are the owner"*"JUDGE"*)
+    printf '```json\n{"verdict":"hold","reason":"new taste call"}\n```\n'; exit ;;
+  *"You place tasks for an AI agent fleet"*)
+    [ ! -e "$NOOB_HOME/noplan" ] || { printf '```json\n{}\n```\n'; exit; }
+    printf '```json\n'
+    grep -oE '^- T-[0-9]+' <<<"$p" | sed 's/^- //' | awk 'BEGIN{printf "{"} {printf "%s\"%s\": {\"requires\": \"\", \"cli\": \"claude\", \"difficulty\": \"normal\", \"channels\": [\"website\"]}", (NR>1?",":""), $0} END{print "}"}'
+    printf '```\n'; exit ;;
+  *"Decision D-"*)
+    printf '```json\n{"status":"done","summary":"followed owner decision"}\n```\n'; exit ;;
+esac
+if [[ $p =~ (^|$'\n')#\ Task\ (T-[0-9]+):\ SPLIT ]] && [[ $p != *"Results from delegated subtasks"* ]]; then
+  printf '\n\n## Owner follow-up\n> and a third part\n' >> "$HUB_DATA/tasks/active/${BASH_REMATCH[2]}.md" # written while this runs
+  printf '```json\n{"status":"delegated","summary":"split in two","followups":[{"title":"part one"},{"title":"part two"}]}\n```\n'
+elif [[ $p =~ (^|$'\n')#\ Task\ T-[0-9]+:\ part ]]; then
+  printf '```json\n{"status":"done","summary":"part finished"}\n```\n'
+elif [[ $p =~ (^|$'\n')#\ Task\ T-[0-9]+:\ sweep ]]; then
+  printf '```json\n{"status":"done","summary":"no changes","channels":["docs"]}\n```\n'
+elif [[ $p =~ (^|$'\n')#\ Task\ T-[0-9]+:\ ASKSITE ]]; then
+  printf '```json\n{"status":"needs_decision","summary":"prepared","question":"Change the site?","options":["A: yes","B: no"],"channels":["website"]}\n```\n'
+elif [[ $p =~ (^|$'\n')#\ Task\ T-[0-9]+:\ FINDS ]]; then
+  printf '```json\n{"status":"done","summary":"found one","followups":[{"title":"part of the site"}]}\n```\n'
+elif [[ $p =~ (^|$'\n')#\ Task\ T-[0-9]+:\ BREAKS ]]; then
+  printf '```json\n{"status":"failed","summary":"the source is gone"}\n```\n'
+elif [[ $p =~ (^|$'\n')#\ Task\ T-[0-9]+:\ LATER ]]; then
+  printf '```json\n{"status":"waiting","summary":"not out yet","waiting_on":"the release","wait_kind":"human"}\n```\n'
+elif [[ $p =~ (^|$'\n')#\ Task\ T-[0-9]+:\ ASKME ]]; then
+  printf '```json\n{"status":"needs_decision","summary":"prepared","question":"Ship it?","options":["A: yes","B: no"],"recommendation":"A","lessons":["owner likes options"]}\n```\n'
+else
+  printf '```json\n{"status":"done","summary":"did it","followups":[{"title":"child task"}]}\n```\n'
 fi
-if grep -q "Decision D-" <<<"$p"; then echo '```json
-{"status":"done","summary":"followed owner decision"}
-```'
-elif grep -q "^# Task T-[0-9]*: SPLIT" <<<"$p" && ! grep -q "Results from delegated subtasks" <<<"$p"; then
-  printf '\n\n## Owner follow-up\n> and a third part\n' >> "$HUB_DATA/tasks/active/$(grep -oE '^# Task T-[0-9]+' <<<"$p" | grep -oE 'T-[0-9]+' | head -1).md" # written while this runs
-  echo '```json
-{"status":"delegated","summary":"split in two","followups":[{"title":"part one"},{"title":"part two"}]}
-```'
-elif grep -q "^# Task T-[0-9]*: part" <<<"$p"; then echo '```json
-{"status":"done","summary":"part finished"}
-```'
-elif grep -q "^# Task T-[0-9]*: sweep" <<<"$p"; then echo '```json
-{"status":"done","summary":"no changes","channels":["docs"]}
-```'
-elif grep -q "^# Task T-[0-9]*: ASKSITE" <<<"$p"; then echo '```json
-{"status":"needs_decision","summary":"prepared","question":"Change the site?","options":["A: yes","B: no"],"channels":["website"]}
-```'
-elif grep -q "^# Task T-[0-9]*: FINDS" <<<"$p"; then echo '```json
-{"status":"done","summary":"found one","followups":[{"title":"part of the site"}]}
-```'
-elif grep -q "^# Task T-[0-9]*: BREAKS" <<<"$p"; then echo '```json
-{"status":"failed","summary":"the source is gone"}
-```'
-elif grep -q "^# Task T-[0-9]*: LATER" <<<"$p"; then echo '```json
-{"status":"waiting","summary":"not out yet","waiting_on":"the release","wait_kind":"human"}
-```'
-elif grep -q "^# Task T-[0-9]*: ASKME" <<<"$p"; then echo '```json
-{"status":"needs_decision","summary":"prepared","question":"Ship it?","options":["A: yes","B: no"],"recommendation":"A","lessons":["owner likes options"]}
-```'
-else echo '```json
-{"status":"done","summary":"did it","followups":[{"title":"child task"}]}
-```'; fi
 F
 chmod +x "$W/fake-agent"
 cat > config.local.toml <<F
 [fleet]
 primary = "pc"
+[server]
+url = ""
+[host]
+max_parallel = 4
 [clis.claude]
 command = ["$W/fake-agent"]
 [judge]
@@ -74,6 +68,9 @@ enabled = false
 disk_min_gb = 0
 disk_min_pct = 0
 disk_hard_min_gb = 0
+mem_min_pct = 1
+load_mid = 99
+load_high = 99
 F
 # judge uses 'claude' binary directly → shim PATH
 mkdir -p "$W/bin"; ln -s "$W/fake-agent" "$W/bin/claude"; export PATH="$W/bin:$PATH"

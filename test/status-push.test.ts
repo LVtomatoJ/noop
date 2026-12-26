@@ -24,17 +24,17 @@ async function connect(url: string) {
     ws,
     frames,
     wait: async (ok: (f: Frame) => boolean) => {
-      for (let i = 0; i < 80; i++) {
+      for (let i = 0; i < 400; i++) {
         const f = frames.find(ok);
         if (f) return f;
-        await Bun.sleep(100);
+        await Bun.sleep(20);
       }
       throw new Error(`no matching frame; got ${JSON.stringify(frames)}`);
     },
   };
 }
 
-const start = () => startServer({ server: { host: "127.0.0.1", port: 0, token: "test" } } as Cfg, async () => {})!;
+const start = () => startServer({ server: { host: "127.0.0.1", port: 0, token: "test" } } as Cfg, async () => {}, { statusPushMs: 40 })!;
 
 test("a v=2 client is pushed the dashboard; a plain client only gets the feed", async () => {
   const server = start();
