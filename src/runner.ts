@@ -11,7 +11,7 @@ import { codexExec, codexMessage, codexTurnError } from "./codex-output";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
-  type Cfg, type PlanItem, HOME_DIR, WORK_DIR, L, P, ROOT, agentActivity, isMemoryArchive, list, readDoc, readPolicies, readIf, unshim, signature, promptStdin,
+  type Cfg, type PlanItem, HOME_DIR, WORK_DIR, L, P, ROOT, agentActivity, isAgentCli, isMemoryArchive, list, readDoc, readPolicies, readIf, unshim, signature, promptStdin,
 } from "./core";
 import { agyDenied, claudeDisallowed } from "./gates";
 import { mergePrompt } from "./merge";
@@ -869,8 +869,7 @@ const ROUTERS = [
 /** One quick structured call for routing (the fastest model available); null when none answered.
  * Uses `onAccounts` so shared keys (Settings → Claude) and account failover apply here just as in chat and judge. */
 export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
-  // the router and judge are one-shot calls built for claude/codex; an agy setting there would spawn codex under agy's account
-  const own = cfg.router?.cli === "claude" || cfg.router?.cli === "codex" ? [{ cli: String(cfg.router.cli), model: String(cfg.router.model ?? "") }] : [];
+  const own = isAgentCli(cfg.router?.cli) ? [{ cli: cfg.router.cli, model: String(cfg.router.model ?? "") }] : [];
   let log = "";
   let result: any = null;
   for (const r of [...own, ...ROUTERS.filter((x) => x.cli !== own[0]?.cli)]) {
@@ -917,13 +916,13 @@ export async function ask(prompt: string, cfg: Cfg, logFile: string): Promise<an
     result = await onAccounts(cfg, cli, async (a) => {
       const env = accountEnv(a);
       const isAgy = cli === "agy";
-      const model = cli === primary && cfg.judge?.model ? cfg.judge.model : isAgy ? AGY_DEFAULT_MODEL : "claude-opus-5-6";
+      const model = cli === primary ? cfg.judge?.model : undefined;
       const effort = cli === primary ? claudeEffort(cfg.judge?.effort) : undefined;
       const cmd = cli === "claude"
-        ? ["claude", "-p", "--output-format", "text", "--model", model, ...(effort ? ["--effort", effort] : []), "--tools", "", ...claudeAuthArgs(env)]
+        ? ["claude", "-p", "--output-format", "text", "--model", model || "claude-opus-5-6", ...(effort ? ["--effort", effort] : []), "--tools", "", ...claudeAuthArgs(env)]
         : isAgy
-          ? ["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands", "--model", model, "--settings", agySettingsJson([], { readOnly: true, apiKey: env.NOOB_AGY_AUTH === "api" })]
-          : [...codexExec(cfg), "-"];
+          ? ["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands", "--model", model || AGY_DEFAULT_MODEL, "--settings", agySettingsJson([], { readOnly: true, apiKey: env.NOOB_AGY_AUTH === "api" })]
+          : [...codexExec(cfg), ...(model ? ["-m", model] : []), "-"];
       const input = promptStdin(isAgy ? agyUserMessage(prompt) : prompt);
       const proc = Bun.spawn(unshim(cmd), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
       input.done();

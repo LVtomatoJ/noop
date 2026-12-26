@@ -18,6 +18,7 @@
 // Guest workers (low-trust shared machines): /api/guest/* and /api/guests/* — see guests.ts.
 // MCP (Claude / ChatGPT connectors): /mcp + OAuth 2.1 at /oauth/* and /.well-known/oauth-* — see mcp.ts and docs/mcp.md.
 // Every other /api/* and /media/* needs Bearer <HUB_TOKEN|session> (or ?token= for WebSocket / <img>).
+import { readObject } from "./request";
 import { DurableObject } from "cloudflare:workers";
 import { b64dec, b64enc, handleFiles, handleReadFiles, initFilesSchema, writeOwnerFile } from "./files";
 import { BACKFILL_DAILY_STEPS, REPORT_INDEX_BYTES, backfillEvents, ensureBackfillCursor, ftsTokens, indexEvent, indexReport, initSearchSchema, isTextReport, searchHub } from "./search";
@@ -998,7 +999,8 @@ export class Hub extends DurableObject<Env> {
     }
     if (p === "/api/host/import" && m === "POST") {
       if (who !== "machine") return json({ error: "forbidden" }, 403);
-      const { table: t, rows, reset } = (await req.json()) as { table: string; rows: Record<string, unknown>[]; reset?: boolean };
+      const { table: t, rows, reset } = await readObject(req) ?? {};
+      if (typeof t !== "string" || !Array.isArray(rows)) return json({ error: "table and rows required" }, 400);
       const known = new Set(this.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name NOT LIKE '%_fts' AND name NOT LIKE '%_fts_%'").toArray().map((r) => r.name as string));
       if (!known.has(t)) return json({ error: "no such table" }, 404);
       this.ctx.storage.transactionSync(() => {
@@ -1045,7 +1047,8 @@ export class Hub extends DurableObject<Env> {
 
     if (p === "/api/messages" && m === "POST") { // the owner's words answer cards: a run that finds the machine key cannot speak for them
       if (who === "machine") return json({ error: "forbidden" }, 403);
-      const { text = "", reply_to, attachments, thread, client_id, channel } = (await req.json()) as { text?: string; reply_to?: string; attachments?: unknown; thread?: unknown; client_id?: unknown; channel?: unknown };
+      const { text = "", reply_to, attachments, thread, client_id, channel } = await readObject(req) ?? {};
+      if (typeof text !== "string" || (reply_to !== undefined && typeof reply_to !== "string")) return json({ error: "bad message" }, 400);
       const room = typeof channel === "string" && channel ? [...listChannelRows(this.mcp.store()), ...this.newChannels()].find((c) => c.slug === channel)?.slug : undefined;
       if (channel !== undefined && channel !== "" && !room) return json({ error: "channel not found" }, 400);
       if (client_id !== undefined && (typeof client_id !== "string" || !/^[\w:-]{1,100}$/.test(client_id)))
@@ -1171,8 +1174,8 @@ export class Hub extends DurableObject<Env> {
     }
     if (p === "/api/tasks/cancel" && m === "POST") { // owner: cancel a task; the primary host acts on it
       if (who === "machine") return json({ error: "forbidden" }, 403);
-      const { id, done } = (await req.json().catch(() => ({}))) as { id?: string; done?: boolean };
-      if (!id || !/^T-[\w]*\d{4}$/.test(id)) return json({ error: "id required" }, 400);
+      const { id, done } = await readObject(req) ?? {};
+      if (typeof id !== "string" || !TASK_ID.test(id)) return json({ error: "id required" }, 400);
       this.toInbox({ type: "cancel", id, done: done === true });
       return json({ ok: true });
     }
@@ -1266,7 +1269,8 @@ export class Hub extends DurableObject<Env> {
     }
     if (p === "/api/settings" && m === "PUT") {
       if (who === "machine") return json({ error: "forbidden" }, 403);
-      const patch = await req.json();
+      const patch = await readObject(req);
+      if (!patch) return json({ error: "expected a JSON object" }, 400);
       this.toInbox({ type: "settings", patch });
       const view = this.get("settings") ?? { current: {} };
       const previousServers = view.current?.mcp_servers;
@@ -1282,8 +1286,8 @@ export class Hub extends DurableObject<Env> {
     }
 
     if (p === "/api/media" && m === "POST") {
-      const f = (await req.formData()).get("file") as File | null;
-      if (!f) return json({ error: "file required" }, 400);
+      const f = (await req.formData().catch(() => null))?.get("file");
+      if (!f || typeof f === "string") return json({ error: "file required" }, 400);
       if (f.size > MAX_MEDIA) return json({ error: "file too large" }, 413);
       const id = `${Date.now()}-${f.name.replace(/[^\w.\-]/g, "_")}`;
       const buf = new Uint8Array(await f.arrayBuffer());
@@ -1303,7 +1307,8 @@ export class Hub extends DurableObject<Env> {
 
     // ---- fleet side
     if (p === "/api/events" && m === "POST") {
-      const e = (await req.json()) as Partial<Ev>;
+      const e = await readObject(req);
+      if (!e) return json({ error: "expected a JSON object" }, 400);
       // over budget, routine fleet chatter is dropped (still in the local journal); what the owner must see still goes through
       if (this.level() === "shed" && sheddable(e)) return json({ dropped: "write budget" });
       // the event id is the idempotency key: a host that never saw the reply (timeout, Worker restart, a retry after a
@@ -1315,7 +1320,9 @@ export class Hub extends DurableObject<Env> {
       return json(this.append(e));
     }
     if (p === "/api/host/state" && m === "PUT") {
-      const { status, settings, inbox } = (await req.json()) as { status?: unknown; settings?: unknown; inbox?: unknown };
+      const body = await readObject(req);
+      if (!body) return json({ error: "expected a JSON object" }, 400);
+      const { status, settings, inbox } = body;
       // over budget the dashboard refreshes at most every 10 minutes
       const shed = this.level() === "shed" && Date.now() - (this.flushed.get("status_at") ?? 0) < 10 * 60_000;
       if (Array.isArray(inbox)) this.set("host_inbox", inbox.filter((x): x is string => typeof x === "string").slice(0, 40));

@@ -102,6 +102,7 @@ let server: ReturnType<typeof Bun.serve>;
 let sockets: any[] = [], identified: any[] = [], heartbeats = 0;
 const posted: { channel: string; body: any }[] = [];
 const realFetch = globalThis.fetch;
+let previousSettings: string | undefined;
 let stop: () => void, seq = 0, nid = 500;
 const until = async (cond: () => boolean, ms = 10_000) => { for (let t = 0; t < ms; t += 20) { if (cond()) return; await Bun.sleep(20); } throw new Error("timed out"); };
 const dispatch = (t: string, d: unknown) => { for (const ws of sockets) ws.send(JSON.stringify({ op: 0, t, s: ++seq, d })); };
@@ -139,6 +140,7 @@ beforeAll(() => {
   process.env.NOOB_DISCORD_BOT_TOKEN = "test-token";
   process.env.NOOB_MODEL = "claude-opus-5-6";
   mkdirSync(P("journal"), { recursive: true });
+  if (existsSync(P("settings.json"))) previousSettings = readFileSync(P("settings.json"), "utf8");
   writeFileSync(P("settings.json"), JSON.stringify({ discord: { enabled: true, guilds: [{ id: G, name: "NSH", channels: [CH, FORUM] }], daily_limit: 5 } }));
   stop = superviseDiscord("test-host", async (fn) => fn(), 60_000);
 });
@@ -147,6 +149,8 @@ afterAll(() => {
   stop?.();
   server?.stop(true);
   globalThis.fetch = realFetch;
+  if (previousSettings === undefined) rmSync(P("settings.json"), { force: true });
+  else writeFileSync(P("settings.json"), previousSettings);
   delete process.env.NOOB_DISCORD_BOT_TOKEN;
   delete process.env.NOOB_MODEL;
 });
@@ -157,6 +161,11 @@ test("Discord end to end: connected, watched messages → one standing task → 
   const v = discordStatus();
   expect(v).toMatchObject({ state: "connected", bot: "noob-bot", app: "app1" });
   expect(v.guilds?.[0]?.channels.map((c) => c.name)).toEqual(["help", "questions"]); // text and forum only
+
+  dispatch("GUILD_ROLE_CREATE", { role: { id: "42", name: "helpers" } });
+  await until(() => readState().roles?.["42"] === "helpers");
+  dispatch("GUILD_ROLE_UPDATE", { role: { id: "42", name: "support" } });
+  await until(() => readState().roles?.["42"] === "support");
 
   const q = say(CH, "How do I set the window title in NSH?");
   say("301", "Forum post: Button press not firing on Linux"); // a thread under the watched forum

@@ -203,6 +203,12 @@ describe("images", () => {
     expect(app.count("id:media-row")).toBe(1); // one carousel, not wrapped rows
   });
 
+  test("dropping a text file attaches it as a document", async () => {
+    const app = await chat({ ...desk, network: withUploads([], []) });
+    await app.dropFiles("id:drop-window", [`file://${here("fixtures/notes.txt")}`]);
+    await app.waitFor("label:notes.md");
+  });
+
   test("a composer thumbnail opens the full-size viewer, pages through the attached images, and still removes", async () => {
     const app = await chat({ ...desk, network: withUploads([], []) });
     await app.dropFiles("id:drop-window", [`file://${here("icon.png")}`]);
@@ -281,6 +287,7 @@ describe("images", () => {
     expect(app.shows("label:notes.md")).toBe(true);
     await app.type("id:composer", "读一下");
     await app.submit("id:composer");
+    await app.waitFor("label:Open notes.md");
     await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
     expect(posts[0].attachments?.length).toBe(1);
   });

@@ -1,4 +1,5 @@
 // Decisions: agent asks → AI judge (owner's precedents & principles) → only unprecedented taste calls reach the owner.
+import { homedir } from "node:os";
 import { existsSync, unlinkSync, appendFileSync, writeFileSync } from "node:fs";
 import {
   type Cfg, L, P, agentName, journal, list, newTask, nextId, now, precedents, readPolicies, readMemory, readDoc, readTail, today, writeDoc,
@@ -437,7 +438,7 @@ function repoSlug(taskId?: string): string | null {
   for (const st of ["active", "waiting", "inbox", "done", "blocked"]) {
     const f = P("tasks", st, `${taskId}.md`);
     if (!existsSync(f)) continue;
-    const repo = (readDoc(f).meta.repo ?? "").replace(/^~/, process.env.HOME ?? "");
+    const repo = (readDoc(f).meta.repo ?? "").replace(/^~/, homedir());
     if (!repo || !existsSync(repo)) return null;
     const r = Bun.spawnSync(["git", "-C", repo, "remote", "get-url", "origin"], { stdout: "pipe" });
     return r.stdout.toString().trim().match(/github\.com[:/]([\w.-]+\/[\w.-]+?)(\.git)?$/)?.[1] ?? null;

@@ -37,15 +37,15 @@ export function McpRows(props: { settings: Settings }) {
     if (!st.saving() && (await st.load())) await st.save({ mcp_servers: list().map((s) => s.name === name ? { ...s, enabled } : s) });
   };
   const missing = (s: McpServer) => st.secrets() ? mcpVars(s).filter((v) => !st.secrets()!.some((k) => k.name === v)) : [];
-  void st.loadOAuth();
+  const auth = st.watchOAuth();
   const signedIn = (name: string) => st.oauth()?.some((o) => o.name === name && o.signed_in);
   const busy = signal("");
   const authorize = async (name: string) => {
-    if (busy() || st.oauthBusy() || st.saving()) return;
+    if (busy() || st.saving()) return;
     busy.set(name);
     try {
-      if (signedIn(name)) await st.signOut(name);
-      else await st.signIn(name);
+      if (signedIn(name)) await auth.signOut(name);
+      else await auth.signIn(name);
     } finally { busy.set(""); }
   };
   return (

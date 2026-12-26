@@ -2,6 +2,7 @@
 // in-memory hub instead of a Worker: a small simulated fleet with tasks, cards, projects, automations, skills and files. Nothing leaves
 // the device, so it serves App Store review, screenshots and UI work without anyone's real server.
 // `scripts/demo-server.ts` serves the same hub over HTTP and WebSocket for local development of the real network path.
+import { EDITABLE, readable, validPath } from "./file-paths";
 import { settles } from "./answers";
 import type { Block } from "./blocks";
 import { L } from "./i18n";
@@ -361,6 +362,8 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
       return [decodeURIComponent(k), decodeURIComponent(v.replace(/\+/g, " "))] as const;
     }));
     const q = (k: string) => params.get(k) ?? "";
+    if ((method === "PUT" && p === "/api/settings" || method === "POST" && p === "/api/messages") &&
+      (!body || typeof body !== "object" || Array.isArray(body))) return { status: 400, data: { error: "expected a JSON object" } };
     const b = (body ?? {}) as Record<string, unknown>;
     if (p.startsWith("/media/")) {
       const doc = docs.get(p);
@@ -381,7 +384,8 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
       }
       case "GET /api/status": return ok(status());
       case "POST /api/messages": {
-        const text = String(b.text ?? "");
+        const { text = "", reply_to } = b;
+        if (typeof text !== "string" || (reply_to !== undefined && typeof reply_to !== "string")) return { status: 400, data: { error: "bad message" } };
         const prior = b.client_id ? events.find((e) => e.client_id === b.client_id) : undefined;
         if (prior) return ok(prior);
         const ev = say({ from: "owner", kind: "owner", text, ...(b.reply_to ? { ref: String(b.reply_to) } : {}), ...(b.client_id ? { client_id: String(b.client_id) } : {}),
@@ -520,12 +524,19 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
         return f ? ok({ path: q("path"), content: f.content, size: f.content.length, updated: f.updated, version: f.version ?? 1 }) : notFound;
       }
       case "GET /api/files/history": {
-        const path = q("path"), f = files.get(path);
+        const path = q("path");
+        if (!validPath(path)) return { status: 400, data: { error: "path required" } };
+        if (!readable(path)) return { status: 403, data: { error: "path not readable" } };
+        const f = files.get(path);
         const all = past.get(path) ?? (f ? [{ seq: 1, version: f.version ?? 1, ts: f.updated, by: f.by ?? "studio", msg: "", content: f.content }] : []);
         return ok({ history: all.slice(0, Number(q("limit")) || 50).map(({ content, ...h }) => ({ ...h, hash: String(h.seq), deleted: false, size: content.length, ...(q("content") === "1" ? { content: btoa(String.fromCharCode(...new TextEncoder().encode(content))) } : {}) })) });
       }
       case "POST /api/files/revert": {
-        const path = String(b.path ?? ""), h = past.get(path)?.find((x) => x.seq === Number(b.seq)), f = files.get(path);
+        const path = b.path;
+        if (!validPath(path) || !EDITABLE.test(path)) return { status: 400, data: { error: "this file cannot be edited here" } };
+        const bySeq = Number.isInteger(b.seq) && Number(b.seq) > 0, byVer = Number.isInteger(b.version) && Number(b.version) >= 0;
+        if (!bySeq && !byVer) return { status: 400, data: { error: "{path, seq|version} required" } };
+        const h = past.get(path)?.find((x) => bySeq ? x.seq === b.seq : x.version === b.version), f = files.get(path);
         if (!h || !f) return notFound;
         files.set(path, { ...f, content: h.content, updated: iso(), version: (f.version ?? 1) + 1, by: "owner" });
         past.set(path, [{ ...h, seq: ++seq, version: (f.version ?? 1) + 1, ts: iso(), by: "owner", msg: "" }, ...past.get(path)!]);
@@ -540,7 +551,7 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
       }
       case "POST /api/files/write": {
         const path = String(b.path ?? ""), old = files.get(path);
-        if (!/^(?:policies|memory|knowledge)\/.+\.md$/.test(path) || typeof b.content !== "string" || !b.content.trim()) return { status: 400, data: { error: "this file cannot be edited here" } };
+        if (!validPath(path) || !EDITABLE.test(path) || typeof b.content !== "string" || !b.content.trim()) return { status: 400, data: { error: "this file cannot be edited here" } };
         const live = old ? old.version ?? 1 : 0;
         if (Number(b.version ?? 0) !== live) return { status: 409, data: { error: "the file changed meanwhile", version: live } };
         if (old && !past.has(path)) past.set(path, [{ seq: ++seq, version: live, ts: old.updated, by: old.by ?? "studio", msg: "", content: old.content }]);
@@ -585,7 +596,7 @@ export async function hubFetch(url: string, init?: Init): Promise<Res> {
     ok: r.status >= 200 && r.status < 300, status: r.status,
     json: async () => (r.text !== undefined ? JSON.parse(r.text) : r.data),
     text: async () => text,
-    arrayBuffer: async () => Uint8Array.from(text, (c) => c.charCodeAt(0) & 0xff).buffer as ArrayBuffer,
+    arrayBuffer: async () => new TextEncoder().encode(text).buffer as ArrayBuffer,
   };
 }
 

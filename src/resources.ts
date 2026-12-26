@@ -2,7 +2,7 @@
 // Everything here is deterministic code — agents never decide to delete things on their own.
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import { availableParallelism, cpus, freemem, homedir, loadavg, tmpdir, totalmem } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { $ } from "bun";
 import { type Cfg, L, P, WORK_DIR, homeDir, journal } from "./core";
 
@@ -514,8 +514,11 @@ export type ScratchVerdict = "keep-open-task" | "keep-busy" | "keep-recent" | "k
 /** Decide one scratch dir. Pure over its inputs apart from the git probe, so the rules are testable. */
 export async function judgeScratch(dir: string, o: { open: Set<string>; busy: Set<string>; idleDays: number; minIdleDays: number;
   closedIdleDays: number; staleDays?: number; treeIdleDays?: (d: string) => number; hasWork?: (d: string) => Promise<ScratchWork | boolean> }): Promise<ScratchVerdict> {
-  const name = dir.split("/").pop() ?? "";
-  if ([...o.busy].some((b) => b === dir || b.startsWith(dir + "/"))) return "keep-busy";
+  const name = basename(dir);
+  for (const busy of o.busy) {
+    const path = relative(dir, busy);
+    if (path !== ".." && !path.startsWith(".." + sep) && !isAbsolute(path)) return "keep-busy";
+  }
   const ids = taskIdsInName(name);
   if (ids.some((id) => o.open.has(id))) return "keep-open-task";
   // a dir named after a closed task goes after a short grace; an unnamed one (shared per-repo checkout) must idle longer
@@ -561,7 +564,7 @@ export async function reapScratch(cfg: Cfg, busyRepos: Set<string>, force = fals
   const start = Date.now();
   for (let n = 0; pass.dirs.length && (force || n === 0 || Date.now() - start < budgetMs); n++) { // at least one per tick
     const dir = pass.dirs.shift()!;
-    const name = dir.split("/").pop() ?? "";
+    const name = basename(dir);
     try {
       // symlinks are left alone
       if (name.startsWith(".") || !existsSync(dir)) continue;

@@ -12,6 +12,14 @@ test("either spelling of a variable fills the other, and never overwrites it", (
   expect(bothNames({ NOOP_HOME: "/old", NOOB_HOME: "/new" })).toEqual({ NOOP_HOME: "/old", NOOB_HOME: "/new" });
 });
 
+test("noob decide without a card id prints usage", () => {
+  const r = Bun.spawnSync([process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "decide"], {
+    env: { ...process.env, NOOB_TASK: undefined, NOOP_TASK: undefined, HUB_SYNC: "local" },
+  });
+  expect(r.exitCode).toBe(1);
+  expect(r.stderr.toString()).toContain("usage: noob decide");
+});
+
 // shell scripts: Windows starts the .cmd beside them
 test.skipIf(process.platform === "win32")("a run cannot answer the owner's cards by using the old command or the old variable", () => {
   for (const cmd of ["noob", "noop", "hub"]) for (const task of ["NOOB_TASK", "NOOP_TASK"]) {

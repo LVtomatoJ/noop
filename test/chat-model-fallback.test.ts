@@ -23,5 +23,5 @@ test("a failing chat model hands the conversation to the next one, replaying ear
 
 test("when every model fails the error reaches the caller", async () => {
   const conv = await new FallbackModel([fake("a", 1, []), fake("b", 1, [])]).open("sys");
-  expect(conv.send("x")).rejects.toThrow("model timeout");
+  await expect(conv.send("x")).rejects.toThrow("model timeout");
 });

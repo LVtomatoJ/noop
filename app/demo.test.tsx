@@ -1,5 +1,5 @@
 import { describe, expect, open, test } from "nsh/test";
-import { createDemoHub, isDemo } from "./demo";
+import { createDemoHub, DEMO_URL, hubFetch, isDemo } from "./demo";
 
 describe("demo server", () => {
   test("demo addresses are recognised, real ones are not", () => {
@@ -32,6 +32,30 @@ describe("demo server", () => {
     expect(hub.status().decisions.map((d) => d.id)).toEqual(["P-0007"]);
     await hub.handle("POST", "/api/messages", { text: "P-0007 1" });
     expect(hub.status().decisions).toEqual([]);
+  });
+
+  test("history and revert respect the owner file permissions", async () => {
+    const hub = createDemoHub();
+    expect((await hub.handle("GET", "/api/files/history?path=config.toml&content=1")).status).toBe(403);
+    expect((await hub.handle("GET", "/api/files/history?path=reports/2026-weekly.md")).status).toBe(200);
+    expect((await hub.handle("POST", "/api/files/revert", { path: "reports/2026-weekly.md", seq: 1 })).status).toBe(400);
+    expect((await hub.handle("GET", "/api/files/history?path=memory/../a.md")).status).toBe(400);
+    const path = "memory/preview.md";
+    expect((await hub.handle("POST", "/api/files/revert", { path })).status).toBe(400);
+    await hub.handle("POST", "/api/files/write", { path, content: "one" });
+    await hub.handle("POST", "/api/files/write", { path, content: "two", version: 1 });
+    expect((await hub.handle("POST", "/api/files/revert", { path, version: 1 })).status).toBe(200);
+    expect((await hub.handle("GET", "/api/files/read?path=" + path)).data).toMatchObject({ content: "one" });
+  });
+
+  test("demo responses keep Unicode when read as bytes and reject malformed JSON", async () => {
+    const path = "memory/utf8.md", content = "你好 🌍";
+    const post = { method: "POST", body: JSON.stringify({ path, content }) };
+    await hubFetch(DEMO_URL + "/api/files/write", post);
+    const response = await hubFetch(DEMO_URL + "/api/files/read?path=" + path);
+    expect(JSON.parse(new TextDecoder().decode(await response.arrayBuffer())).content).toBe(content);
+    expect((await hubFetch(DEMO_URL + "/api/messages", { method: "POST", body: "{" })).status).toBe(400);
+    expect((await hubFetch(DEMO_URL + "/api/settings", { method: "PUT", body: "{" })).status).toBe(400);
   });
 
   test("history, task detail, channels, files and settings answer", async () => {

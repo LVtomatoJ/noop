@@ -196,6 +196,14 @@ test("wait_for_events returns as soon as an event lands", async () => {
   expect(r.cursor).toBeGreaterThan(cursor);
 });
 
+test("mentions of hyphenated tasks update their MCP resource once", () => {
+  const { mcp, append } = hub();
+  const updates: string[] = [];
+  mcp.broadcast = (_, uris) => { updates.push(...uris); };
+  append({ from: "hub", kind: "notice", text: "See T-mac-0123 and T-mac-0123." });
+  expect(updates).toEqual(["noob://feed", "noob://tasks/T-mac-0123"]);
+});
+
 test("SSE stream delivers events as notifications/message and resources/updated for subscriptions", async () => {
   const { mcp, append } = hub();
   const { sid } = await rpc(mcp, "initialize", { protocolVersion: "2025-11-25" });

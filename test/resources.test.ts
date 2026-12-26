@@ -184,6 +184,23 @@ test("taskIdsInName finds the task a scratch dir was made for", () => {
   expect(taskIdsInName("gf178")).toEqual([]); // a PR number, not a task id
 });
 
+test("Windows scratch checks use the last path component and preserve busy descendants", () => {
+  // Isolate the Windows path module from the runner and its temporary directories.
+  const proc = Bun.spawnSync([process.execPath, "--preload", "./test/preload.ts", "--eval", `
+    import { mock } from "bun:test";
+    import { win32 } from "node:path";
+    const { judgeScratch } = await import("./src/resources");
+    mock.module("node:path", () => win32);
+    const dir = win32.join("C:/", "T-10866", "scratch");
+    const check = (busy) => judgeScratch(dir, { open: new Set(["T-10866"]), busy: new Set([busy]),
+      idleDays: 30, minIdleDays: 7, closedIdleDays: 1, hasWork: async () => false });
+    console.log(JSON.stringify([await check(dir + "-old"), await check(win32.join(dir, "sub")), await check("D:/other")]));
+  `], { cwd: join(import.meta.dir, "..") });
+  expect(proc.stderr.toString()).toBe("");
+  expect(proc.exitCode).toBe(0);
+  expect(JSON.parse(proc.stdout.toString())).toEqual(["remove", "keep-busy", "remove"]);
+});
+
 test("judgeScratch keeps open-task, busy, recent and unpushed dirs and removes the rest", async () => {
   const { judgeScratch } = require("../src/resources");
   const base = { open: new Set(["T-10866"]), busy: new Set<string>(), minIdleDays: 7, closedIdleDays: 1, hasWork: async () => false };

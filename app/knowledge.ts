@@ -9,8 +9,7 @@ import type { Hub } from "./look";
 import { failure } from "./parts";
 
 export const FOUND_MAX = 60; // the most a search answers with (searchFiles in cloud/src/files.ts)
-/** What the server lets the owner write: EDITABLE in cloud/src/files.ts. */
-export const EDITABLE = /^(?:policies|memory|knowledge)\/(?:[\p{L}\p{N}._-]+\/)*[\p{L}\p{N}._-]+\.md$/u;
+export { EDITABLE } from "./file-paths";
 /** Memory files about the owner; the other ones hold experience. */
 const ABOUT_OWNER = /^(?:owner|principles|preferences|taste|focus)\b/i;
 /** Archived memory: superseded entries moved out verbatim. */

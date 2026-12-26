@@ -1,5 +1,5 @@
 // The hub's settings as the pages edit them: loading, saving, and what a save answered.
-import { signal, openUrl } from "nsh";
+import { cleanup, signal, openUrl } from "nsh";
 import { type SettingsView, settingsShown } from "../hub";
 import { L } from "../i18n";
 import { type Hub } from "../look";
@@ -118,48 +118,56 @@ export function createSettings(hub: Hub) {
   const secretDraft = { editing: signal<string | undefined>(undefined), name: signal(""), value: signal(""), note: signal("") };
   /** Remote MCP servers signed in once for every machine (the Worker keeps and renews the tokens; none come here). */
   const oauth = signal<{ name: string; signed_in: boolean; expires_at?: number; renewable: boolean }[] | null>(null);
-  const oauthBusy = signal("");
-  const loadOAuth = async () => {
-    const r = await hub.api("GET", "/api/mcp-oauth");
-    if (r.ok && Array.isArray(r.data.servers)) oauth.set(r.data.servers as never);
-  };
-  /** The servers whose sign-in was opened in the browser, which finishes it with the Worker. */
-  const opened = new Set<string>();
-  let until = 0, looking = false;
-  /** Looks until they show up, for as long as a sign-in link lives (10 minutes): one request in 3 s, however many there are. */
-  const look = async () => {
-    if (looking) return;
-    looking = true;
-    while (opened.size && Date.now() < until) {
-      await new Promise((ok) => setTimeout(ok, 3000));
-      await loadOAuth();
-      for (const o of oauth() ?? []) if (o.signed_in) opened.delete(o.name);
-    }
-    opened.clear();
-    looking = false;
-  };
-  /** Until the sign-in page is open: it may be closed there, so nothing here waits for its end. */
-  const signIn = async (name: string) => {
-    error.set("");
-    oauthBusy.set(name);
-    const r = await hub.api("POST", "/api/mcp-oauth/start", { name });
-    oauthBusy.set("");
-    if (!r.ok || typeof r.data.url !== "string") return error.set(String(r.data.error ?? L(`Couldn’t start signing in (${r.status})`, `无法开始登录（${r.status}）`)));
-    if (!(await openUrl(r.data.url).catch(() => ({ opened: false }))).opened) return error.set(L("Could not open the sign-in page", "无法打开登录页面"));
-    toast.show(L("Finish signing in in the browser, then come back", "在浏览器里完成登录后回到这里"));
-    opened.add(name);
-    until = Date.now() + 600_000;
-    void look();
-  };
-  const signOut = async (name: string) => {
-    error.set("");
-    const r = await hub.api("DELETE", `/api/mcp-oauth?name=${encodeURIComponent(name)}`);
-    if (!r.ok || !Array.isArray(r.data.servers)) return error.set(String(r.data.error ?? L(`Couldn’t sign out (${r.status})`, `退出登录失败（${r.status}）`)));
-    oauth.set(r.data.servers as never);
-    toast.show(L("Signed out", "已退出登录"));
-  };
+  /** Owned by the MCP page. A late response after leaving it must not restart polling. */
+  function watchOAuth() {
+    const opened = new Set<string>();
+    let left = false, until = 0, looking = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    cleanup(() => { left = true; clearTimeout(timer); });
+    const load = async () => {
+      const r = await hub.api("GET", "/api/mcp-oauth");
+      if (!left && r.ok && Array.isArray(r.data.servers)) oauth.set(r.data.servers as never);
+    };
+    void load();
+    // Share one request every three seconds until sign-in finishes or the last link expires.
+    const look = () => {
+      if (left || looking || !opened.size) return;
+      if (Date.now() >= until) { opened.clear(); return; }
+      looking = true;
+      timer = setTimeout(async () => {
+        await load();
+        looking = false;
+        if (left) return;
+        for (const o of oauth() ?? []) if (o.signed_in) opened.delete(o.name);
+        look();
+      }, 3000);
+    };
+    const signIn = async (name: string) => {
+      error.set("");
+      const r = await hub.api("POST", "/api/mcp-oauth/start", { name });
+      if (left) return;
+      if (!r.ok || typeof r.data.url !== "string") return error.set(String(r.data.error ?? L(`Couldn’t start signing in (${r.status})`, `无法开始登录（${r.status}）`)));
+      const result = await openUrl(r.data.url).catch(() => ({ opened: false }));
+      if (left) return;
+      if (!result.opened) return error.set(L("Could not open the sign-in page", "无法打开登录页面"));
+      toast.show(L("Finish signing in in the browser, then come back", "在浏览器里完成登录后回到这里"));
+      opened.add(name);
+      until = Date.now() + 600_000;
+      look();
+    };
+    const signOut = async (name: string) => {
+      error.set("");
+      const r = await hub.api("DELETE", `/api/mcp-oauth?name=${encodeURIComponent(name)}`);
+      if (left) return;
+      if (!r.ok || !Array.isArray(r.data.servers)) return error.set(String(r.data.error ?? L(`Couldn’t sign out (${r.status})`, `退出登录失败（${r.status}）`)));
+      opened.delete(name);
+      oauth.set(r.data.servers as never);
+      toast.show(L("Signed out", "已退出登录"));
+    };
+    return { signIn, signOut };
+  }
   /** The account editor is asked for, from the bar of the AI accounts page. */
   const addAccount = signal(false);
-  return { hub, addAccount, view, error, toast, saving, load, save, commandDraft, mcpDraft, secrets, loadSecrets, putSecret, revealSecrets, hostAccounts, secretDraft, oauth, oauthBusy, loadOAuth, signIn, signOut };
+  return { hub, addAccount, view, error, toast, saving, load, save, commandDraft, mcpDraft, secrets, loadSecrets, putSecret, revealSecrets, hostAccounts, secretDraft, oauth, watchOAuth };
 }
 export type Settings = ReturnType<typeof createSettings>;

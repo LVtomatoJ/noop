@@ -98,7 +98,8 @@ function SlackCheckRows(props: { hub: Hub; st: Settings; view: () => SlackView }
   const bad = () => (result()?.items ?? []).filter((i) => i.status !== "ok");
   const expanded = () => open() ?? bad().length > 0;
   let left = false;
-  cleanup(() => { left = true; });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => { left = true; clearTimeout(timer); });
   const run = async () => {
     if (checking() || st.saving()) return;
     checking.set(true); note.set(""); open.set(undefined);
@@ -114,7 +115,7 @@ function SlackCheckRows(props: { hub: Hub; st: Settings; view: () => SlackView }
       if (r.data.check) { local.set(r.data.check as SlackCheck); return; }
       // The primary publishes the result in settings. Stop on a result, after 30s, or on leaving this page.
       for (let i = 0; i <= 20; i++) {
-        await new Promise((ok) => setTimeout(ok, 1500));
+        await new Promise<void>((ok) => { timer = setTimeout(ok, 1500); });
         if (left || (props.view().check?.at ?? "") > before) return;
         if (i < 20) st.load();
       }

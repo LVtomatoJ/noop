@@ -31,6 +31,24 @@ test("the Worker serves skills to machines and owners, and only a signed-in owne
   expect((await h.owner("/api/skills/get?id=ship")).json.recent).toMatchObject([{ task: "T-9", version: 2, host: "h2", cli: "agy", outcome: "done" }]);
 });
 
+test("one skill costs the same number of reads as unrelated skills and proposals accumulate", async () => {
+  const h = await localHub();
+  const propose = (name: string) => h.machine("/api/skills/propose", { body: {
+    name, files: [{ path: "SKILL.md", text: `---\nname: ${name}\ndescription: Try ${name}.\n---\nDo it.\n` }], note: "reason", evidence: ["T-7"],
+  } });
+  const read = async () => {
+    const before = h.hub.usage.rowsRead;
+    const result = await h.owner("/api/skills/get?id=ship");
+    expect(result.json).toMatchObject({ id: "ship", version: 0, pending: 1, hash: "", description: "Try ship." });
+    return h.hub.usage.rowsRead - before;
+  };
+  expect((await propose("ship")).status).toBe(200);
+  const cost = await read();
+  expect(cost).toBeGreaterThan(0);
+  for (let i = 0; i < 10; i++) expect((await propose(`other-${i}`)).status).toBe(200);
+  expect(await read()).toBe(cost);
+});
+
 test("a busy day is measured against the plan the deployment names, and never costs the owner a task's result", async () => {
   const at = async (env: Record<string, string>, used: object) => {
     const h = await localHub(":memory:", env);

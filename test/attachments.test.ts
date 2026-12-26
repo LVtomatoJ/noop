@@ -7,12 +7,20 @@ test("markdown attachments are documents, images are not", () => {
   expect(isDoc("/media/1731-shot.png")).toBe(false);
 });
 
+test("a pasted document keeps its name and stays out of the image carousel while sending", () => {
+  const url = "blob:https://hub.example/preview-id#" + encodeURIComponent("notes #1 50%.md");
+  expect(isDoc(url)).toBe(true);
+  expect(isImage(url)).toBe(false);
+  expect(attachmentName(url)).toBe("notes #1 50%.md");
+  expect(attachmentName("/media/report.md#section")).toBe("report.md");
+});
+
 test("only files an image decoder can read are images; logs, patches and archives get a file card", () => {
   for (const file of ["verify.log", "fix.patch", "changes.diff", "settings.json", "notes.txt", "slides.pptx", "manual.pdf", "bundle.zip", "drawing.svg"])
     expect(isImage(`/media/1794484440793-${file}?token=x`)).toBe(false);
   for (const file of ["shot.png", "photo.JPG", "anim.gif", "pic.webp", "pic.avif", "pic.heic", "pic.bmp"])
     expect(isImage(`/media/1794484440793-${file}?token=x`)).toBe(true);
-  // the composer only takes images, so an extensionless upload or a local preview is one
+  // extensionless uploads and plain blob previews still display as images
   expect(isImage("/media/1794484440793-image")).toBe(true);
   expect(isImage("blob:https://hub.example/preview-id")).toBe(true);
   expect(isImage("data:image/png;base64,AAAA")).toBe(true);

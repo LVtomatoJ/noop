@@ -2173,6 +2173,7 @@ async function main() {
     }
     case "decide": {
       const [id, ...ans] = rest;
+      if (!id) { console.error("usage: noob decide <id> <answer>"); process.exit(1); }
       // the apps mark a card answered from the owner's messages (app/hub.ts answeredIds): post the answer as a tap would
       const echo = async () => {
         const ev = { from: "owner", kind: "owner", text: `${id} ${ans.join(" ")}` } as const;

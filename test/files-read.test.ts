@@ -41,6 +41,26 @@ test("readable whitelist", () => {
   expect(prefixEnd("memory/")).toBe("memory0");
 });
 
+test("history and revert reject protected paths before consulting either file table", async () => {
+  const sql = sqlOf();
+  const invalid = new URL("http://x/api/files/history?path=memory/../config.toml");
+  expect((await handleFiles(sql, new Request(invalid.href), invalid, "owner"))!.status).toBe(400);
+  for (const path of ["config.toml", "settings.json", "tasks/inbox/T-0001.md"]) {
+    for (const suffix of ["", "&content=1"]) {
+      const url = new URL(`http://x/api/files/history?path=${path}${suffix}`);
+      expect((await handleFiles(sql, new Request(url.href), url, "owner"))!.status).toBe(403);
+    }
+  }
+  for (const path of ["config.toml", "settings.json", "tasks/inbox/T-0001.md", "reports/a.md", "agents/dev/memory.md", "memory/../a.md"]) {
+    for (const target of [{ seq: 1 }, { version: 1 }]) {
+      const url = new URL("http://x/api/files/revert");
+      const req = new Request(url.href, { method: "POST", body: JSON.stringify({ path, ...target }) });
+      expect((await handleFiles(sql, req, url, "owner"))!.status).toBe(400);
+    }
+  }
+  expect(sql.queries).toEqual([]);
+});
+
 test("worker list/read: files table only, whitelist enforced", async () => {
   const sql = sqlOf();
   initFilesSchema(sql);
@@ -235,7 +255,8 @@ test("local server HTTP routes: /api/search, /api/files/history and /api/files/r
     const rev = await call("/api/files/revert", { path: "memory/http-test.md", seq: hist.history[1].seq });
     expect(rev.status).toBe(200);
     expect((await (await call("/api/files/read?path=memory/http-test.md")).json() as any).content).toBe("# One\n- a\n");
-    expect((await call("/api/files/history?path=config.toml")).status).toBe(403);
+    expect((await call("/api/files/history?path=config.toml&content=1")).status).toBe(403);
+    expect((await call("/api/files/revert", { path: "reports/a.md", version: 1 })).status).toBe(400);
     expect((await (await call("/api/search?q=")).json() as any)).toEqual({ messages: [], reports: [] });
   } finally {
     srv.stop(true);

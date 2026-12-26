@@ -17,8 +17,8 @@ const base = (h: "a" | "b", rel: string) => readFileSync(join(W, h, "sync-base",
 const zeros = (n: number) => new Uint8Array(n);
 const GOOD = "# Owner's taste\n\n- prefers short answers\n- reads the raw rows\n";
 const BADLEN = Buffer.byteLength(GOOD);
-/** Newest version of a path in the fake Worker (history rows come newest first). */
-const remoteRow = async (rel: string) => (await t(`/api/files/history?path=${rel}&limit=1&content=1`))!.json.history[0];
+/** Inspect the machine's mirror, including paths outside the owner's readable prefixes. */
+const remoteRow = async (rel: string) => (await t("/api/files/changes"))!.json.files.find((f: any) => f.path === rel);
 const remoteText = async (rel: string) => { const h = await remoteRow(rel); return h && h.content != null ? Buffer.from(h.content, "base64").toString() : null; };
 const remoteVersion = async (rel: string) => (await remoteRow(rel)).version as number;
 
