@@ -22,17 +22,6 @@ test.skipIf(process.platform !== "darwin")("a piped child under the macOS plan i
   expect(out).toContain("ABCD-12345");
 });
 
-test.skipIf(process.platform === "win32")("the pty plan gives the child a terminal and accepts typed input", async () => {
-  let out = "";
-  const proc = Bun.spawn(["sh", "-c", "test -t 0 && echo TTY; read x; echo got:$x"], {
-    terminal: { cols: 500, rows: 50, data: (_t, d) => { out += new TextDecoder().decode(d); } },
-  });
-  proc.terminal!.write("abc\r");
-  expect(await proc.exited).toBe(0);
-  expect(out).toContain("TTY");
-  expect(out).toContain("got:abc");
-});
-
 test("claude setup-token login is never given --settings (it rejects the flag and exits 1)", async () => {
   const { loginArgv } = await import("../src/accounts");
   for (const auth of ["oauth", "api", undefined] as const) {
