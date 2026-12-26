@@ -217,6 +217,36 @@ describe("integrations", () => {
     expect(app.shows("id:mcp-signout-old")).toBe(true);
   });
 
+  test("leaving MCP or Slack stops outstanding sign-in and permissions checks", async () => {
+    let oauth = 0, settings = 0;
+    const slack = { state: "connected", rules: { enabled: true, channels: [], daily_limit: 10, signature: "" }, manifest: {} };
+    const data = { ...view([]), current: { mcp_servers: [{ name: "one", type: "http", url: "https://one.example/mcp" }] }, effective: { ...view([]).effective, slack } };
+    const app = await open("./App.tsx", { ...wide, clock: {}, network: {
+      ...server([]),
+      [`GET ${URL}/api/settings`]: () => (settings++, { body: data }),
+      [`GET ${URL}/api/mcp-oauth`]: () => (oauth++, { body: { servers: [] } }),
+      [`POST ${URL}/api/mcp-oauth/start`]: { body: { url: "https://auth.example.com/authorize" } },
+      [`POST ${URL}/api/slack/check`]: { body: { ok: true } },
+    } });
+    await go(app, "settings");
+    await app.press("id:settings-tab-mcp");
+    await app.press("id:mcp-signin-one");
+    await app.clock!.runFor(6000);
+    expect(oauth).toBeGreaterThan(1);
+    const before = oauth;
+    await app.press("id:settings-tab-slack");
+    await app.press("id:slack-check-run");
+    const started = settings;
+    await app.clock!.runFor(4500);
+    expect(settings).toBeGreaterThan(started);
+    expect(oauth).toBe(before);
+    await app.press("id:settings-tab-commands");
+    await app.waitFor("id:command-new");
+    const after = settings;
+    await app.clock!.runFor(12_000);
+    expect(settings).toBe(after);
+  });
+
   test("editing a signed-in MCP address offers sign-in again without reopening settings", async () => {
     const puts: any[] = [];
     const app = await open("./App.tsx", { ...wide, network: {

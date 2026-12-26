@@ -96,7 +96,7 @@ export function AllowIps(props: { hub: Hub }) {
           <Para>
             <V gap={8}>
               <H gap={8}>
-                <Input testID="allow-entry" accessibilityLabel={L("IP or range", "IP 或网段")} placeholder={L("IP or range", "IP 或网段")} value={entry()} onChange={type} onSubmit={add} style={{ flex: 1 }} />
+                <Input testID="allow-entry" autoComplete="off" accessibilityLabel={L("IP or range", "IP 或网段")} placeholder={L("IP or range", "IP 或网段")} value={entry()} onChange={type} onSubmit={add} style={{ flex: 1 }} />
                 {useMine()}
                 <Button testID="allow-confirm" label={L("Add", "添加")} disabled={busy() || !entry().trim()} onPress={add} />
               </H>

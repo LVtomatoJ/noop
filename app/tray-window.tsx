@@ -105,7 +105,7 @@ export function TrayPanel(props: { desk: Desk; frame: TrayFrame; says: (o: Outgo
         </Scroll>
         <H gap={8} style={{ height: FOOT, paddingHorizontal: 10, paddingTop: 6, paddingBottom: 10 }}>
           <View style={{ flex: 1, minWidth: 0 }}>
-            <Input testID="tray-field" value={box.text()} onChange={(v) => box.text.set(v)} onSubmit={send} placeholder={L("Hand over a job…", "交代一件事…")} style={{ minHeight: 38, height: 38, borderRadius: 19, paddingLeft: 16, paddingRight: 44 }} />
+            <Input testID="tray-field" autoComplete="off" value={box.text()} onChange={(v) => box.text.set(v)} onSubmit={send} placeholder={L("Hand over a job…", "交代一件事…")} style={{ minHeight: 38, height: 38, borderRadius: 19, paddingLeft: 16, paddingRight: 44 }} />
             <View role="button" testID="tray-send" accessibilityLabel={L("Send", "发送")} accessibilityState={box.text().trim() ? undefined : { disabled: true }} onPress={send} activeStyle={{ opacity: 0.7 }} focusStyle={focusRing()}
               style={{ position: "absolute", right: 4, top: 4, width: 30, height: 30, borderRadius: 15, alignItems: "center", justifyContent: "center", cursor: "default", ...soft() }}><Icon name="arrow-up" size={16} weight={2.4} tint={box.text().trim() ? colors.text : colors.faint} /></View>
           </View>

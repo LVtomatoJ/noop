@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 // On macOS 26 the system AutoFill (Passwords app, verification codes) offers itself on any focused text field in Chrome
@@ -8,7 +8,7 @@ import { join } from "node:path";
 // field states its kind: `"off"` for ordinary text, `"email"` / `"one-time-code"` / `"url"` where autofill helps.
 
 const APP = join(import.meta.dir, "..", "app");
-const FILES = ["App.tsx", "parts.tsx", "ui/controls.tsx", ...readdirSync(join(APP, "pages")).map((f) => `pages/${f}`)];
+const FILES = [...new Bun.Glob("**/*.tsx").scanSync(APP)].filter((f) => f !== "Preview.tsx" && !f.endsWith(".test.tsx")).sort();
 // `TextField` is the name a page gives ui/controls.tsx's `Input`, which sets it on its `BaseInput`.
 const TAGS = /<(Input|BaseInput)\b/g;
 
