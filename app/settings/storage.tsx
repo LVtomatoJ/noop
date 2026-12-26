@@ -2,8 +2,8 @@
 import type { Desk } from "../desk";
 import { MEDIA_DAYS, mediaDaysOf, patches } from "../hub";
 import { L } from "../i18n";
-import { Big, colors, dense, Group, H, Meter, Row, Segmented, T, V } from "../ui";
-import { Choices, NotRead } from "./parts";
+import { Big, colors, dense, Group, H, Meter, Row, Segmented, SettingsChoices, T, V } from "../ui";
+import { NotRead } from "./parts";
 
 export function StorageSettings(props: { desk: Desk }) {
   const d = props.desk, { view, save } = d.settings;
@@ -16,7 +16,7 @@ export function StorageSettings(props: { desk: Desk }) {
       <If when={view()} else={<NotRead settings={d.settings} />}>
         <If when={dense()} else={
           <Group title={L("Keep images for", "图片保留")} foot={L("How long screenshots and images in the chat are kept. They’re deleted when they expire.", "聊天里的截图和图片保存多久，过期后自动删除。")}>
-            <Choices label={L("Keep images for", "图片保留")} choices={MEDIA_DAYS.map((n) => ({ id: String(n), label: label(n), testID: `media-days-${n}` }))} selected={days()} onPick={pick} />
+            <SettingsChoices choices={MEDIA_DAYS.map((n) => ({ id: String(n), label: label(n), testID: `media-days-${n}` }))} selected={days()} onPick={pick} />
           </Group>
         }>
           <V gap={18}>

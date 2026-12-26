@@ -1,5 +1,4 @@
 // New versions of this app: finding one, and offering to restart into it.
-// shellInfo through the namespace: runtimes older than it lack the export, and a missing named import would fail to link
 import * as nshUpdater from "nsh/updater";
 import { signal, openUrl, platform, cleanup, View, Text } from "nsh";
 import { checkForUpdate, downloadUpdate, installAndRestart, checkForPackage, downloadPackage, restartToPackage } from "nsh/updater";
