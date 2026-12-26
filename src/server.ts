@@ -28,7 +28,7 @@ import { timingSafeEqual } from "node:crypto";
 import { EDITABLE, READABLE, SEARCHED, b64enc, editProblem, pageTitle, prefixEnd, readable, searchFiles, taskOfMsg, usedBy, validPath } from "../cloud/src/files";
 import { REPORT_INDEX_BYTES, type SearchMessage, type SearchReport, type SearchResult, isSearchableEvent, isTextReport, matchLine, queryWords, reportSample, textHasAll } from "../cloud/src/search";
 import { attachmentName, docTitle } from "../app/files";
-import { channelDigest, channelEdit, channelFeed, channelsView, feedLimit, historyQuery, parseTaskBody, TASK_ID, taskHistory, taskInfo, taskOrigin, taskPlan, taskProducts } from "../cloud/src/tools";
+import { channelDigest, channelEdit, channelFeed, channelRefs, channelsView, feedLimit, historyQuery, isNoChangeRoutine, parseTaskBody, TASK_ID, taskHistory, taskInfo, taskOrigin, taskPlan, taskProducts } from "../cloud/src/tools";
 import { channels, updateChannel } from "./channels";
 import { localStore } from "./brain";
 import { AREA, type Brief, briefFeedback } from "./briefing";
@@ -128,7 +128,7 @@ export function recentChat(text = "", opts: { limit?: number; hours?: number; ch
   const since = new Date(Date.now() - (opts.hours ?? 6) * 3600_000).toISOString();
   const all = feed(since, 2000).filter((e) => e.kind !== "login" && e.text?.trim()), st = taskStore();
   // inside a project: what its page shows, so "this is wrong" finds the result it is about
-  let evs = opts.channel ? channelDigest(all, channelsView(st).channels.find((c) => c.slug === opts.channel)?.refs ?? [], opts.channel, 200) : all.filter((e) => !e.channel).slice(-200);
+  let evs = opts.channel ? channelDigest(all, channelRefs(st, opts.channel)?.refs ?? [], opts.channel, 200) : all.filter((e) => !e.channel).slice(-200);
   const last = evs.at(-1);
   if (last?.from === "owner" && last.text.trim() === text.trim()) evs = evs.slice(0, -1);
   // another machine sends its results to the Worker, never to this feed: the finished task has them. One the owner closed names no
@@ -197,30 +197,50 @@ export async function forwardEvent(e: Omit<Event, "id" | "ts">, cfg: Cfg) {
   }
 }
 
-/** The last journal lines of each task, for its timeline: every line under each T- id it names. */
+/** The last journal lines of each task, for its timeline: every line under each T- id it names.
+ *  Cached by the last two journal files' (mtime, size) when settled (>2s old) so status() every 3s skips re-reading them. */
+let journalCache: { key: string; map: Map<string, string[]> } | null = null;
 function journalLines(): Map<string, string[]> {
-  const by = new Map<string, string[]>();
   const dir = P("journal");
-  if (!existsSync(dir)) return by;
+  if (!existsSync(dir)) return new Map();
   const files = readdirSync(dir).filter((f) => JOURNAL_DAY.test(f)).sort().slice(-2);
+  const nowMs = Date.now();
+  let cacheable = true;
+  const parts: string[] = [dir];
+  for (const f of files) {
+    try {
+      const st = statSync(`${dir}/${f}`);
+      if (nowMs - st.mtimeMs < 2000) cacheable = false;
+      parts.push(`${f}:${st.mtimeMs}:${st.size}`);
+    } catch { cacheable = false; }
+  }
+  const key = parts.join("|");
+  if (cacheable && journalCache?.key === key) return journalCache.map;
+  const by = new Map<string, string[]>();
   for (const f of files) for (const raw of readFileSync(`${dir}/${f}`, "utf8").split("\n")) {
     if (!raw.startsWith("- ")) continue;
     const l = `${f.slice(0, 10)} ${raw.slice(2)}`;
-    for (const id of new Set(l.split(" "))) if (id.startsWith("T-")) by.set(id, [...(by.get(id) ?? []), l]);
+    for (const id of new Set(l.split(" "))) if (id.startsWith("T-")) {
+      let arr = by.get(id);
+      if (!arr) by.set(id, arr = []);
+      arr.push(l);
+    }
   }
+  journalCache = cacheable ? { key, map: by } : null;
   return by;
 }
 
 /** Parsed task files by path, re-read only when the file changes. The cloud bridge builds status() every few seconds on
  *  the primary: re-reading thousands of finished tasks each time took longer than the gap between two calls and starved
  *  the daemon tick that shares this thread. */
-const parsedTasks = new Map<string, { m: number; s: number; meta: Record<string, string>; request: string; runs: ReturnType<typeof parseTaskBody>["runs"] }>();
+const parsedTasks = new Map<string, { m: number; s: number; meta: Record<string, string>; request: string; runs: ReturnType<typeof parseTaskBody>["runs"]; noChange: boolean }>();
 function parsedTask(path: string) {
   const { mtimeMs: m, size: s } = statSync(path);
   const hit = parsedTasks.get(path);
   if (hit && hit.m === m && hit.s === s) return hit;
   const { meta, body } = readDoc(path);
-  const t = { m, s, meta, ...parseTaskBody(meta.title, body) };
+  const parsed = parseTaskBody(meta.title, body);
+  const t = { m, s, meta, ...parsed, noChange: isNoChangeRoutine(meta.source, parsed.runs.at(-1)?.summary ?? "") };
   parsedTasks.set(path, t);
   return t;
 }
@@ -231,8 +251,18 @@ const STEP_KINDS: [string[], string][] = [
   [["↻", "♻️", "🔁", "↩️"], "retry"], [["↳"], "followup"], [["🧩"], "delegated"], [["⚖️", "👤"], "judge"], [["✏️"], "edit"],
 ];
 
+function taskState(folder: string, m: Record<string, string>): { state: string; needs?: string } {
+  let state = folder;
+  if (state === "waiting" && m.after_run) state = "inbox";
+  if (state === "waiting" && (m.wake_at || m.wait_kind)) state = "parked"; // waiting on something slow (CI, a release), not on sub-tasks
+  // queued, but no online machine can run it (a task that needs Windows while none is up): it waits for one, not for a turn
+  const needs = state === "inbox" && m.parked && m.requires ? String(m.requires) : undefined;
+  if (needs) state = "nohost";
+  return { state, needs };
+}
+
 /** What the app shows for a task: its request, state, timeline and results. */
-export function taskView(path: string, state: string, log = new Map<string, string[]>()) {
+export function taskView(path: string, folder: string, log = new Map<string, string[]>()) {
   const { meta: m, request, runs } = parsedTask(path);
   const steps = (log.get(m.id) ?? []).slice(-12)
     .map((l) => {
@@ -244,17 +274,14 @@ export function taskView(path: string, state: string, log = new Map<string, stri
       const text = raw.slice(lead.length).replace(new RegExp(`^${m.id}\\b[:：]?\\s*`), "").trim();
       return { day: x[1], time: x[2], host: x[3], kind, text };
     });
-  if (state === "waiting" && m.after_run) state = "inbox";
-  if (state === "waiting" && (m.wake_at || m.wait_kind)) state = "parked"; // waiting on something slow (CI, a release), not on sub-tasks
-  // queued, but no online machine can run it (a task that needs Windows while none is up): it waits for one, not for a turn
-  const needs = state === "inbox" && m.parked && m.requires ? String(m.requires) : undefined;
-  if (needs) state = "nohost";
+  const { state, needs } = taskState(folder, m);
   return { id: m.id, title: m.title, agent: m.agent, host: m.claimed_by, state, needs, waiting_on: m.waiting_on, wake_at: m.wake_at, started: m.started, created: m.created, cli: m.cli_used, model: m.model,
     plan: state === "failed" || state === "blocked" ? taskPlan(m) : undefined,
     finished: m.finished, updated: m.finished ?? m.started ?? m.created, attempt: m.attempt, decision: m.decision, ...taskOrigin(m, state, runs.at(-1)?.summary), ...taskProducts(m), request, runs, steps };
 }
 
 type TaskView = ReturnType<typeof taskView>;
+type FinishedSummary = { id: string; title?: string; host?: string; state: string; finished?: string; updated: string; runs: ReturnType<typeof parseTaskBody>["runs"] };
 
 const taskStore = () => localStore({ acts: {}, status: () => ({}), feed: () => [] });
 
@@ -270,55 +297,85 @@ function activeProgress(t: { id: string; host?: string; started?: string }, host
   return { activity, findings };
 }
 
-function hostViews(active: (TaskView & ReturnType<typeof activeProgress>)[], finished: TaskView[]) {
-  let cfg: Cfg | null = null;
-  try { cfg = loadConfig(); } catch {}
+function hostViews(active: (TaskView & ReturnType<typeof activeProgress>)[], finished: FinishedSummary[], cfg: Cfg | null, hosts: HostBeat[]) {
   const me = cfg ? hostName(cfg) : "";
   const primary = primaryHost(cfg);
-  const ran = (t: TaskView, h: string) => t.host === h || t.runs.some((r) => r.host === h);
-  return onlineHosts(cfg ?? {}).map(({ activity: _, ...h }) => ({
-    ...h,
-    primary: h.host === primary,
-    os: h.caps.find((c) => c.startsWith("os:"))?.slice(3),
-    arch: h.caps.find((c) => c.startsWith("arch:"))?.slice(5),
-    clis: h.caps.filter((c) => c.startsWith("cli:")).map((c) => c.slice(4)),
-    // every machine reports its own accounts in its heartbeat; this machine's are read live
-    accounts: (() => { try {
-      const list = (cfg && h.host === me ? accountsInfo(cfg) : (h.accounts ?? [])) as AccountInfo[];
-      return cfg ? list.map((a) => ({ ...a, model: startModel(a.cli, cliCommand(a.cli, cfg!)) })) : list;
-    } catch { return undefined; } })(),
-    running: active.filter((t) => t.host === h.host).map((t) => ({ id: t.id, title: t.title, agent: t.agent, started: t.started, activity: t.activity })),
-    recent: finished.filter((t) => ran(t, h.host)).slice(0, 8).map((t) => ({ id: t.id, title: t.title, state: t.state, finished: t.finished ?? t.updated })),
-  }));
+  const ran = (t: FinishedSummary, h: string) => t.host === h || t.runs.some((r) => r.host === h);
+  return hosts.map(({ activity: _, ...h }) => {
+    const recent: { id: string; title?: string; state: string; finished: string }[] = [];
+    for (const t of finished) {
+      if (!ran(t, h.host)) continue;
+      recent.push({ id: t.id, title: t.title, state: t.state, finished: t.finished ?? t.updated });
+      if (recent.length >= 8) break;
+    }
+    return {
+      ...h,
+      primary: h.host === primary,
+      os: h.caps.find((c) => c.startsWith("os:"))?.slice(3),
+      arch: h.caps.find((c) => c.startsWith("arch:"))?.slice(5),
+      clis: h.caps.filter((c) => c.startsWith("cli:")).map((c) => c.slice(4)),
+      // every machine reports its own accounts in its heartbeat; this machine's are read live
+      accounts: (() => { try {
+        const list = (cfg && h.host === me ? accountsInfo(cfg) : (h.accounts ?? [])) as AccountInfo[];
+        return cfg ? list.map((a) => ({ ...a, model: startModel(a.cli, cliCommand(a.cli, cfg!)) })) : list;
+      } catch { return undefined; } })(),
+      running: active.filter((t) => t.host === h.host).map((t) => ({ id: t.id, title: t.title, agent: t.agent, started: t.started, activity: t.activity })),
+      recent,
+    };
+  });
 }
 
 export function status() {
   const log = journalLines();
-  const count = (f: string) => list(P("tasks", f), /^T-.*\.md$/).length;
+  const folders = ["proposed", "inbox", "active", "waiting", "blocked", "failed", "done"] as const;
+  const filesBy = Object.fromEntries(folders.map((f) => [f, list(P("tasks", f), /^T-.*\.md$/)])) as Record<(typeof folders)[number], string[]>;
   // a running task carries its agent's latest sign of life (from the heartbeat of the machine running it)
-  const hosts = beats();
-  const active = list(P("tasks", "active"), /^T-.*\.md$/).map((p) => taskView(p, "active", log))
+  let cfg: Cfg | null = null;
+  try { cfg = loadConfig(); } catch {}
+  const hosts = (() => { try { return onlineHosts(cfg ?? {}); } catch { return []; } })();
+  const active = filesBy.active.map((p) => taskView(p, "active", log))
     .map((t) => ({ ...t, ...activeProgress(t, hosts) }));
-  const others = ["done", "failed", "blocked", "waiting", "inbox"].flatMap((f) => list(P("tasks", f), /^T-.*\.md$/).map((p) => taskView(p, f, log)))
-    .sort((a, b) => (b.updated ?? "").localeCompare(a.updated ?? ""));
+  const activeIds = new Set(active.map((a) => a.id));
+  const livePaths = new Set<string>(filesBy.active);
+  type LightTask = FinishedSummary & { path: string; folder: string; source?: string; quiet?: boolean };
+  const others: LightTask[] = [];
+  for (const f of ["done", "failed", "blocked", "waiting", "inbox"] as const) {
+    for (const p of filesBy[f]) {
+      livePaths.add(p);
+      const { meta: m, runs, noChange } = parsedTask(p);
+      const { state } = taskState(f, m);
+      others.push({
+        path: p, folder: f, id: m.id, title: m.title, host: m.claimed_by, state, source: m.source,
+        finished: m.finished, updated: m.finished ?? m.started ?? m.created ?? "",
+        quiet: (state === "done" && noChange) || undefined, runs,
+      });
+    }
+  }
+  if (parsedTasks.size > livePaths.size + 64) {
+    for (const k of parsedTasks.keys()) if (!livePaths.has(k)) parsedTasks.delete(k);
+  }
+  others.sort((a, b) => b.updated.localeCompare(a.updated));
   const good = new Map<string, string>(); // automation → when it last went well: a failure before that is over
-  for (const t of others) { const a = routineOf(t.source); if (a && t.state === "done" && !good.has(a)) good.set(a, t.updated ?? ""); }
+  for (const t of others) { const a = routineOf(t.source); if (a && t.state === "done" && !good.has(a)) good.set(a, t.updated); }
+  const rest = others.filter((t) => !activeIds.has(t.id));
+  const open = rest.filter((t) => ["inbox", "nohost", "waiting", "parked", "blocked"].includes(t.state));
+  const openSet = new Set(open);
+  const ended = rest.filter((t) => !openSet.has(t) && !t.quiet && !(t.state === "failed" && t.updated < (good.get(routineOf(t.source)) ?? "")));
+  const cutoff3d = Date.now() - 3 * 86_400_000;
+  const failed = ended.slice(20).filter((t) => t.state === "failed" && Date.parse(t.updated) > cutoff3d)
+    .slice(0, 50); // shortcut: the newest 50, the Worker keeps the status in one row of at most 2 MB; count them instead if a storm must show whole
+  const recent = [...open, ...ended.slice(0, 20), ...failed]
+    .sort((a, b) => b.updated.localeCompare(a.updated))
+    .map((t) => taskView(t.path, t.folder, log));
   return {
-    tasks: Object.fromEntries(["proposed", "inbox", "active", "waiting", "blocked", "failed", "done"].map((f) => [f, count(f)])),
+    tasks: Object.fromEntries(folders.map((f) => [f, filesBy[f].length])),
     active,
     // every open task (queued, waiting on sub-tasks or something slow, blocked), the newest finished ones that did something and
     // what failed in the last three days (the app's Problems, app/workbench.ts), unless its automation went well since; a task copied in two folders mid-sync shows once, as running
-    recent: (() => {
-      const rest = others.filter((t) => !active.some((a) => a.id === t.id));
-      const open = rest.filter((t) => ["inbox", "nohost", "waiting", "parked", "blocked"].includes(t.state));
-      const ended = rest.filter((t) => !open.includes(t) && !t.quiet && !(t.state === "failed" && (t.updated ?? "") < (good.get(routineOf(t.source)) ?? "")));
-      const failed = ended.slice(20).filter((t) => t.state === "failed" && Date.parse(t.updated ?? "") > Date.now() - 3 * 86_400_000)
-        .slice(0, 50); // shortcut: the newest 50, the Worker keeps the status in one row of at most 2 MB; count them instead if a storm must show whole
-      return [...open, ...ended.slice(0, 20), ...failed].sort((a, b) => (b.updated ?? "").localeCompare(a.updated ?? ""));
-    })(),
+    recent,
     decisions: list(P("decisions", "open")).map((p) => { const m = readDoc(p).meta; return { id: m.id, kind: m.kind ?? "decision", question: m.question, held: !!m.held, task: m.task }; }),
     channels_revision: JSON.stringify(channels()),
-    hosts: hostViews(active, others.filter((t) => t.state === "done" || t.state === "failed")),
+    hosts: hostViews(active, others.filter((t) => t.state === "done" || t.state === "failed"), cfg, hosts),
     /** The owner's latest "update every machine" (each host reports its progress on it in `hosts[].update`). */
     update: (() => { try { return { at: String(JSON.parse(readFileSync(UPDATE_REQUEST(), "utf8")).at ?? "") }; } catch { return undefined; } })(),
   };
@@ -713,11 +770,17 @@ export function snapshotLocalHistory(msg: string, by: string, root = DATA, only?
   });
 }
 
-export function fileHistory(path: string, opts: { limit?: number; content?: boolean; root?: string } = {}) {
+export type FileHistoryEntry = { seq: number; version: number; hash: string; ts: string; by: string; msg: string; deleted: boolean; size: number; task?: string; content?: string | null };
+
+export function fileHistory(path: string, opts: { limit?: number; content?: boolean; root?: string } = {}): FileHistoryEntry[] | null {
   if (!validPath(path) || !readable(path)) return null;
   const root = opts.root ?? DATA, limit = Math.min(500, Math.max(1, Number(opts.limit) || 50)), withContent = !!opts.content;
   const rows = (withHistoryDb(root, false, (db) =>
-    db.query("SELECT seq, version, hash, content, ts, by, msg, task FROM history WHERE path = ? ORDER BY seq DESC LIMIT ?").all(path, limit) as any[],
+    db.query(
+      withContent
+        ? "SELECT seq, version, hash, content, ts, by, msg, task FROM history WHERE path = ? ORDER BY seq DESC LIMIT ?"
+        : "SELECT seq, version, hash, content IS NULL AS deleted, COALESCE(LENGTH(content), 0) AS size, ts, by, msg, task FROM history WHERE path = ? ORDER BY seq DESC LIMIT ?",
+    ).all(path, limit) as any[],
   ) ?? []);
   const abs = join(root, path);
   if (existsSync(abs)) {
@@ -725,18 +788,25 @@ export function fileHistory(path: string, opts: { limit?: number; content?: bool
       const st = statSync(abs);
       if (st.isFile()) {
         const cur = new Uint8Array(readFileSync(abs)), h = sha256(cur);
-        if (!rows.length || rows[0].hash !== h || rows[0].content == null) {
-          rows.unshift({ seq: 0, version: (rows[0]?.version ?? 0) + 1, hash: h, content: cur, ts: st.mtime.toISOString(), by: hostOrLocal(), msg: "", task: null });
+        const topDeleted = withContent ? rows[0]?.content == null : !!rows[0]?.deleted;
+        if (!rows.length || rows[0].hash !== h || topDeleted) {
+          rows.unshift(withContent
+            ? { seq: 0, version: (rows[0]?.version ?? 0) + 1, hash: h, content: cur, ts: st.mtime.toISOString(), by: hostOrLocal(), msg: "", task: null }
+            : { seq: 0, version: (rows[0]?.version ?? 0) + 1, hash: h, deleted: 0, size: cur.length, ts: st.mtime.toISOString(), by: hostOrLocal(), msg: "", task: null });
           rows.splice(limit);
         }
       }
     } catch {}
   }
   return rows.map((r) => {
-    const c: Uint8Array | null = r.content == null ? null : r.content instanceof Uint8Array ? r.content : new Uint8Array(r.content);
     const task = (typeof r.task === "string" && r.task) || (r.by !== "owner" ? taskOfMsg(r.msg) : undefined);
+    if (!withContent) {
+      return { seq: Number(r.seq), version: Number(r.version), hash: String(r.hash ?? ""), ts: String(r.ts ?? ""), by: String(r.by ?? ""), msg: String(r.msg ?? ""),
+        deleted: !!r.deleted, size: Number(r.size ?? 0), ...(task ? { task } : {}) };
+    }
+    const c: Uint8Array | null = r.content == null ? null : r.content instanceof Uint8Array ? r.content : new Uint8Array(r.content);
     return { seq: Number(r.seq), version: Number(r.version), hash: String(r.hash ?? ""), ts: String(r.ts ?? ""), by: String(r.by ?? ""), msg: String(r.msg ?? ""),
-      deleted: c == null, size: c?.length ?? 0, ...(task ? { task } : {}), ...(withContent ? { content: c ? b64enc(c) : null } : {}) };
+      deleted: c == null, size: c?.length ?? 0, ...(task ? { task } : {}), content: c ? b64enc(c) : null };
   });
 }
 
@@ -913,8 +983,10 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         return json(r.data, r.status);
       }
       if (url.pathname === "/api/files/search" && req.method === "GET") {
+        const q = url.searchParams.get("q") ?? "";
+        if (!q.trim()) return json({ files: [] });
         const files = SEARCHED.flatMap((pre) => listDataFiles(pre)!).map((f) => ({ ...f, text: readDataFile(f.path)?.content ?? "" }));
-        return json({ files: searchFiles(files, url.searchParams.get("q") ?? "") });
+        return json({ files: searchFiles(files, q) });
       }
       if (url.pathname === "/api/files/write" && req.method === "POST") {
         const b = (await req.json().catch(() => null)) as { path: string; content: string; version?: number } | null, bad = editProblem(b);
@@ -981,7 +1053,7 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         return json(channelsView(taskStore(), undefined, undefined, (slug) => last.get(slug)));
       }
       if (url.pathname === "/api/channels/feed" && req.method === "GET") {
-        const c = channelsView(taskStore()).channels.find((c) => c.slug === url.searchParams.get("slug"));
+        const c = channelRefs(taskStore(), url.searchParams.get("slug") ?? "");
         return c ? json(channelFeed(feed("", 5000), c, feedLimit(url.searchParams.get("limit")))) : json({ error: "not found" }, 404);
       }
       if (url.pathname === "/api/channels" && req.method === "POST") {

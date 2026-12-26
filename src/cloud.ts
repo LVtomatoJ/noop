@@ -38,6 +38,12 @@ export async function cloudMedia(cfg: Cfg, path: string): Promise<Uint8Array | n
   return r?.ok ? new Uint8Array(await r.arrayBuffer()) : null;
 }
 
+/** Fields that change on every heartbeat (host `seen` / resource `stats`) or live run tick (`activity` / `findings`)
+ *  are left out of the dashboard shape, so an idle fleet with no watching owner pushes on the 15-min keepalive instead
+ *  of every minute's heartbeat. Real host transitions (online/offline, state, running, recent) stay in the shape. */
+const VOLATILE_STATUS_KEYS = new Set(["activity", "findings", "seen", "stats"]);
+export const statusShape = (s: unknown) => JSON.stringify(s, (key, value) => (VOLATILE_STATUS_KEYS.has(key) ? undefined : value));
+
 /** Primary: run the bridge loop. */
 export function startCloudBridge(cfg: Cfg) {
   if (!base(cfg) || !cfg.server?.token) return;
@@ -83,20 +89,29 @@ export function startCloudBridge(cfg: Cfg) {
   const sameHub = saved.url === base(cfg);
   const seen: string[] = Array.isArray(saved.seen) ? saved.seen : [];
   const saveCursor = () => { try { writeFileSync(cursorFile, JSON.stringify({ url: base(cfg), after, seen: seen.slice(-500) })); } catch {} };
-  let after = sameHub ? Number(saved.after) || 0 : 0, n = 0, busy = false, lastStatus = "", lastShape = "", lastPush = 0, lastSlack = "";
+  let after = sameHub ? Number(saved.after) || 0 : 0, n = 0, busy = false, lastStatus = "", lastShape = "", lastSettings = "", lastPush = 0, lastSlack = "";
   let watchers = 1; // owner clients connected (the Worker reports it); until it says otherwise, assume someone looks
   // push the dashboard at once when its shape changes (an answered decision must leave "待你决定" at once); live agent
-  // activity alone is pushed at most once a minute and only while an owner client is open; an unchanged dashboard
-  // every ~15 min (Cloudflare free plan: cloud/src/budget.ts)
-  const pushStatus = async (force = false) => {
+  // activity and heartbeat telemetry alone are pushed at most once a minute and only while an owner client is open;
+  // an unchanged dashboard every ~15 min (Cloudflare free plan: cloud/src/budget.ts)
+  const pushStatus = async (force = false): Promise<boolean> => {
     const s = status();
     const st = JSON.stringify(s);
-    // The host's running list repeats each activity. Neither copy nor a finding should trigger an extra write.
-    const shape = JSON.stringify(s, (key, value) => key === "activity" || key === "findings" ? undefined : value);
+    const shape = statusShape(s);
     const due = shape !== lastShape || (watchers > 0 && st !== lastStatus && Date.now() - lastPush > 60_000) || force;
-    if (!due) return;
-    const r = await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ status: s, settings: settingsView(), inbox: HOST_INBOX }) });
-    if (r) { lastStatus = st; lastShape = shape; lastPush = Date.now(); if (typeof r.watchers === "number") watchers = r.watchers; }
+    if (!due) return true;
+    const sv = settingsView();
+    const svJson = JSON.stringify(sv);
+    const sendSettings = force || svJson !== lastSettings;
+    const body: Record<string, unknown> = { status: s, inbox: HOST_INBOX, ...(sendSettings ? { settings: sv } : {}) };
+    const r = await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify(body) });
+    if (r) {
+      lastStatus = st; lastShape = shape; lastPush = Date.now();
+      if (sendSettings) lastSettings = svJson;
+      if (typeof r.watchers === "number") watchers = r.watchers;
+      return true;
+    }
+    return false;
   };
   // housekeeping every few seconds: mirror events up, push the dashboard (both cost nothing when nothing changed)
   const loop = async () => {
@@ -105,8 +120,8 @@ export function startCloudBridge(cfg: Cfg) {
       await flush();
       // the Slack connection's state is in the settings view: push it when it changes (connect/disconnect, a batch)
       const sk = JSON.stringify([slackStatus(), discordStatus()]);
-      await pushStatus(n++ % 300 === 0 || sk !== lastSlack); // a forced re-push every ~15 min; the Worker skips unchanged writes
-      lastSlack = sk;
+      const pushed = await pushStatus(n++ % 300 === 0 || sk !== lastSlack); // a forced re-push every ~15 min; the Worker skips unchanged writes
+      if (pushed) lastSlack = sk;
       if (!live && Date.now() - lastDrain > 60_000) void drain(); // no socket: poll the inbox once a minute
     } catch (err) { console.error(`cloud bridge: ${err}`); }
     busy = false;
@@ -148,7 +163,8 @@ export function startCloudBridge(cfg: Cfg) {
       await checkSlack(loadConfig()).catch((e) => console.error(`slack check: ${e}`));
     } else if (it.type === "settings") {
       await saveSettings(it.patch);
-      await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ settings: settingsView() }) });
+      const sv = settingsView();
+      if (await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ settings: sv }) })) lastSettings = JSON.stringify(sv);
     }
     after = it.seq; saveCursor();
   };
