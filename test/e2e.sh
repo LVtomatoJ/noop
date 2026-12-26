@@ -61,6 +61,10 @@ chmod +x "$W/fake-agent"
 cat > config.local.toml <<F
 [fleet]
 primary = "pc"
+# The fake Worker only syncs files. Keep CLI answers in the local feed
+# instead of waiting for a server on the runner's hostname at port 8787.
+[server]
+url = ""
 [clis.claude]
 command = ["$W/fake-agent"]
 [judge]
@@ -92,6 +96,7 @@ grep -q held: decisions/open/D-0001.md
 ls tasks/*/T-0004.md >/dev/null  # follow-up created
 grep -q parked tasks/inbox/T-0003.md
 hub decide D-0001 "A"
+grep -q '"text":"D-0001 A"' "$W"/feed/*.jsonl
 tick_until "test -f tasks/done/T-0002.md"
 test -f tasks/done/T-0002.md && test -f decisions/closed/D-0001.md
 grep -q "owner likes options" memory/experience/general.md
@@ -118,6 +123,7 @@ test -f tasks/proposed/$RT.md
 hub tick >/dev/null
 P=$(ls decisions/open | grep '^P-' | head -1 | sed 's/.md//'); test -n "$P"
 hub decide "$P" all
+grep -q "\"text\":\"$P all\"" "$W"/feed/*.jsonl
 test -f tasks/inbox/$RT.md
 tick_until "test -f tasks/done/$RT.md"
 test -f tasks/done/$RT.md
