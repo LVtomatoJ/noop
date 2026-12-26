@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 test("a task requeued by a host that wrongly thinks this one is offline keeps its one run", () => {
   // A child process isolates module mocks and daemon counters. The tick, the reaper and the worker are the real ones.
   const proc = Bun.spawnSync([process.execPath, "--preload", "./test/preload.ts", "--eval", `
-    import { mock } from "bun:test";
+    import { mock, setSystemTime } from "bun:test";
     import assert from "node:assert/strict";
     import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
     const core = { ...await import("./src/core") };
@@ -13,7 +13,8 @@ test("a task requeued by a host that wrongly thinks this one is offline keeps it
     const github = { ...await import("./src/github") };
     const { P, readDoc, writeDoc } = core;
     for (const d of ["agents", "journal", "tasks/inbox", "tasks/active", "tasks/rejected", "fleet/hosts"]) mkdirSync(P(d), { recursive: true });
-    mock.module("./src/core", () => ({ ...core, hostName: () => "worker" }));
+    const claims = mock(core.claim);
+    mock.module("./src/core", () => ({ ...core, claim: claims, hostName: () => "worker" }));
     const account = { cli: "sh", name: "default", dir: P("account") };
     mock.module("./src/accounts", () => ({ ...accounts, pickAccount: () => account, taskAccount: () => account, pendingLoginIds: () => new Set(), retryLogins: async () => {} }));
     mock.module("./src/resources", () => ({ ...resources, sample: () => ({ loadRatio: 0 }), allowedParallel: () => 3, canRunHeavy: () => true, ensureDisk: async () => {} }));
@@ -38,8 +39,8 @@ test("a task requeued by a host that wrongly thinks this one is offline keeps it
       return readDoc(file("active", id)).meta;
     };
     // the primary has not heard from this host for half an hour (reap_after_minutes 0 stands in for the task's age)
-    const requeue = async (id) => {
-      await Bun.sleep(1100); // timestamps have whole seconds
+    const requeue = (id) => {
+      setSystemTime(Date.now() + 1000); // requeued must be later than started, to the second
       writeFileSync(P("fleet", "hosts", "worker.json"), JSON.stringify({ host: "worker", caps: [], seen: new Date(Date.now() - 1_800_000).toISOString() }));
       reapStale(cfg, "primary");
       assert.ok(existsSync(file("inbox", id)) && !existsSync(file("active", id)));
@@ -47,27 +48,27 @@ test("a task requeued by a host that wrongly thinks this one is offline keeps it
 
     // 1. The next tick starts nothing and restores the claim as it was.
     const claim = await begin("T-9501");
-    await requeue("T-9501");
+    requeue("T-9501");
     await tick(cfg, true);
-    await Bun.sleep(1500); // long enough for a second agent to start
-    assert.equal(started(), 1, "second run started");
+    assert.equal(claims.mock.calls.length, 1, "the next tick claimed the task again");
     assert.ok(!existsSync(file("inbox", "T-9501")));
     const back = readDoc(file("active", "T-9501")).meta;
     assert.deepEqual([back.claimed_by, back.started, back.requeued, back.requeue_note], ["worker", claim.started, undefined, undefined]);
     writeFileSync(go, "");
     await until(() => existsSync(file("done", "T-9501")));
     assert.ok(!existsSync(file("active", "T-9501")));
+    assert.equal(started(), 1, "second run started");
 
     // 2. The run finishes before any tick sees the requeue: its result counts and nothing is left to run again.
     await begin("T-9502");
-    await requeue("T-9502");
+    requeue("T-9502");
     writeFileSync(go, "");
     await until(() => existsSync(file("done", "T-9502")));
     assert.ok(!existsSync(file("inbox", "T-9502")), "left in the queue");
 
     // 3. Another host claimed the requeued copy first: this run's result is dropped, that claim stays.
     await begin("T-9503");
-    await requeue("T-9503");
+    requeue("T-9503");
     const { meta, body } = readDoc(file("inbox", "T-9503"));
     writeDoc(file("active", "T-9503"), { ...meta, claimed_by: "other", started: core.now() }, body);
     rmSync(file("inbox", "T-9503"));
@@ -79,7 +80,7 @@ test("a task requeued by a host that wrongly thinks this one is offline keeps it
 
     // 4. That other run gave the task back (stall, answered card): its copy stays queued and this run's result is dropped.
     await begin("T-9504");
-    await requeue("T-9504");
+    requeue("T-9504");
     const copy = readDoc(file("inbox", "T-9504"));
     writeDoc(file("inbox", "T-9504"), { ...copy.meta, started: core.now() }, copy.body + "\\n\\nanswer");
     writeFileSync(go, "");
@@ -90,7 +91,7 @@ test("a task requeued by a host that wrongly thinks this one is offline keeps it
 
     // The owner cancelled the requeued copy: the late result does not bring the task back.
     await begin("T-9507");
-    await requeue("T-9507");
+    requeue("T-9507");
     const gone = readDoc(file("inbox", "T-9507"));
     writeDoc(file("rejected", "T-9507"), gone.meta, gone.body);
     rmSync(file("inbox", "T-9507"));

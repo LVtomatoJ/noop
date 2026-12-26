@@ -181,7 +181,7 @@ describe("images", () => {
   test("a picked image shows as a thumbnail, can be removed, and is sent with the text", async () => {
     const posts: { text: string; attachments?: string[] }[] = [];
     const uploads: string[] = [];
-    const app = await chat({ ...desk, network: withUploads(posts, uploads) });
+    const app = await chat({ ...desk, clock: {}, network: withUploads(posts, uploads) });
     app.onPick(() => [{ name: "a.png", type: "image/png", data: PNG }, { name: "b.png", type: "image/png", data: PNG }]);
     await app.press("id:attach");
     await app.waitUntil(() => app.count("id:attachment") === 2);
@@ -191,7 +191,8 @@ describe("images", () => {
     await app.press("id:send");
     expect(app.count("id:attachment")).toBe(0);
     expect(app.shows("id:owner-images")).toBe(true); // the held bubble shows the image
-    await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
+    await app.clock!.runFor(5100);
+    expect(posts.length).toBe(1);
     expect(uploads.length).toBe(1);
     expect(posts[0]).toMatchObject({ text: "看这个报错", attachments: ["/media/shot-1.png"] });
   });
@@ -231,14 +232,14 @@ describe("images", () => {
   test("undo brings the image back to the composer; nothing is uploaded", async () => {
     const posts: { text: string }[] = [];
     const uploads: string[] = [];
-    const app = await chat({ ...desk, network: withUploads(posts, uploads) });
+    const app = await chat({ ...desk, clock: {}, network: withUploads(posts, uploads) });
     app.onPick(() => [{ name: "a.png", type: "image/png", data: PNG }]);
     await app.press("id:attach");
     await app.waitFor("id:attachment");
     await app.press("id:send"); // an image alone can be sent
     await app.keyboard.press("mod+z");
     expect(app.count("id:attachment")).toBe(1);
-    await app.wait(6000);
+    await app.clock!.runFor(6000);
     expect(uploads.length).toBe(0);
     expect(posts.length).toBe(0);
   });
@@ -246,7 +247,7 @@ describe("images", () => {
   test("a pasted screenshot attaches; a non-image is refused", async () => {
     const posts: { text: string; attachments?: string[] }[] = [];
     const uploads: string[] = [];
-    const app = await chat({ ...desk, network: withUploads(posts, uploads) });
+    const app = await chat({ ...desk, clock: {}, network: withUploads(posts, uploads) });
     await app.paste("id:composer", { files: [here("icon.png")] });
     await app.waitFor("id:attachment");
     await app.paste("id:composer", { files: [here("hub.ts")] });
@@ -254,34 +255,37 @@ describe("images", () => {
     expect(app.shows("Only images can be sent")).toBe(true);
     expect(app.count("id:attachment")).toBe(1);
     await app.submit("id:composer");
-    await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
+    await app.clock!.runFor(5100);
+    expect(posts.length).toBe(1);
     expect(posts[0]).toMatchObject({ text: "", attachments: ["/media/shot-1.png"] });
   });
 
   test("a long paste goes as a Markdown file; a short one goes into the box", async () => {
     const posts: { text: string; attachments?: string[] }[] = [];
     const uploads: string[] = [];
-    const app = await chat({ ...desk, network: withUploads(posts, uploads) });
+    const app = await chat({ ...desk, clock: {}, network: withUploads(posts, uploads) });
     await app.paste("id:composer", { text: "看这个" });
     expect(app.value("id:composer")).toBe("看这个");
     await app.paste("id:composer", { text: Array(200).fill("log line").join("\n") });
     await app.waitFor("id:pasted-doc");
     expect(app.value("id:composer")).toBe("看这个");
     await app.submit("id:composer");
-    await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
+    await app.clock!.runFor(5100);
+    expect(posts.length).toBe(1);
     expect(posts[0]).toMatchObject({ text: "看这个", attachments: ["/media/shot-1.png"] });
   });
 
   test("a pasted Markdown or text file goes as a Markdown document", async () => {
     const posts: { text: string; attachments?: string[] }[] = [];
     const uploads: string[] = [];
-    const app = await chat({ ...desk, network: withUploads(posts, uploads) });
+    const app = await chat({ ...desk, clock: {}, network: withUploads(posts, uploads) });
     await app.paste("id:composer", { files: [here("fixtures/notes.txt")] });
     await app.waitFor("id:pasted-doc");
     expect(app.shows("label:notes.md")).toBe(true);
     await app.type("id:composer", "读一下");
     await app.submit("id:composer");
-    await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
+    await app.clock!.runFor(5100);
+    expect(posts.length).toBe(1);
     expect(posts[0].attachments?.length).toBe(1);
   });
 
@@ -293,7 +297,7 @@ describe("images", () => {
       posts.push(m);
       return { body: { id: "sent-1", ts: new Date().toISOString(), from: "owner", kind: "owner", text: m.text, client_id: m.client_id, attachments: m.attachments } };
     } };
-    const app = await chat({ ...desk, platform, network });
+    const app = await chat({ ...desk, platform, clock: {}, network });
     await app.waitFor("text:上面的一句");
     await app.paste("id:composer", { files: [here("icon.png")] });
     await app.waitFor("id:attachment");
@@ -301,9 +305,10 @@ describe("images", () => {
     else await app.submit("id:composer");
     await app.waitFor("id:recall-send");
     const gap = () => app.layout("id:owner-images")!.y - app.layout("text:上面的一句")!.y;
-    await app.wait(400); // the bubble has settled
+    await app.clock!.runFor(400); // the bubble has settled
     const held = gap();
-    await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
+    await app.clock!.runFor(5100);
+    expect(posts.length).toBe(1);
     await app.waitUntil(() => !app.shows("id:recall-send"));
     expect(gap()).toBe(held);
   });

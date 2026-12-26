@@ -11,8 +11,7 @@ const store = () => localStore({ acts: {}, status: () => ({}), feed: () => [], r
 
 test("slugs: ascii names become kebab-case, CJK-only names get a stable id", () => {
   expect(slugify("NSH i18n")).toBe("nsh-i18n");
-  expect(slugify("社区发展")).toBe(slugify("社区发展"));
-  expect(slugify("社区发展")).toMatch(/^ch-[a-z0-9]+$/);
+  expect(slugify("社区发展")).toBe("ch-fn450g"); // existing project links must keep working
 });
 
 test("results: active channels by slug or name; a run opens none and an archived one gets nothing", () => {

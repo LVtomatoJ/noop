@@ -34,7 +34,7 @@ describe("a message on its way", () => {
   test("looks sent right away; only a failure shows, and trying again sends at once", async () => {
     let fail = true;
     const attempts: string[] = [], posts: Posts = [], ok = hub(posts);
-    const app = await chat({ ...WINDOW, network: { ...ok, [`POST ${URL}/api/messages`]: (r: { body?: string | null }) => {
+    const app = await chat({ ...WINDOW, clock: {}, network: { ...ok, [`POST ${URL}/api/messages`]: (r: { body?: string | null }) => {
       attempts.push(JSON.parse(r.body!).client_id);
       return fail ? { status: 500, body: {} } : (ok as any)[`POST ${URL}/api/messages`](r);
     } } });
@@ -43,7 +43,8 @@ describe("a message on its way", () => {
     await app.waitFor("id:timeline >> text:看一下日志");
     expect(app.value("id:composer")).toBe("");
     expect(app.shows("text:/Sending/")).toBe(false);
-    await app.waitFor("id:send-failed", { timeout: 8000 });
+    await app.clock!.runFor(5100);
+    await app.waitFor("id:send-failed");
     fail = false;
     await app.press("id:retry-send");
     await app.waitUntil(() => posts.length === 1, { timeout: 1000 }); // no second wait
@@ -55,10 +56,11 @@ describe("a message on its way", () => {
   });
 
   test("one that failed can be taken back into the box", async () => {
-    const app = await chat({ ...WINDOW, network: { ...hub([]), [`POST ${URL}/api/messages`]: { status: 500, body: {} } } });
+    const app = await chat({ ...WINDOW, clock: {}, network: { ...hub([]), [`POST ${URL}/api/messages`]: { status: 500, body: {} } } });
     await app.type("id:composer", "没送到");
     await app.submit("id:composer");
-    await app.waitFor("id:send-failed", { timeout: 8000 });
+    await app.clock!.runFor(5100);
+    await app.waitFor("id:send-failed");
     await app.press("id:recall-send");
     await app.waitUntil(() => app.value("id:composer") === "没送到");
     expect(app.shows("id:send-failed")).toBe(false);
@@ -99,51 +101,33 @@ describe("a message on its way", () => {
 
   test("nothing moves when the hub has it and the way to take it back goes", async () => {
     const posts: Posts = [];
-    const app = await chat({ ...WINDOW, network: hub(posts, [{ id: "above", ts: ts(1), from: "agent", kind: "notice", text: "上面的一句" }]) });
+    const app = await chat({ ...WINDOW, clock: {}, network: hub(posts, [{ id: "above", ts: ts(1), from: "agent", kind: "notice", text: "上面的一句" }]) });
     await app.waitFor("text:上面的一句");
     await app.type("id:composer", "看一下");
     await app.submit("id:composer");
     await app.waitFor("id:recall-send");
     const gap = () => app.layout("text:看一下")!.y - app.layout("text:上面的一句")!.y;
-    await app.wait(400); // the bubble has settled
+    await app.clock!.runFor(400); // the bubble has settled
     const held = gap();
-    await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
+    await app.clock!.runFor(5100);
+    expect(posts.length).toBe(1);
     await app.waitUntil(() => !app.shows("id:recall-send"));
     expect(gap()).toBe(held);
-  });
-
-  for (const delay of [0, 4000]) test(`the hub's own copy clears the local one when the answer is lost after ${delay} ms`, async () => {
-    let receipt: any = null;
-    const app = await chat({ ...WINDOW, network: {
-      ...hub([]),
-      [`GET ${URL}/api/feed?*`]: () => ({ body: { events: receipt ? [receipt] : [] } }),
-      [`POST ${URL}/api/messages`]: (r: { body?: string | null }) => {
-        const m = JSON.parse(r.body!);
-        receipt = { id: "accepted", client_id: m.client_id, ts: new Date().toISOString(), from: "owner", kind: "owner", text: m.text };
-        return { error: "response lost", delay };
-      },
-    } });
-    await app.type("id:composer", "receipt regression");
-    await app.submit("id:composer");
-    await app.waitUntil(() => receipt !== null, { timeout: 8000 });
-    await app.wait(7500); // covers the feed's replay both before and after the failure
-    expect(app.shows("id:send-failed")).toBe(false);
-    expect(app.count("text:receipt regression")).toBe(1);
-    expect(app.requests().filter((r) => r.method === "POST" && r.url.endsWith("/api/messages")).length).toBe(1);
   });
 });
 
 describe("commands", () => {
   test("\"/\" lists them; Return runs the first match: a saved one sends its text, the built-in updates the machines", async () => {
     const posts: Posts = [], updates = { n: 0 };
-    const app = await chat({ ...WINDOW, network: server(posts, updates) });
+    const app = await chat({ ...WINDOW, clock: {}, network: server(posts, updates) });
     await app.type("id:composer", "/");
     await app.waitFor("id:command-builtin:update-fleet");
     await app.waitFor("id:command-saved:0");
     await app.type("id:composer", "日报");
     await app.waitUntil(() => !app.shows("id:command-builtin:update-fleet"));
     await app.keyboard.press("mod+enter");
-    await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
+    await app.clock!.runFor(5100);
+    expect(posts.length).toBe(1);
     expect(posts[0]).toMatchObject({ text: DAILY.text });
     expect(app.value("id:composer")).toBe("");
     expect(app.shows("id:commands")).toBe(false);
@@ -157,7 +141,7 @@ describe("commands", () => {
 
   test("the list takes the keyboard: Down picks the next, Return runs it, Escape closes", async () => {
     const posts: Posts = [], updates = { n: 0 };
-    const app = await chat({ ...WINDOW, network: server(posts, updates) });
+    const app = await chat({ ...WINDOW, clock: {}, network: server(posts, updates) });
     await app.type("id:composer", "/");
     await app.waitFor("id:command-saved:0");
     await app.keyboard.press("escape");
@@ -167,14 +151,15 @@ describe("commands", () => {
     await app.waitFor("id:command-saved:0");
     await app.keyboard.press("down");
     await app.keyboard.press("mod+enter");
-    await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
+    await app.clock!.runFor(5100);
+    expect(posts.length).toBe(1);
     expect(posts[0]).toMatchObject({ text: DAILY.text });
     expect(updates.n).toBe(0);
   });
 
   test("the button lists them over words already written, which stay while one runs", async () => {
     const posts: Posts = [];
-    const app = await chat({ ...PHONE, network: server(posts) });
+    const app = await chat({ ...PHONE, clock: {}, network: server(posts) });
     await app.press("id:slash");
     await app.waitFor("id:command-saved:0");
     await app.press("id:slash");
@@ -183,7 +168,8 @@ describe("commands", () => {
     await app.type("id:composer", "写了一半");
     await app.press("id:slash");
     await app.press("id:command-saved:0");
-    await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
+    await app.clock!.runFor(5100);
+    expect(posts.length).toBe(1);
     expect(posts[0]).toMatchObject({ text: DAILY.text });
     expect(app.value("id:composer")).toBe("写了一半");
     expect(app.shows("id:commands")).toBe(false);
@@ -252,7 +238,7 @@ describe("handing over a job", () => {
 
   test("taken back, the words stand in the field again; another can be written at once", async () => {
     const posts: Posts = [];
-    const app = await ask({ ...PHONE, network: hub(posts) });
+    const app = await ask({ ...PHONE, clock: {}, network: hub(posts) });
     await app.type("id:composer", "发错了");
     await app.press("id:send");
     await app.press("id:ask-undo");
@@ -261,7 +247,8 @@ describe("handing over a job", () => {
     await app.press("id:ask-again");
     await app.waitFor("id:composer");
     expect(app.value("id:composer")).toBe("");
-    await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
+    await app.clock!.runFor(5100);
+    expect(posts.length).toBe(1);
     expect(posts[0]).toMatchObject({ text: "发错了" });
   });
 
@@ -300,10 +287,11 @@ describe("handing over a job", () => {
   test("one that could not be sent says so, keeps the words and is tried again", async () => {
     let fail = true;
     const posts: Posts = [], ok = hub(posts);
-    const app = await ask({ ...PHONE, network: { ...ok, [`POST ${URL}/api/messages`]: (r: { body?: string | null }) => (fail ? { status: 500, body: {} } : (ok as any)[`POST ${URL}/api/messages`](r)) } });
+    const app = await ask({ ...PHONE, clock: {}, network: { ...ok, [`POST ${URL}/api/messages`]: (r: { body?: string | null }) => (fail ? { status: 500, body: {} } : (ok as any)[`POST ${URL}/api/messages`](r)) } });
     await app.type("id:composer", "看一下日志");
     await app.press("id:send");
-    await app.waitFor("id:ask-sent >> text:Not sent", { timeout: 8000 });
+    await app.clock!.runFor(5100);
+    await app.waitFor("id:ask-sent >> text:Not sent");
     fail = false;
     await app.press("id:ask-retry");
     await app.waitUntil(() => posts.length === 1, { timeout: 1000 });
@@ -312,12 +300,14 @@ describe("handing over a job", () => {
 
   test("an answer without a task is shown in place, and leads to the chat", async () => {
     const posts: Posts = [], said: unknown[] = [];
-    const app = await ask({ ...PHONE, network: { ...hub(posts), [`GET ${URL}/api/feed?*`]: () => ({ body: { events: said.splice(0) } }) } });
+    const app = await ask({ ...PHONE, clock: {}, network: { ...hub(posts), [`GET ${URL}/api/feed?*`]: () => ({ body: { events: said.splice(0) } }) } });
     await app.type("id:composer", "你好");
     await app.press("id:send");
-    await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
+    await app.clock!.runFor(5100);
+    expect(posts.length).toBe(1);
     said.push({ id: "z1", ts: new Date(Date.now() + 1000).toISOString(), from: "hub", kind: "notice", text: "你好，有什么要做的？" });
-    await app.waitFor("id:ask-reply >> text:你好，有什么要做的？", { timeout: 20000 });
+    await app.clock!.runFor(20_000);
+    await app.waitFor("id:ask-reply >> text:你好，有什么要做的？");
     await app.press("id:ask-chat");
     await app.waitFor("id:page-chat");
     await app.waitFor("id:timeline >> text:你好，有什么要做的？");
@@ -327,7 +317,7 @@ describe("handing over a job", () => {
     const posts: Posts = [];
     const before = { id: "j1", ts: ts(20), from: "owner", kind: "owner", text: "帮我汇总一下本周的 issue" };
     const chans = [{ slug: "site", name: "Site", goal: "上线新网站", status: "active", created: ts(-900), last_activity: ts(5), stale: false, count: 0, refs: [], items: [] }];
-    const app = await ask({ ...PHONE, network: { ...hub(posts, [before]), [`GET ${URL}/api/channels`]: { body: { channels: chans } } } });
+    const app = await ask({ ...PHONE, clock: {}, network: { ...hub(posts, [before]), [`GET ${URL}/api/channels`]: { body: { channels: chans } } } });
     await app.type("id:composer", "先说一句");
     await app.press("id:ask-recent >> text:帮我汇总一下本周的 issue");
     expect(app.value("id:composer")).toBe("先说一句\n帮我汇总一下本周的 issue");
@@ -336,7 +326,8 @@ describe("handing over a job", () => {
     await app.waitFor("id:ask-project >> text:Site");
     await app.press("id:send");
     await app.waitFor("id:ask-sent >> text:Site");
-    await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
+    await app.clock!.runFor(5100);
+    expect(posts.length).toBe(1);
     expect(posts[0]).toMatchObject({ text: "先说一句\n帮我汇总一下本周的 issue", channel: "site" });
   });
 

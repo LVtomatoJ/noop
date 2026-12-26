@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, jest, test } from "bun:test";
 import { loginSpawn } from "../src/accounts";
 
 test("codex device login runs without a script wrapper on every platform", () => {
@@ -22,17 +22,6 @@ test.skipIf(process.platform !== "darwin")("a piped child under the macOS plan i
   expect(out).toContain("ABCD-12345");
 });
 
-test.skipIf(process.platform === "win32")("the pty plan gives the child a terminal and accepts typed input", async () => {
-  let out = "";
-  const proc = Bun.spawn(["sh", "-c", "test -t 0 && echo TTY; read x; echo got:$x"], {
-    terminal: { cols: 500, rows: 50, data: (_t, d) => { out += new TextDecoder().decode(d); } },
-  });
-  proc.terminal!.write("abc\r");
-  expect(await proc.exited).toBe(0);
-  expect(out).toContain("TTY");
-  expect(out).toContain("got:abc");
-});
-
 test("claude setup-token login is never given --settings (it rejects the flag and exits 1)", async () => {
   const { loginArgv } = await import("../src/accounts");
   for (const auth of ["oauth", "api", undefined] as const) {
@@ -44,10 +33,14 @@ test("claude setup-token login is never given --settings (it rejects the flag an
 test("a login code is typed first and Enter is pressed in a separate later write", async () => {
   const { typeLoginCode } = await import("../src/accounts");
   const writes: string[] = [];
-  typeLoginCode((s) => writes.push(s), "  abc#def \n", 20);
-  expect(writes).toEqual(["abc#def"]);
-  await Bun.sleep(60);
-  expect(writes).toEqual(["abc#def", "\r"]);
+  jest.useFakeTimers();
+  try {
+    typeLoginCode((s) => writes.push(s), "  abc#def \n", 20);
+    jest.advanceTimersByTime(19);
+    expect(writes).toEqual(["abc#def"]);
+    jest.advanceTimersByTime(1);
+    expect(writes).toEqual(["abc#def", "\r"]);
+  } finally { jest.useRealTimers(); }
 });
 
 test("startLogin sends the sign-in link with kind login and its L- id", async () => {

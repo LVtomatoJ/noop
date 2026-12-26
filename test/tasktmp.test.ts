@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, setSystemTime, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -36,13 +36,16 @@ test("folders of closed tasks go once they stayed closed for the grace period, r
   writeFileSync(join(root, "T-closed", "deep", "f"), "");
   chmodSync(join(root, "T-closed", "deep"), 0o500);
   const open = (id: string) => id === "T-open";
+  const start = Date.now();
+  setSystemTime(start);
+  onTestFinished(() => { setSystemTime(); });
   await reapTaskTmp(open, root);
   expect(readdirSync(root).sort()).toEqual(["T-closed", "T-open", "mine"]);
-  await Bun.sleep(60);
+  setSystemTime(start + 60);
   await reapTaskTmp(() => true, root, 50); // reopened: the clock starts over
   await reapTaskTmp(open, root, 50);
   expect(readdirSync(root).sort()).toEqual(["T-closed", "T-open", "mine"]);
-  await Bun.sleep(60);
+  setSystemTime(start + 110);
   await reapTaskTmp(open, root, 50);
   expect(readdirSync(root).sort()).toEqual(["T-open", "mine"]); // "mine" is no task's folder
   await reapTaskTmp(() => false, join(root, "missing")); // nothing made yet
