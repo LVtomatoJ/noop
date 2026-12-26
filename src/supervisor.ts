@@ -259,11 +259,11 @@ export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = 
   let merged = 0;
   for (const task of [...tasks]) { // Wake once per merged PR set, preserving any unfinished acceptance work.
     const prs = trackedPrs(task.meta, task.body);
-    if (!prs.length) continue;
+    if (!prs.length || ctx.decision(task.meta.decision ?? "") === "open") continue;
     // A blocked task has already given up on its own condition; once every PR it exists for is merged or closed, the
     // owner has decided. Close it quietly instead of waking it or pinging the owner again (T-10394: T-10076 kept a
     // "stuck" notice alive for #2346 a day after the owner merged it).
-    if (task.folder === "blocked" && ctx.decision(task.meta.decision ?? "") !== "open") {
+    if (task.folder === "blocked") {
       const read = prs.map((r) => readPrState(r).split(" "));
       const states = read.map(([s]) => s);
       const pulls = applyLearnedPulls(task.meta.pulls, prs.map((r, i) => [r, states[i] ?? ""] as [string, string]));
@@ -281,11 +281,11 @@ export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = 
       journal(host, L(`🧭 supervisor: ${task.meta.id} closed, ${prs.join(", ")} already settled`, `🧭 supervisor: ${task.meta.id} 已收尾关闭，${prs.join("、")} 已合并或关闭`)); merged++;
       continue;
     }
-    if (task.meta.children || ctx.decision(task.meta.decision ?? "") === "open") continue;
+    if (task.meta.children) continue;
     const signature = prs.slice().sort().join(",");
     // Second wait after the merge wake (T-10748: T-10690 waited 3h+ for an extra screenshot after gpui-fast#177 merged):
     // the PR is done, so extra checks become a recorded verification gap instead of another wait.
-    if (task.meta.supervisor_merged_prs === signature && task.folder === "waiting") {
+    if (task.meta.supervisor_merged_prs === signature) {
       const gap = task.meta.waiting_on ? ` Unfinished verification recorded as a gap: ${task.meta.waiting_on}` : "";
       const pulls = applyLearnedPulls(task.meta.pulls, prs.map((r) => [r, "MERGED"] as [string, string]));
       writeDoc(P("tasks", "done", `${task.meta.id}.md`), { ...task.meta, ...(pulls !== undefined ? { pulls } : {}), status: "done", finished: new Date(t).toISOString(), wake_at: undefined, wait_kind: undefined, claimed_by: undefined, verification_gap: task.meta.waiting_on },
@@ -295,7 +295,6 @@ export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = 
       journal(host, L(`🧭 supervisor: ${task.meta.id} closed after waiting again on merged ${prs.join(", ")}`, `🧭 supervisor: ${task.meta.id} 的 ${prs.join("、")} 已合并却再次等待，已收尾关闭${task.meta.waiting_on ? `；验证缺口：${task.meta.waiting_on}` : ""}`)); merged++;
       continue;
     }
-    if (task.meta.supervisor_merged_prs === signature) continue;
     const read = prs.map((r) => readPrState(r).split(" "));
     const pulls = applyLearnedPulls(task.meta.pulls, prs.map((r, i) => [r, read[i]?.[0] ?? ""] as [string, string]));
     if (!read.every(([s]) => s === "MERGED") || settledBeforeTask(task.meta, read.map(([, at]) => at))) {

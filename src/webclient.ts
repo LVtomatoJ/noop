@@ -1,5 +1,5 @@
 // The web client the primary and the Worker serve comes from the latest release, not from git: machines
-// have no nsh to build it. It lands in app/dist/web/noob, which `app/build-web.sh` writes in development.
+// have no nsh to build it. It lands in app/dist/web/noop, which `app/build-web.sh` writes in development.
 import { $ } from "bun";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";

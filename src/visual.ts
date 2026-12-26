@@ -3,7 +3,6 @@
 // State is per session name under ~/.noob/visual/<name>/ so parallel reviews never share a display.
 import { $ } from "bun";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { HOME_DIR } from "./core";
 

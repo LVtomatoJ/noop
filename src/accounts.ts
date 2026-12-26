@@ -614,7 +614,7 @@ async function alertIfAllExhausted(cfg: Cfg) {
   (s.alerted ??= {}).all = new Date().toISOString();
   save(s);
   const lines = on.map((a) => {
-    const st = load().accounts[key(a)] ?? {};
+    const st = s.accounts[key(a)] ?? {};
     return L(`• ${key(a)}: ${st.needs_login ? "needs login" : st.cooldown_until ? `out of quota, back around ${new Date(st.cooldown_until).toLocaleTimeString()}` : "?"}`, `• ${key(a)}：${st.needs_login ? "需要登录" : st.cooldown_until ? `额度用尽，约 ${new Date(st.cooldown_until).toLocaleTimeString()} 恢复` : "?"}`);
   });
   await notify([L(`All AI accounts on ${hostName(cfg)} are unavailable, the fleet is paused:`, `${hostName(cfg)} 上所有 AI 账户都不可用，fleet 暂停中：`), ...lines,

@@ -19,12 +19,9 @@ export const RULES_BUDGET = 120_000;
 /** A single memory file this large is due for compaction (principles.md was 28k, taste.md 22k on 2026-11-27). */
 export const FILE_BUDGET = 20_000;
 
-/** Append-only logs: merged by line union across hosts (sync.ts appendOnly), so they are never rewritten or inlined. */
-const LOGS = MEMORY_LOGS;
 /** Read first when the budget runs short: what the judge and agents are built around, then the owner's taste. */
 const FIRST = ["principles.md", "owner.md", "focus.md", "taste.md", "work-style.md"];
 
-const isArchive = isMemoryArchive;
 const mdFiles = (dir: string) => (existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith(".md")).sort() : []);
 
 export type Omitted = { path: string; chars: number; why: "log" | "archive" | "budget" };
@@ -42,8 +39,8 @@ export function buildRules(data = DATA, budget = RULES_BUDGET): RulesBuild {
     for (const f of names) {
       const path = `${dir}/${f}`;
       const text = readFileSync(join(data, dir, f), "utf8").trim();
-      if (dir === "memory" && LOGS.has(f)) { omitted.push({ path, chars: text.length, why: "log" }); continue; }
-      if (dir === "memory" && isArchive(f)) { omitted.push({ path, chars: text.length, why: "archive" }); continue; }
+      if (dir === "memory" && MEMORY_LOGS.has(f)) { omitted.push({ path, chars: text.length, why: "log" }); continue; }
+      if (dir === "memory" && isMemoryArchive(f)) { omitted.push({ path, chars: text.length, why: "archive" }); continue; }
       if (dir === "memory" && text.length > FILE_BUDGET) oversized.push({ path, chars: text.length });
       const part = `<!-- ${path} -->\n${text}`;
       if (used + part.length + 2 > budget) { omitted.push({ path, chars: text.length, why: "budget" }); continue; }

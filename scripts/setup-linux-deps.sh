@@ -5,8 +5,6 @@ set -euo pipefail
 packages=(clang llvm libclang-dev pkg-config)
 if [[ "$TARGET" == linux ]]; then
   packages+=(libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev)
-fi
-if [[ "$TARGET" == linux ]]; then
   packages+=(libgtk-4-1 libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 xvfb xauth)
 fi
 missing=()

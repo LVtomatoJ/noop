@@ -3,7 +3,7 @@ import { $ } from "bun";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, win32 } from "node:path";
-import { type Cfg, CODE, DATA, HOME_DIR, L, P, isCloudDeployHost } from "./core";
+import { type Cfg, CODE, DATA, HOME_DIR, L, P, commitPush, hostName, isCloudDeployHost, journal, loadConfig, pull } from "./core";
 import { acceptNew, acceptRule } from "./guard";
 import { machineName } from "./machine";
 import { sample } from "./resources";
@@ -59,7 +59,6 @@ async function joinViaLogin(url: string, host: string): Promise<string | null> {
  *  `noob init --primary`: the fleet's one primary: deploy your own Worker, seed templates, push them.
  *  A host already set up as the primary (or already joined) keeps its role when init runs again. */
 export async function init(opts: { worker?: string; token?: string; primary?: boolean } = {}) {
-  const { commitPush, pull, loadConfig, hostName } = await import("./core");
   const { readHubToml, syncMode, writeHubToml } = await import("./sync");
   mkdirSync(DATA, { recursive: true });
   const me = machineName();
@@ -287,7 +286,6 @@ export async function selfUpdate(opts: { busy?: number; force?: boolean; deploy?
   if (!forced.ok) { // never test, report and restart on code that was not actually switched
     if (updateBlocked(`git could not move to ${up.slice(0, 7)}: ${forced.error}`)) {
       try {
-        const { loadConfig, hostName, journal } = await import("./core");
         journal(hostName(loadConfig()), `⏸ self-update blocked — git could not move to ${up.slice(0, 7)}: ${forced.error}`);
       } catch {} // a CLI run without a hub still must not fail on the notice
     }
@@ -297,7 +295,6 @@ export async function selfUpdate(opts: { busy?: number; force?: boolean; deploy?
   head = forced.from; // a failed release rolls back to where this branch was, not to the branch it left
   if (forced.note) {
     try {
-      const { loadConfig, hostName, journal } = await import("./core");
       journal(hostName(loadConfig()), `♻️ self-update ${prev.slice(0, 7)} → ${up.slice(0, 7)} overrode local changes: ${forced.note}`);
     } catch {}
   }
@@ -319,7 +316,6 @@ export async function selfUpdate(opts: { busy?: number; force?: boolean; deploy?
       : rejectionKind(deps.exitCode, `${test.stdout}\n${test.stderr}`);
     try { mkdirSync(HOME_DIR, { recursive: true }); writeFileSync(REJECTED(), `${up} ${started} ${kind}`); } catch {}
     console.error(`self-update to ${up.slice(0, 7)} failed tests → rolled back to ${head.slice(0, 7)}`);
-    const { hostName, journal, loadConfig } = await import("./core");
     const cfg = loadConfig();
     if (kind === "timeout") {
       // Nothing for the medic to fix: the same suite passed CI, and the timeouts measure this host, not the code
@@ -337,13 +333,12 @@ export async function selfUpdate(opts: { busy?: number; force?: boolean; deploy?
   }
   seedTemplates(); // new template files appear; existing ones untouched
   { // designated deployment host keeps its own Cloudflare hub in step with the code (Worker or app changed)
-    const { loadConfig } = await import("./core");
     const c = loadConfig();
     const changed = (await g("diff", "--name-only", head, up)).stdout.toString();
     if (c.cloud?.url && isCloudDeployHost(c) && (opts.deploy || /^(cloud|app)\//m.test(changed))) {
       const cloud = await import("./cloud"), err = await cloud.cloudDeploy(c).then((u) => (u ? "" : cloud.lastDeployError || "unknown"), (e) => String(e));
       if (err) { // the machines are new and the Worker is not: said where the owner looks, not only in this machine's service log
-        const { L, hostName, journal } = await import("./core"), { notify } = await import("./notify"), last = err.trim().split("\n").at(-1)!.slice(0, 300);
+        const { notify } = await import("./notify"), last = err.trim().split("\n").at(-1)!.slice(0, 300);
         journal(hostName(c), `❌ the Worker was not updated: ${last}`);
         await notify(L(`The machines are up to date, but the Cloudflare Worker is not: ${last}. Run noob cloud deploy on ${hostName(c)}.`, `机器已经更新，Cloudflare Worker 没有更新成功：${last}。在 ${hostName(c)} 上运行 noob cloud deploy。`), c).catch(() => {});
       }

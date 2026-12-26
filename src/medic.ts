@@ -6,7 +6,7 @@ import { $ } from "bun";
 import { AGY_DEFAULT_MODEL, agyMessages, agySettingsJson, agyUserMessage } from "./agy-output";
 import { codexExec, codexMessages } from "./codex-output";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { arch, homedir, platform, release } from "node:os";
+import { arch, platform, release } from "node:os";
 import { join } from "node:path";
 import { type Cfg, CODE, L, DATA, hostName, HOME_DIR, WORK_DIR, promptStdin, unshim } from "./core";
 

@@ -495,7 +495,7 @@ export function createChatModel(cfg: Cfg, installed: (cli: string) => boolean = 
 
 /** Tries each model in turn: when one fails mid-conversation (timeout, quota, logged out, process died), the next one
  * gets a fresh process, the turns so far are replayed, and the failing turn is sent again. Only when every model fails
- * does the error reach the caller (which then routes the message to the lead without a model). */
+ * does the error reach the caller (which then calls `routeWithoutModel`). */
 export class FallbackModel implements Model {
   constructor(private models: Model[], private onFallback?: (from: number, err: unknown) => void, private canFallback: (err: unknown) => boolean = () => true) {}
   async open(system: string) {
@@ -580,7 +580,7 @@ export type BrainIn = {
   replyTo?: string;
   /** The decision the owner answered minutes ago (the message may change that answer). */
   answered?: string;
-  /** The channel just before this message, oldest first ("owner: …", "lead: …"). */
+  /** The channel just before this message, oldest first. */
   chat?: string[];
   /** When the owner sent it (feed ts), for latency. */
   sentAt?: string;
@@ -729,16 +729,15 @@ export function duplicate(st: ToolStore, op: WriteOp): string | undefined {
 }
 
 /** A bare acknowledgement the brain may leave without a reply or a task. Anything else that ends with neither is a
- *  lost request (T-12417), so the daemon hands it to the lead instead. */
+ *  lost request (T-12417), so the daemon saves it as a task. */
 export const isAck = (text: string) =>
   /^(ok|okay|k|thx|thanks|thank you|got it|cool|nice|好|好的|好滴|嗯|嗯嗯|哦|行|可以|收到|知道了|谢谢|多谢|辛苦了?|👍|🙏)?[\s!！。.~～,，]*$/i.test(text.trim());
 
-/** Latency log (one JSON line per message): ~/.noob/brain.jsonl, local to this machine. */
 /** The chat model cannot answer (CLI missing or logged out, quota, timeout), so nothing can tell what a message is about.
  *  It is not guessed from recency ("the task the team spoke about last"): that silently reopened finished cards the message
  *  had nothing to do with. A reply to a task, or a message written on a task's page, goes to that task, as the owner chose
- *  it. Anything else becomes a new task for the lead, who sees the channel before it and decides. The owner gets a line
- *  saying where it went (`note`), and `why` is the one-line reason for the journal. */
+ *  it. Otherwise the message becomes a new task. The owner gets a line saying where it went (`note`), and `why` is
+ *  the one-line reason for the journal. */
 export async function routeWithoutModel(st: ToolStore, o: { text: string; reply?: string; why: unknown }): Promise<{ ok: boolean; id?: string; amended: boolean; note: string; why: string }> {
   const why = String(o.why).split("\n")[0].slice(0, 160);
   if (o.reply) {
@@ -754,6 +753,7 @@ export async function routeWithoutModel(st: ToolStore, o: { text: string; reply?
   return { ok: true, id, amended: false, why, note: L(`The chat assistant is unavailable right now, so I made this task ${id}.`, `聊天助手暂时不可用，已建成任务 ${id}。`) };
 }
 
+/** Latency log (one JSON line per message): ~/.noob/brain.jsonl, local to this machine. */
 export function logBrain(m: BrainIn, out: BrainOut, receivedAt: number) {
   try {
     mkdirSync(HOME_DIR, { recursive: true });
