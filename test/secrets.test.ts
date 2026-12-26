@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { ACCOUNT_SECRET, seal, secretProblem, unseal } from "../cloud/src/secrets";
 import { sharedSecrets, _resetSecretCache } from "../src/secrets";
 import { mcpLaunch } from "../src/runner";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 
 describe("shared secrets", () => {
   test("sealed values open only with the same machine key and name", async () => {
@@ -64,6 +64,5 @@ describe("shared secrets", () => {
     expect(c.args.join(" ")).not.toContain("secret-value");
     expect(c.env.T).toBe("secret-value");
     expect((await mcpLaunch("claude", { mcp_servers: [] } as any, {})).args).toEqual([]);
-    expect(existsSync).toBeDefined();
   });
 });

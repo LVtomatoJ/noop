@@ -2,7 +2,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initFilesSchema } from "../cloud/src/files";
-import { Mcp, type McpHost, okRedirect, pkceChallenge } from "../cloud/src/mcp";
+import { Mcp, type McpHost, pkceChallenge } from "../cloud/src/mcp";
 import { taskHistory, taskInfo, taskLine } from "../cloud/src/tools";
 
 function sqlOf() {
@@ -353,13 +353,6 @@ test("resources/list_changed when the set of open tasks or decisions changes", a
   expect(JSON.parse((await rpc(mcp, "resources/read", { uri: "noob://decisions/D-0099" }, sid)).body.result.contents[0].text).question).toBe("合并吗？");
   void append;
   for (const s of mcp.streams) s.close();
-});
-
-test("redirect URIs: https or loopback only", () => {
-  expect(okRedirect("https://chatgpt.com/connector_platform_oauth_redirect")).toBe(true);
-  expect(okRedirect("http://localhost:6274/oauth/callback")).toBe(true);
-  expect(okRedirect("http://example.com/cb")).toBe(false);
-  expect(okRedirect("javascript:alert(1)")).toBe(false);
 });
 
 test("task history: every task in pages, newest first, and any one of them on its own", () => {

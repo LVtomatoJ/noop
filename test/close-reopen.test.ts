@@ -20,6 +20,7 @@ test("closing a task discards only the run that was alive: the run after a reope
     mock.module("./src/github", () => ({ ...github, githubStarved: async () => ({ starved: false }) }));
     console.error = () => {};
     const { closeTask, tick } = await import("./src/cli");
+    const { agentProcs } = await import("./src/runner");
     const { reopenTask } = await import("./src/brain");
 
     // the agent logs its start and runs until the test lets it finish
@@ -48,11 +49,10 @@ test("closing a task discards only the run that was alive: the run after a reope
 
     // 1. Cancelling a running task stops its agent and drops its result.
     await begin("T-9601");
+    assert.ok(agentProcs.has("T-9601"));
     assert.equal(await closeTask("worker", "T-9601"), "cancelled");
     await tick(cfg, false);
-    await Bun.sleep(500);
-    writeFileSync(go, "");
-    await Bun.sleep(500);
+    await until(() => !agentProcs.has("T-9601"));
     assert.equal(started(), 1);
     assert.ok(existsSync(file("rejected", "T-9601")) && !["active", "inbox", "done", "failed"].some((d) => existsSync(file(d, "T-9601"))));
     assert.doesNotMatch(readDoc(file("rejected", "T-9601")).body, /agent result/);

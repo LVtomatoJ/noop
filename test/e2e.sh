@@ -71,6 +71,8 @@ batch_minutes = 0
 enabled = false
 # HOME is on the temp filesystem, often a small one: no low-disk cleanup (it deletes old files in the shared temp directory)
 [resources]
+# The fake CLI runs even when the host lacks headroom for a real agent.
+mem_min_pct = 0
 disk_min_gb = 0
 disk_min_pct = 0
 disk_hard_min_gb = 0

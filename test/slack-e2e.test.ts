@@ -2,7 +2,8 @@
 // conversations.replies, chat.postMessage) through a stubbed fetch, and Socket Mode through a real local websocket.
 // Covers what the owner checks in a real workspace: the status turns connected, DMs and @mentions go to one standing task,
 // a fact reply goes out once per thread, and nothing is posted where the owner already answered.
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, jest, test } from "bun:test";
+import { socketInbox } from "./socket";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { P } from "../src/core";
 import { readState, replyCmd, sendCmd, slackStatus, superviseSlack } from "../src/slack";
@@ -11,16 +12,18 @@ const OWNER = "U1", PEER = "U2";
 const threads: Record<string, { ts: string; user: string; text: string }[]> = {};
 const posted: { channel: string; thread: string; text: string; ts: string; unfurl_links: string; unfurl_media: string }[] = [];
 let sockets: any[] = [];
-let acks: string[] = [];
+const connected = Promise.withResolvers<void>();
+const acks = socketInbox<string>();
 let server: ReturnType<typeof Bun.serve>;
 let stop: () => void;
 const realFetch = globalThis.fetch;
 let n = 100, failSend = false;
 
-const until = async (cond: () => boolean, ms = 10_000) => {
-  for (let t = 0; t < ms; t += 20) { if (cond()) return; await Bun.sleep(20); }
-  throw new Error("timed out");
-};
+// Slack acknowledges an envelope after handling it. Only then let the batch timer fire.
+async function batch() {
+  await acks.wait((id) => id === `e${n}`);
+  jest.advanceTimersByTime(3_000);
+}
 const push = (event: Record<string, unknown>) => {
   const msg = { type: "message", ts: `${++n}.0`, ...event } as any;
   const k = `${msg.channel}:${msg.thread_ts ?? msg.ts}`;
@@ -36,7 +39,7 @@ beforeAll(async () => {
     port: 0,
     fetch(req, s) { return s.upgrade(req, { data: null }) ? undefined : new Response("no", { status: 400 }); },
     websocket: {
-      open(ws) { sockets.push(ws); ws.send(JSON.stringify({ type: "hello" })); },
+      open(ws) { sockets.push(ws); ws.send(JSON.stringify({ type: "hello" })); connected.resolve(); },
       message(_ws, m) { acks.push(JSON.parse(String(m)).envelope_id); },
       close(ws) { sockets = sockets.filter((x) => x !== ws); },
     },
@@ -67,11 +70,14 @@ beforeAll(async () => {
   mkdirSync(P("journal"), { recursive: true });
   writeFileSync(P("settings.json"), JSON.stringify({ slack: { enabled: true, channels: ["C1"], daily_limit: 5 } }));
   // a minute tick, as in the daemon: messages must still reach the task within seconds (T-12884)
+  jest.useFakeTimers();
   stop = superviseSlack("test-host", async (fn) => fn(), 60_000);
+  await connected.promise;
 });
 
 afterAll(() => {
   stop?.();
+  jest.useRealTimers();
   server?.stop(true);
   globalThis.fetch = realFetch;
   delete process.env.NOOB_SLACK_APP_TOKEN;
@@ -80,21 +86,21 @@ afterAll(() => {
 
 test("Slack end to end: connected, DM and @ become one task, one fact reply per thread, silent where the owner answered", async () => {
   // 1) the settings view shows connected, with the workspace and the owner's name
-  await until(() => slackStatus().state === "connected" && sockets.length > 0);
   expect(slackStatus()).toMatchObject({ state: "connected", team: "Test WS", user: "owner" });
 
   // 2) a DM and an @mention reach a task; plain channel chatter does not
   const dm = push({ channel: "D9", channel_type: "im", user: PEER, text: "Is PR #12 merged?" });
   const at = push({ channel: "C1", channel_type: "channel", user: PEER, text: `<@${OWNER}> where is the release checklist?` });
   push({ channel: "C1", channel_type: "channel", user: PEER, text: "lunch anyone?" });
-  await until(() => !!batchTask() && readState().acked === 2);
+  await batch();
+  expect(readState().acked).toBe(2);
   const body = readFileSync(batchTask(), "utf8");
   expect(body).toContain("Is PR #12 merged?");
   expect(body).toContain("release checklist");
   expect(body).not.toContain("lunch");
   expect(body).toContain("needs_decision"); // the batch task is told to put everything else on a decision card
   expect(slackStatus().received).toBe(2);
-  expect(acks.length).toBeGreaterThanOrEqual(3); // every envelope acknowledged
+  expect(acks.frames).toEqual(["e101", "e102", "e103"]); // every envelope acknowledged
 
   // 3) a fact with evidence goes out once in a DM, with the signature; a second reply in that thread is refused
   await replyCmd({ slack: { channels: ["C1"], daily_limit: 5 } }, { channel: "D9", thread: dm, kind: "fact", evidence: "https://github.com/o/r/pull/12", text: "PR #12 was merged this morning." }, "test-host");
@@ -105,29 +111,33 @@ test("Slack end to end: connected, DM and @ become one task, one fact reply per 
   expect(posted[0]!.text).toContain("acting for <@U1>");
   await expect(replyCmd({ slack: { channels: ["C1"], daily_limit: 5 } }, { channel: "D9", thread: dm, kind: "fact", evidence: "#12", text: "Also: CI is green." }, "test-host")).rejects.toThrow("one reply per thread");
   // Noob's own post, echoed back as the owner's message, is not taken for the owner speaking, nor spooled again
-  await Bun.sleep(300);
+  await acks.wait((id) => id === `e${posted[0]!.ts}`);
   expect(readState().threads[`D9:${dm}`]?.owner).toBeFalsy();
   expect(slackStatus().received).toBe(2);
 
   // 4) the owner answers the @mention thread themselves → Noob does not post there
   push({ channel: "C1", channel_type: "channel", thread_ts: at, user: OWNER, text: "It's in docs/release.md" });
-  await until(() => readState().threads[`C1:${at}`]?.owner === true);
+  await acks.wait((id) => id === `e${n}`);
+  expect(readState().threads[`C1:${at}`]?.owner).toBe(true);
   await expect(replyCmd({ slack: { channels: ["C1"], daily_limit: 5 } }, { channel: "C1", thread: at, kind: "fact", evidence: "https://github.com/o/r/blob/main/docs/release.md", text: "See docs/release.md." }, "test-host")).rejects.toThrow("owner already replied");
   expect(posted).toHaveLength(1);
 });
 
 test("the owner answering after the watch saw the thread is caught right before sending", async () => {
+  const before = posted.length;
   // a fresh @mention, then the owner replies in Slack while the listener is not told (e.g. it was reconnecting)
   const at = push({ channel: "C1", channel_type: "channel", user: PEER, text: `<@${OWNER}> is CI green on #13?` });
-  await until(() => !!readState().threads[`C1:${at}`]);
+  await acks.wait((id) => id === `e${n}`);
+  expect(readState().threads[`C1:${at}`]).toBeDefined();
   threads[`C1:${at}`]!.push({ ts: `${++n}.0`, user: OWNER, text: "yes" }); // only visible to conversations.replies
   await expect(replyCmd({ slack: { channels: ["C1"], daily_limit: 5 } }, { channel: "C1", thread: at, kind: "fact", evidence: "#13", text: "CI on #13 is green." }, "test-host")).rejects.toThrow("owner already replied");
-  expect(posted).toHaveLength(1);
+  expect(posted).toHaveLength(before);
 });
 
 test("a card sends the reply the owner approved once, and nothing for an id that is no card", async () => {
   const [a, b] = ["Can you ship on Friday?", "And on Monday?"].map((text) => push({ channel: "D9", channel_type: "im", user: PEER, text }));
-  await until(() => !!readState().threads[`D9:${b}`]?.task);
+  await batch();
+  expect(readState().threads[`D9:${b}`]?.task).toBeTruthy();
   mkdirSync(P("decisions", "closed"), { recursive: true });
   const card = P("decisions", "closed", "D-901.md"), before = posted.length;
   writeFileSync(card, `---\nid: D-901\ntask: ${readState().task}\nanswer: A\nanswered_by: owner(chat)\n---\n`);
@@ -145,19 +155,23 @@ test("a card sends the reply the owner approved once, and nothing for an id that
 });
 
 test("later messages go to the same Slack task instead of a new one each time", async () => {
+  push({ channel: "D9", channel_type: "im", user: PEER, text: "Start with #13" });
+  await batch();
   const id = readState().task!;
   // still queued: the new message is added to it
   push({ channel: "D9", channel_type: "im", user: PEER, text: "Can you look at #14?" });
-  await until(() => readFileSync(batchTask(), "utf8").includes("look at #14"));
+  await batch();
+  expect(readFileSync(batchTask(), "utf8")).toContain("look at #14");
   expect(readState().task).toBe(id);
-  expect(readFileSync(batchTask(), "utf8")).toContain("Is PR #12 merged?");
+  expect(readFileSync(batchTask(), "utf8")).toContain("Start with #13");
   // finished: the same task is reopened with only the new message
   const done = P("tasks", "done", `${id}.md`);
   mkdirSync(P("tasks", "done"), { recursive: true });
   writeFileSync(done, readFileSync(batchTask(), "utf8").replace("---\n", "---\nskills_used: reporting@1\n"));
   rmSync(batchTask());
   push({ channel: "D9", channel_type: "im", user: PEER, text: "And #15?" });
-  await until(() => !!batchTask() && readFileSync(batchTask(), "utf8").includes("And #15?"));
+  await batch();
+  expect(readFileSync(batchTask(), "utf8")).toContain("And #15?");
   expect(readState().task).toBe(id);
   expect(existsSync(done)).toBe(false);
   const body = readFileSync(batchTask(), "utf8");

@@ -33,9 +33,9 @@ describe("the timeline", () => {
 
   test("sending while reading history keeps the place; a note says it was sent and takes it back", async () => {
     const posts: Posts = [];
-    const app = await chat({ ...WINDOW, network: hub(posts, many(120, "Read")) });
+    const app = await chat({ ...WINDOW, clock: {}, network: hub(posts, many(120, "Read")) });
     await app.waitFor("Read message 119");
-    await app.wait(300);
+    await app.clock!.runFor(300);
     await app.scroll("id:timeline", -2500);
     await app.waitFor("label:Back to bottom");
     const onScreen = () => app.texts().filter((t) => t.startsWith("Read message"));
@@ -43,8 +43,10 @@ describe("the timeline", () => {
     await app.type("id:composer", "顺带一句");
     await app.keyboard.press("mod+enter");
     await app.waitFor("id:sent-note >> text:Undo");
-    await app.waitUntil(() => posts.length === 1, { timeout: 10000 });
-    await app.waitUntil(() => !app.shows("id:sent-note"), { timeout: 4000 });
+    await app.clock!.runFor(5100);
+    expect(posts.length).toBe(1);
+    await app.clock!.runFor(4000);
+    expect(app.shows("id:sent-note")).toBe(false);
     expect(app.shows("label:Back to bottom")).toBe(true); // still reading where it was
     expect(app.shows("label:/new message/")).toBe(false); // the owner's own message is not news to them
     expect(onScreen().filter((t) => !before.includes(t))).toEqual([]);
@@ -82,19 +84,20 @@ describe("the timeline", () => {
   for (const size of [PHONE, WINDOW, { ...PHONE, platform: "android" as const }]) test(`a new message leaves a timeline scrolled up where it is; at the end it follows (${size.platform})`, async () => {
     const later: unknown[] = [];
     const arrive = (text: string) => later.push({ id: text, ts: new Date().toISOString(), from: "agent", kind: "notice", text });
-    const app = await chat({ ...size, network: { ...hub([], many(250, "Tail")), [`GET ${URL}/api/feed?*`]: () => ({ body: { events: later.splice(0) } }) } });
+    const app = await chat({ ...size, clock: {}, network: { ...hub([], many(250, "Tail")), [`GET ${URL}/api/feed?*`]: () => ({ body: { events: later.splice(0) } }) } });
     await app.waitUntil(() => app.texts().some((text) => text.startsWith("Tail message")));
     if (app.shows("label:Back to bottom")) await app.press("label:Back to bottom");
     await app.waitFor("Tail message 249");
-    await app.wait(300); // the first measurements and the first scroll settle
+    await app.clock!.runFor(300); // the first measurements and the first scroll settle
     expect(app.shows("label:Back to bottom")).toBe(false);
 
     // Just off the end, closer than a message: it stays put and counts what came below.
     await app.scroll("id:timeline", size.platform === "ios" ? -40 : -240);
     await app.waitFor("label:Back to bottom");
     arrive("Below the fold");
-    await app.waitFor("label:1 new message", { timeout: 10000 });
-    await app.wait(300); // following would reach the end, and the end clears the count
+    await app.clock!.runFor(10_000);
+    await app.waitFor("label:1 new message");
+    await app.clock!.runFor(300); // following would reach the end, and the end clears the count
     expect(app.shows("label:1 new message")).toBe(true);
 
     // Further up, what is on screen does not change.
@@ -103,8 +106,9 @@ describe("the timeline", () => {
     const before = onScreen();
     expect(before.length).toBeGreaterThan(0);
     arrive("Further below");
-    await app.waitFor("label:2 new messages", { timeout: 10000 });
-    await app.wait(300);
+    await app.clock!.runFor(10_000);
+    await app.waitFor("label:2 new messages");
+    await app.clock!.runFor(300);
     // Rows mounted around the viewport come and go; none from nearer the end may appear.
     expect(onScreen().filter((t) => !before.includes(t))).toEqual([]);
 
@@ -113,34 +117,37 @@ describe("the timeline", () => {
     await app.waitFor("Further below");
     await app.waitUntil(() => !app.shows("id:to-end"));
     arrive("Followed");
-    await app.waitFor("Followed", { timeout: 10000 });
+    await app.clock!.runFor(10_000);
+    await app.waitFor("Followed");
     expect(app.shows("id:to-end")).toBe(false);
   });
 
   test("messages that arrive together are all counted", async () => {
     const later: unknown[] = [];
-    const app = await chat({ ...WINDOW, network: { ...hub([], many(120, "Old")), [`GET ${URL}/api/feed?*`]: () => ({ body: { events: later.splice(0) } }) } });
+    const app = await chat({ ...WINDOW, clock: {}, network: { ...hub([], many(120, "Old")), [`GET ${URL}/api/feed?*`]: () => ({ body: { events: later.splice(0) } }) } });
     await app.waitFor("Old message 119");
-    await app.wait(300);
+    await app.clock!.runFor(300);
     await app.scroll("id:timeline", -1500);
     await app.waitFor("label:Back to bottom");
     later.push(...[1, 2, 3].map((n) => ({ id: `b${n}`, ts: new Date(Date.now() + n).toISOString(), from: "agent", kind: "notice", text: `Batch ${n}` })));
-    await app.waitFor("label:3 new messages", { timeout: 10000 });
+    await app.clock!.runFor(10_000);
+    await app.waitFor("label:3 new messages");
   });
 
   test("a new message preserves existing content", async () => {
     let arrival = false;
     const old = { id: "old", ts: "2026-11-07T01:00:00Z", from: "lead", kind: "notice", text: "Existing message stays in place" };
     const next = { id: "next", ts: "2026-11-07T02:00:00Z", from: "lead", kind: "notice", text: "New message enters smoothly" };
-    const app = await chat({ width: 600, height: 800, network: {
+    const app = await chat({ width: 600, height: 800, clock: {}, network: {
       [`GET ${URL}/api/feed`]: { body: { events: [old] } },
       [`GET ${URL}/api/feed?*`]: () => ({ body: { events: arrival ? [next] : [] } }),
       [`GET ${URL}/api/status`]: { body: { tasks: {}, active: [], decisions: [], recent: [], hosts: [] } },
     } });
     await app.waitFor(old.text);
     arrival = true;
-    await app.waitFor(next.text, { timeout: 10000 });
-    await app.wait(300);
+    await app.clock!.runFor(10_000);
+    await app.waitFor(next.text);
+    await app.clock!.runFor(300);
     expect(app.shows(old.text)).toBe(true);
   });
 
@@ -208,14 +215,15 @@ describe("what is read", () => {
 describe("a card in the chat", () => {
   test("is answered with one press, which can be taken back", async () => {
     const posts: Posts = [];
-    const app = await chat({ ...WINDOW, network: hub(posts) });
+    const app = await chat({ ...WINDOW, clock: {}, network: hub(posts) });
     await app.press("id:opt-D-0001-B");
     await app.waitFor("id:replied-D-0001 >> text:B: 升级"); // before it has left
     expect(app.shows("id:opt-D-0001-B")).toBe(false);
     await app.press("id:recall-send");
     await app.waitFor("id:opt-D-0001-B");
     await app.press("id:opt-D-0001-A");
-    await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
+    await app.clock!.runFor(5100);
+    expect(posts.length).toBe(1);
     expect(posts[0]).toMatchObject({ text: "D-0001 A" });
     expect(app.shows("id:replied-D-0001")).toBe(true);
   });
@@ -235,12 +243,13 @@ describe("a card in the chat", () => {
       { id: "r1", ts: ts(10), from: "hub", kind: "decision", ref: "D-0801", text: "发布 1.4.0 吗？", options: ["A: 发布 1.4.0", "B: 再等等"] },
       { id: "r2", ts: ts(20), from: "hub", kind: "decision", ref: "D-0801", text: "发布 1.4.1 吗？", options: ["A: 发布 1.4.1", "B: 再等等"] },
     ];
-    const app = await chat({ ...WINDOW, height: 1100, network: waits(posts, again, "D-0801") });
+    const app = await chat({ ...WINDOW, height: 1100, clock: {}, network: waits(posts, again, "D-0801") });
     await app.waitFor("id:replaced-r1");
     expect(app.shows("id:replaced-r2")).toBe(false);
     expect(app.count("id:opt-D-0801-A")).toBe(1);
     await app.press("id:msg-r2 >> id:opt-D-0801-A");
-    await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
+    await app.clock!.runFor(5100);
+    expect(posts.length).toBe(1);
     expect(posts.map((p) => p.text)).toEqual(["D-0801 A"]);
   });
 
@@ -255,16 +264,18 @@ describe("a card in the chat", () => {
 
   test("can be ignored, or answered in the owner's own words", async () => {
     const posts: Posts = [];
-    const app = await chat({ ...WINDOW, network: waits(posts, [prDecision], "D-H0003") });
+    const app = await chat({ ...WINDOW, clock: {}, network: waits(posts, [prDecision], "D-H0003") });
     await app.press("id:ignore-D-H0003");
-    await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
+    await app.clock!.runFor(5100);
+    expect(posts.length).toBe(1);
     expect(posts[0]).toMatchObject({ text: "D-H0003 忽略" });
     await app.waitFor("id:replied-D-H0003 >> text:Ignored");
     await app.press("id:other-D-0001");
     await app.waitFor("id:reply-chip >> text:要不要升级依赖？建议：B");
     await app.type("id:composer", "先等一周");
     await app.keyboard.press("mod+enter");
-    await app.waitUntil(() => posts.length === 2, { timeout: 8000 });
+    await app.clock!.runFor(5100);
+    expect(posts.length).toBe(2);
     expect(posts[1]).toMatchObject({ text: "先等一周", reply_to: "D-0001" });
     expect(app.value("id:composer")).toBe("");
   });
@@ -387,7 +398,7 @@ describe("a message", () => {
   test("a reply names its task and quotes the message", async () => {
     const posts: Posts = [];
     const said = { id: "e9", ts: ts(9), from: "dev@linux-box", kind: "notice", ref: "T-0125", text: "\n  \t nsh #812   主要修的是文字排版\n细节在 PR 里" };
-    const app = await chat({ ...WINDOW, network: hub(posts, [said]) });
+    const app = await chat({ ...WINDOW, clock: {}, network: hub(posts, [said]) });
     await app.waitFor("id:reply-e9");
     expect(app.shows("id:reply-e1")).toBe(false); // a message with no task can't be replied to
     await app.hover("text:/主要修的是文字排版/");
@@ -396,7 +407,8 @@ describe("a message", () => {
     expect(app.shows("id:reply-chip >> text:/Noob/")).toBe(false); // no name: everything is said by Noob
     await app.type("id:composer", "为何我看图片不清晰呢");
     await app.press("id:send");
-    await app.waitUntil(() => posts.length === 1, { timeout: 10_000 });
+    await app.clock!.runFor(5100);
+    expect(posts.length).toBe(1);
     expect(posts[0]).toMatchObject({ text: "为何我看图片不清晰呢", reply_to: "T-0125" });
     expect(app.shows("id:reply-chip")).toBe(false);
     await app.waitFor("id:reply-to-T-0125 >> text:/nsh #812 +主要修的是文字排版/");

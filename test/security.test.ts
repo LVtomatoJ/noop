@@ -46,6 +46,8 @@ test("OAuth redirects: only Claude, ChatGPT and loopback", () => {
   expect(okRedirect("https://chatgpt.com/connector_platform_oauth_redirect")).toBe(true);
   expect(okRedirect("http://localhost:6274/oauth/callback")).toBe(true);
   expect(okRedirect("http://127.0.0.1:33418/callback")).toBe(true);
+  expect(okRedirect("http://example.com/cb")).toBe(false);
+  expect(okRedirect("javascript:alert(1)")).toBe(false);
   expect(okRedirect("https://evil.example.com/cb")).toBe(false);
   expect(okRedirect("https://claude.ai.evil.com/cb")).toBe(false);
   expect(okRedirect("https://evilclaude.ai/cb")).toBe(false);

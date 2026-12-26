@@ -2,7 +2,8 @@
 // the REST API through a stubbed fetch and the Gateway through a real local websocket that speaks the Gateway
 // protocol (Hello, Identify, READY, GUILD_CREATE, MESSAGE_CREATE, heartbeats). Covers spool → standing task →
 // digest → a gated reply.
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, jest, test } from "bun:test";
+import { socketInbox } from "./socket";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { P } from "../src/core";
 import { BUILTIN_ROUTINES } from "../src/builtin-routines";
@@ -99,12 +100,18 @@ test("the digest routine runs daily on the primary, only while Discord is on, an
 
 // ------------------------------------------------------------------ end to end against a fake Discord
 let server: ReturnType<typeof Bun.serve>;
-let sockets: any[] = [], identified: any[] = [], heartbeats = 0;
+let sockets: any[] = [], identified: any[] = [];
+const heartbeats = socketInbox<number>();
 const posted: { channel: string; body: any }[] = [];
 const realFetch = globalThis.fetch;
 let stop: () => void, seq = 0, nid = 500;
-const until = async (cond: () => boolean, ms = 10_000) => { for (let t = 0; t < ms; t += 20) { if (cond()) return; await Bun.sleep(20); } throw new Error("timed out"); };
 const dispatch = (t: string, d: unknown) => { for (const ws of sockets) ws.send(JSON.stringify({ op: 0, t, s: ++seq, d })); };
+// A requested heartbeat carries the last dispatch sequence. Advance the clock only
+// after the client has processed the entire burst, including ignored messages.
+async function confirmDispatch() {
+  for (const ws of sockets) ws.send(JSON.stringify({ op: 1 }));
+  await heartbeats.wait((s) => s === seq);
+}
 const say = (channel: string, content: string, author = { id: "u7", username: "dev7" }) => { const id = String(++nid); dispatch("MESSAGE_CREATE", { id, channel_id: channel, guild_id: G, type: 0, author, content: `<@9> ${content}`, mentions: [{ id: "9", username: "huacnlee" }], timestamp: "2026-12-16T02:00:00Z" }); return id; };
 const batchTask = () => { const id = readState().task; return id && existsSync(P("tasks", "inbox", `${id}.md`)) ? P("tasks", "inbox", `${id}.md`) : ""; };
 
@@ -113,14 +120,15 @@ beforeAll(() => {
     port: 0,
     fetch(req, s) { return s.upgrade(req, { data: null }) ? undefined : new Response("no", { status: 400 }); },
     websocket: {
-      open(ws) { sockets.push(ws); ws.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 200 } })); },
+      open(ws) { sockets.push(ws); ws.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 6_000 } })); },
       message(ws, raw) {
         const p = JSON.parse(String(raw));
-        if (p.op === 1) { heartbeats++; ws.send(JSON.stringify({ op: 11 })); }
+        if (p.op === 1) { heartbeats.push(p.d); ws.send(JSON.stringify({ op: 11 })); }
         if (p.op === 2) {
           identified.push(p.d);
           ws.send(JSON.stringify({ op: 0, t: "READY", s: ++seq, d: { session_id: "s1", resume_gateway_url: `ws://127.0.0.1:${server.port}`, user: { id: BOT, username: "noob-bot" }, application: { id: "app1" } } }));
           ws.send(JSON.stringify({ op: 0, t: "GUILD_CREATE", s: ++seq, d: { id: G, name: "NSH", channels: [{ id: CH, name: "help", type: 0 }, { id: FORUM, name: "questions", type: 15 }, { id: "v1", name: "voice", type: 2 }], threads: [{ id: "301", parent_id: FORUM }] } }));
+          ws.send(JSON.stringify({ op: 1 })); // request the last sequence the client processed
         }
       },
       close(ws) { sockets = sockets.filter((x) => x !== ws); },
@@ -140,11 +148,13 @@ beforeAll(() => {
   process.env.NOOB_MODEL = "claude-opus-5-6";
   mkdirSync(P("journal"), { recursive: true });
   writeFileSync(P("settings.json"), JSON.stringify({ discord: { enabled: true, guilds: [{ id: G, name: "NSH", channels: [CH, FORUM] }], daily_limit: 5 } }));
+  jest.useFakeTimers();
   stop = superviseDiscord("test-host", async (fn) => fn(), 60_000);
 });
 
 afterAll(() => {
   stop?.();
+  jest.useRealTimers();
   server?.stop(true);
   globalThis.fetch = realFetch;
   delete process.env.NOOB_DISCORD_BOT_TOKEN;
@@ -152,7 +162,7 @@ afterAll(() => {
 });
 
 test("Discord end to end: connected, watched messages → one standing task → digest → a gated, signed reply", async () => {
-  await until(() => discordStatus().state === "connected" && sockets.length > 0);
+  await heartbeats.wait((s) => s === seq); // READY and GUILD_CREATE
   expect(identified[0]).toMatchObject({ token: "test-token", intents: INTENTS });
   const v = discordStatus();
   expect(v).toMatchObject({ state: "connected", bot: "noob-bot", app: "app1" });
@@ -162,7 +172,9 @@ test("Discord end to end: connected, watched messages → one standing task → 
   say("301", "Forum post: Button press not firing on Linux"); // a thread under the watched forum
   say(OTHER, "off-topic chatter"); // not watched
   say(CH, "beep", { id: "b2", username: "otherbot", bot: true } as any); // another bot: spooled for context, never wakes
-  await until(() => !!batchTask() && readState().acked === 3, 15_000);
+  await confirmDispatch();
+  jest.advanceTimersByTime(5_000); // flush the burst before the 10 s periodic check
+  expect(readState().acked).toBe(3);
   const body = readFileSync(batchTask(), "utf8");
   expect(body).toContain("How do I set the window title");
   expect(body).toContain("thread in " + FORUM);
@@ -188,14 +200,17 @@ test("Discord end to end: connected, watched messages → one standing task → 
   expect(readState().seen[q]?.replied).toBe(id);
   // once per message
   await expect(replyCmd(live, { channel: CH, message: q, text: "again https://x.y", evidence: "https://x.y" }, "test-host")).rejects.toThrow(/already answered/);
-  expect(heartbeats).toBeGreaterThan(0);
+  jest.advanceTimersByTime(1_000); // the gateway requested a heartbeat at 6 s
+  await heartbeats.wait((s) => s === seq);
   expect(digest(false)).toContain("No new"); // the reply itself is not spooled (bot's own message)
   // finished, then a new message: the same task again, as new work and not as that run sent back
   const at = batchTask(), done = at.replace(/([\\/])inbox([\\/])/, "$1done$2");
   mkdirSync(P("tasks", "done"), { recursive: true });
   writeFileSync(done, readFileSync(at, "utf8").replace("---\n", "---\nskills_used: triage-inbound@1\n")); rmSync(at);
   say(CH, "Where are the release notes?");
-  await until(() => !!batchTask() && readFileSync(batchTask(), "utf8").includes("release notes"), 15_000);
+  await confirmDispatch();
+  jest.advanceTimersByTime(4_000); // periodic check at 10 s
+  expect(readFileSync(batchTask(), "utf8")).toContain("release notes");
   expect(batchTask()).toBe(at);
   expect(readFileSync(at, "utf8")).not.toContain("skills_used");
 }, 30_000);

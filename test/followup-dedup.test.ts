@@ -1,7 +1,16 @@
-import { expect, test } from "bun:test";
-import { appendFileSync } from "node:fs";
+import { expect, onTestFinished, test } from "bun:test";
+import { appendFileSync, rmSync } from "node:fs";
 import { openFollowups, sameFollowup } from "../src/cli";
-import { newTask } from "../src/core";
+import { newTask, P, type TaskOpts } from "../src/core";
+
+// The inbox is shared with other suites. Remove only the task this test created.
+function addFollowup(parent: string, request: TaskOpts & { title: string; body: string }) {
+  const id = newTask(request.title, request.body, { ...request, source: `followup:${parent}` });
+  onTestFinished(() => {
+    for (const dir of ["inbox", "proposed"]) rmSync(P("tasks", dir, `${id}.md`), { force: true });
+  });
+  return id;
+}
 
 const open = [
   { id: "T-1", requires: "ios", title: "Check the app on iOS" },
@@ -32,7 +41,7 @@ test("a host pin does not conflate distinct engineering followups", () => {
     repo: " acme/dashboard ",
     body: "Compare the daily totals.",
   };
-  const id = newTask(request.title, request.body, { ...request, source: `followup:${parent}` });
+  const id = addFollowup(parent, request);
   const [first] = openFollowups(parent);
   expect(first?.id).toBe(id);
   appendFileSync(first!.path, "\n\n## Run 2026-01-01T00:00:00Z · builder · codex\n**waiting** — waiting for a build\n");
@@ -46,7 +55,7 @@ test("a host pin does not conflate distinct engineering followups", () => {
 test("a new task with an explicit host matches an exact repeat on that host", () => {
   const parent = "T-900002";
   const request = { title: "Verify the migration", body: "Check the import.", host: "builder" };
-  const id = newTask(request.title, request.body, { ...request, source: `followup:${parent}` });
+  const id = addFollowup(parent, request);
   const children = openFollowups(parent);
   expect(sameFollowup(children, request)?.id).toBe(id);
   expect(sameFollowup(children, { ...request, host: "other-builder" })).toBeUndefined();

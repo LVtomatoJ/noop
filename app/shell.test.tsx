@@ -182,6 +182,7 @@ describe("what belongs to no page", () => {
     await app.clock!.runFor(5100);
     await app.waitUntil(() => receipt !== null);
     await app.clock!.runFor(10000); // the feed is read again both before and after the lost answer
+    expect(app.shows("id:send-failed")).toBe(false);
     expect(app.shows("text:/^Not sent/")).toBe(false);
     expect(app.count("text:receipt regression")).toBe(1);
     expect(app.requests().filter((r) => r.method === "POST" && r.url.endsWith("/api/messages")).length).toBe(1);
