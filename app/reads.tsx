@@ -65,9 +65,26 @@ export function createChannels(hub: Hub, reads: MessageReads) {
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
   let revision = "";
+  let loadedOnce = false;
   effect(() => {
     const st = hub.status();
-    const next = JSON.stringify([st?.channels_revision, st?.tasks, st?.decisions, st?.recent?.map((t) => [t.id, t.updated])]);
+    if (!st) {
+      if (!loadedOnce) {
+        loadedOnce = true;
+        void load();
+      }
+      return;
+    }
+    const next = JSON.stringify([st.channels_revision, st.tasks, st.decisions, st.recent?.map((t) => [t.id, t.updated])]);
+    if (!revision) {
+      revision = next;
+      // Initial status arrived: skip a second GET /api/channels when the mount fetch already started (unless it failed).
+      if (!loadedOnce || untracked(error)) {
+        loadedOnce = true;
+        clearTimeout(timer); timer = setTimeout(() => void load(), 150);
+      }
+      return;
+    }
     if (next === revision) return;
     revision = next;
     clearTimeout(timer); timer = setTimeout(() => void load(), 150);

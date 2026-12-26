@@ -240,6 +240,29 @@ describe("resilience", () => {
     expect(settingsCalls).toBe(1);
   });
 
+  test("cold startup issues one GET each for /api/feed, /api/status, and /api/channels even when /api/status is slow", async () => {
+    let feeds = 0, statuses = 0, channels = 0;
+    const app = await open("./App.tsx", {
+      storage: STORAGE,
+      width: 1200,
+      height: 800,
+      platform: "macos",
+      clock: {},
+      network: {
+        ...hub([]),
+        [`GET ${URL}/api/feed`]: () => { feeds++; return { body: { events: [] } }; },
+        [`GET ${URL}/api/feed?*`]: () => { feeds++; return { body: { events: [] } }; },
+        [`GET ${URL}/api/status`]: () => { statuses++; return { delay: 300, body: status }; },
+        [`GET ${URL}/api/channels`]: () => { channels++; return { body: { channels: [] } }; },
+      },
+    });
+    await app.clock!.runFor(600);
+    await app.waitFor("id:composer");
+    expect(feeds).toBe(1);
+    expect(statuses).toBe(1);
+    expect(channels).toBe(1);
+  });
+
   test("handles partial /api/status without active array and malformed /api/settings without crashing", async () => {
     const app = await open("./App.tsx", {
       storage: STORAGE,

@@ -55,9 +55,10 @@ export function titleOf(src: string): string | null {
     hit = signal<string | null>(null);
     docTitles.set(src, hit);
     const cached = docCache.get(src);
-    const text = cached && untracked(cached).text;
-    if (text != null) hit.set(docTitle(text));
-    else void hubFetch(src).then(async (r) => { if (r.ok) noteTitle(src, stripFrontMatter(await r.text())); }).catch(() => {});
+    const cur = cached && untracked(cached);
+    if (cur?.text != null) hit.set(docTitle(cur.text));
+    // If docBody(src) already has an in-flight fetch, loadDoc() will call noteTitle() on completion.
+    else if (!cached || cur?.error) void hubFetch(src).then(async (r) => { if (r.ok) noteTitle(src, stripFrontMatter(await r.text())); }).catch(() => {});
   }
   return hit();
 }
