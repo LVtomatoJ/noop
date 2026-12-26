@@ -16,7 +16,7 @@
 //
 // Every write gets its own global `rev` (monotonic), so `changes?since=` pagination never splits a row.
 // History keeps ≤ 90 days, ≤ 20k rows and ≤ 30 versions per path, but always the latest row of each path.
-// Journals, logs and heartbeats keep no history (their history view is the current row): each write was a full copy,
+// Journals, logs and heartbeats keep no history. Each write was a full copy,
 // and an append-only journal rewritten every minute alone grew history past a gigabyte. Past the plan's historyBytes
 // (budget.ts PLANS) the daily prune keeps only the latest row of every path. reports/ (evidence, written once and by far
 // the largest prefix) then keeps no history either: that latest row is a second copy of the current file and doubled the
@@ -46,8 +46,10 @@ const NO_HISTORY_SQL = `(path LIKE 'journal/%' OR path LIKE 'logs/%' OR path LIK
 const MAX_USED_TASKS = 20;
 export type UsedLine = { id: string; updated?: string; files_used?: string };
 
+import { EDITABLE, READABLE, readable, validPath } from "../../app/file-paths";
 import { TARGET, latestOnly } from "./budget";
 import { docTitle } from "../../app/files";
+export { EDITABLE, READABLE, readable, validPath };
 
 const json = (d: unknown, status = 200) => Response.json(d, { status });
 
@@ -75,12 +77,6 @@ const bytes = (v: unknown): Uint8Array => v instanceof Uint8Array ? v : v instan
 const blob = (u: Uint8Array): ArrayBuffer => u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength) as ArrayBuffer;
 export async function sha256hex(u: Uint8Array) {
   return [...new Uint8Array(await crypto.subtle.digest("SHA-256", blob(u)))].map((x) => x.toString(16).padStart(2, "0")).join("");
-}
-
-/** Relative, normalized, no traversal, no git internals. */
-export function validPath(p: unknown): p is string {
-  if (typeof p !== "string" || !p || p.length > 512 || p.startsWith("/") || p.includes("\\") || p.includes("\0")) return false;
-  return p.split("/").every((s) => s && s !== "." && s !== ".." && s !== ".git");
 }
 
 function curRev(sql: FilesSql): number { return Number(sql.exec("SELECT v FROM files_meta WHERE k = 'rev'").toArray()[0]?.v ?? 0); }
@@ -176,13 +172,8 @@ export function pruneHistory(sql: FilesSql, now = Date.now(), dbBytes = 0, histo
     WHERE path >= 'reports/' AND path < 'reports0' ORDER BY LENGTH(content) DESC LIMIT ?)`, REPORTS_PER_PRUNE);
 }
 
-/** Prefixes the owner session may read (rules, memory, project facts, former roles, closed decisions). Never config / secrets. */
-export const READABLE = ["policies/", "memory/", "knowledge/", "agents/", "decisions/closed/", "reports/"] as const;
-/** What the owner may write from the app, and what a search looks through (a few dozen files). */
-export const EDITABLE = /^(?:policies|memory|knowledge)\/(?:[\p{L}\p{N}._-]+\/)*[\p{L}\p{N}._-]+\.md$/u;
 export const SEARCHED = ["policies/", "memory/", "knowledge/", "agents/"] as const;
 export const MAX_EDIT = 400_000;
-export const readable = (p: unknown): p is string => validPath(String(p ?? "").replace(/\/$/, "") || "x") && READABLE.some((r) => String(p).startsWith(r));
 /** Exclusive upper bound for a prefix range scan on the primary key: "a/" → "a0". */
 export const prefixEnd = (p: string) => p.slice(0, -1) + String.fromCharCode(p.charCodeAt(p.length - 1) + 1);
 const LIST_ROWS = 2000;
@@ -299,10 +290,11 @@ export async function handleFiles(sql: FilesSql, req: Request, url: URL, actor: 
   if (p === "/api/files/history" && req.method === "GET") {
     const path = url.searchParams.get("path");
     if (!validPath(path)) return json({ error: "path required" }, 400);
+    if (!readable(path)) return json({ error: "path not readable" }, 403);
     const limit = Math.min(500, Math.max(1, Number(url.searchParams.get("limit") ?? 50) || 50));
     const withContent = url.searchParams.get("content") === "1";
     const rows = noHistory(path) ? [] : sql.exec("SELECT seq, version, hash, content, ts, by, msg, task FROM history WHERE path = ? ORDER BY seq DESC LIMIT ?", path, limit).toArray();
-    // no history row for the current version (journals always, reports/ past the plan's historyBytes): show it from files
+    // A report past the storage threshold may only have a current copy in files.
     const cur = sql.exec("SELECT 0 AS seq, version, hash, CASE WHEN deleted THEN NULL ELSE content END AS content, updated AS ts, by, '' AS msg, NULL AS task FROM files WHERE path = ?", path).toArray()[0];
     if (cur && Number(rows[0]?.version) !== Number(cur.version)) { rows.unshift(cur); rows.splice(limit); }
     return json({
@@ -318,7 +310,8 @@ export async function handleFiles(sql: FilesSql, req: Request, url: URL, actor: 
   if (p === "/api/files/revert" && req.method === "POST") {
     const b = await body(req);
     const bySeq = Number.isInteger(b?.seq) && b.seq > 0, byVer = Number.isInteger(b?.version) && b.version >= 0;
-    if (!validPath(b?.path) || (!bySeq && !byVer)) return json({ error: "{path, seq|version} required" }, 400);
+    if (!validPath(b?.path) || !EDITABLE.test(b.path)) return json({ error: "this file cannot be edited here" }, 400);
+    if (!bySeq && !byVer) return json({ error: "{path, seq|version} required" }, 400);
     const h = (bySeq
       ? sql.exec("SELECT version, content, hash FROM history WHERE path = ? AND seq = ? LIMIT 1", b.path, b.seq)
       : sql.exec("SELECT version, content, hash FROM history WHERE path = ? AND version = ? ORDER BY seq DESC LIMIT 1", b.path, b.version)).toArray()[0];

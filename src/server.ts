@@ -13,6 +13,7 @@
 //   GET  /media/<file>                    → attachment
 //   GET  /api/files/list?prefix=  · GET /api/files/read?path=  · GET /api/files/history?path=  · POST /api/files/revert
 //   GET  /api/search?q=           → { messages, reports }
+import { readObject } from "../cloud/src/request";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -947,7 +948,10 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         return "error" in r ? json(r, 400) : Response.json(r, { headers: { "Cache-Control": "no-store" } });
       }
       if (url.pathname === "/api/settings" && req.method === "GET") return json(settingsView());
-      if (url.pathname === "/api/settings" && req.method === "PUT") return json(await saveSettings((await req.json()) as Record<string, unknown>));
+      if (url.pathname === "/api/settings" && req.method === "PUT") {
+        const patch = await readObject(req);
+        return patch ? json(await saveSettings(patch)) : json({ error: "expected a JSON object" }, 400);
+      }
       if (url.pathname === "/api/tasks" && req.method === "GET") {
         return json(taskHistory(taskStore(), historyQuery(url.searchParams)));
       }
@@ -960,8 +964,8 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         return json({ ...t, ...active, ...log, events: feed("", 2000).filter((e) => e.ref && refs.has(e.ref)) });
       }
       if (url.pathname === "/api/tasks/cancel" && req.method === "POST") {
-        const { id, done } = (await req.json().catch(() => ({}))) as { id?: string; done?: boolean };
-        if (!id || !/^T-[\w]*\d{4}$/.test(id)) return json({ error: "id required" }, 400);
+        const { id, done } = await readObject(req) ?? {};
+        if (typeof id !== "string" || !TASK_ID.test(id)) return json({ error: "id required" }, 400);
         return json({ ok: true, result: await cancelTask(id, done === true) });
       }
       if (url.pathname === "/api/tasks/retry" && req.method === "POST") {
@@ -1012,8 +1016,8 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         return r === "ok" ? json({ ok: true }) : json({ error: r }, 400);
       }
       if (url.pathname === "/api/media" && req.method === "POST") {
-        const f = (await req.formData()).get("file") as File | null;
-        if (!f) return json({ error: "file required" }, 400);
+        const f = (await req.formData().catch(() => null))?.get("file");
+        if (!f || typeof f === "string") return json({ error: "file required" }, 400);
         mkdirSync(MEDIA, { recursive: true });
         const name = `${Date.now()}-${f.name.replace(/[^\w.\-]/g, "_")}`;
         await Bun.write(join(MEDIA, name), f);
@@ -1031,9 +1035,13 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         await Bun.write(join(MEDIA, name), bytes);
         return json({ url: `/media/${name}` });
       }
-      if (url.pathname === "/api/events" && req.method === "POST") return json(appendEvent(await req.json() as Event));
+      if (url.pathname === "/api/events" && req.method === "POST") {
+        const event = await readObject(req);
+        return event ? json(appendEvent(event as Event)) : json({ error: "expected a JSON object" }, 400);
+      }
       if (url.pathname === "/api/messages" && req.method === "POST") {
-        const { text = "", reply_to, attachments, thread: inThread, client_id, channel: inChannel } = (await req.json()) as { text?: string; reply_to?: string; attachments?: unknown; thread?: unknown; client_id?: unknown; channel?: unknown };
+        const { text = "", reply_to, attachments, thread: inThread, client_id, channel: inChannel } = await readObject(req) ?? {};
+        if (typeof text !== "string" || (reply_to !== undefined && typeof reply_to !== "string")) return json({ error: "bad message" }, 400);
         const channel = typeof inChannel === "string" && inChannel ? channels().find((c) => c.slug === inChannel)?.slug : undefined;
         if (inChannel !== undefined && inChannel !== "" && !channel) return json({ error: "channel not found" }, 400);
         if (client_id !== undefined && (typeof client_id !== "string" || !/^[\w:-]{1,100}$/.test(client_id)))

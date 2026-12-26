@@ -30,7 +30,9 @@ test("a machine's change waits for the owner; publishing moves every reader to i
   expect(await list(machine, `?rev=${rev}`)).toEqual({ rev, unchanged: true });
 
   expect((await learn("review", "Read the diff.\nRun the tests it touches.")).json).toMatchObject({ version: 2, state: "proposed" });
-  expect((await list()).skills[0]).toMatchObject({ id: "review", version: 1, pending: 2 });
+  const active = (await list()).skills[0];
+  expect(active).toMatchObject({ id: "review", version: 1, pending: 2 });
+  expect(await get("review", "2")).toMatchObject({ ...active, shown: 2 });
   // the same proposal again is one proposal, and a machine cannot publish it
   expect((await learn("review", "Read the diff.\nRun the tests it touches.")).json).toMatchObject({ version: 2, duplicate: true });
   for (const act of ["publish", "reject", "reopen", "archive", "restore", "lock", "save"]) expect((await post(machine, act, { id: "review", name: "review", version: 2, files: files("review", "x") })).status).toBe(403);

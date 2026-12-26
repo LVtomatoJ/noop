@@ -218,14 +218,17 @@ function catalogue(sql: FilesSql) {
   // skills left join their current version: both sides by primary key
   const rows = sql.exec(`SELECT s.*, v.description AS description, v.hash AS hash, v.origin AS origin FROM skills s
     LEFT JOIN skill_versions v ON v.skill = s.id AND v.version = s.version ORDER BY s.id`).toArray();
-  return rows.map((r) => {
-    const draft = r.hash == null && pending.has(String(r.id)) ? versionOf(sql, String(r.id), pending.get(String(r.id))!) : undefined; // nothing in use yet: what waits speaks for it
-    return {
-      id: r.id, scope: r.scope, name: r.name, status: r.status, version: Number(r.version), hash: r.hash ?? "", locked: !!r.locked, origin: r.origin ?? draft?.origin ?? "",
-      description: r.description ?? draft?.description ?? "",
-      updated: r.updated, by: r.by, uses: Number(r.uses), last_used: r.last_used ?? undefined, pending: pending.get(String(r.id)),
-    };
-  });
+  return rows.map((r) => summary(sql, r, r.hash == null ? undefined : r, pending.get(r.id)));
+}
+
+function summary(sql: FilesSql, s: Skill, current: Pick<Version, "hash" | "origin" | "description"> | undefined, pending?: number) {
+  // A draft has no active version. Its proposal supplies the labels, never a published hash.
+  const labels = current ?? (pending ? versionOf(sql, s.id, pending) : undefined);
+  return {
+    id: s.id, scope: s.scope, name: s.name, status: s.status, version: s.version, hash: current?.hash ?? "", locked: !!s.locked,
+    origin: labels?.origin ?? "", description: labels?.description ?? "", updated: s.updated, by: s.by,
+    uses: s.uses, last_used: s.last_used ?? undefined, pending,
+  };
 }
 
 /** done / failed / reopened / blocked counts per version. */
@@ -310,9 +313,12 @@ export async function handleSkills(sql: FilesSql, req: Request, url: URL, who: {
     const want = Number(url.searchParams.get("version")) || s.version || Number(versions[0]?.version ?? 0);
     const v = versionOf(sql, id, want);
     if (!v) return json({ error: "no such version" }, 404);
+    // The active version and a reopened proposal can both predate the 100 displayed versions.
+    const current = s.version === want ? v : s.version ? versionOf(sql, id, s.version) : undefined;
+    const pending = sql.exec("SELECT version FROM skill_versions WHERE skill = ? AND state = 'proposed' LIMIT 1", id).toArray()[0]?.version;
     const stats = outcomes(sql, id);
     return json({
-      ...catalogue(sql).find((x) => x.id === id), shown: want,
+      ...summary(sql, s, current, pending), shown: want,
       files: filesOf(sql, v).map((f) => (isText(f.path) || !f.content.includes(0) ? { path: f.path, text: text(f.content), size: f.content.length, exec: f.exec } : { path: f.path, size: f.content.length, exec: f.exec })),
       versions: versions.map(({ headline, ...x }) => ({ ...x, ...(headline ? { headline } : {}), evidence: JSON.parse(x.evidence || "[]"), risk: JSON.parse(x.risk || "null"), outcomes: stats[Number(x.version)] ?? {} })),
       recent: sql.exec("SELECT version, task, host, cli, outcome, ts FROM skill_uses WHERE skill = ? ORDER BY ts DESC LIMIT 30", id).toArray(),

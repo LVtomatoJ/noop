@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as sync from "../src/sync";
+import { DATA, HOME_DIR } from "../src/core"; // initialize the default mirror before the first history snapshot imports the server
 
 let W = "", t: sync.Transport;
 const hosts = { a: "", b: "" };
@@ -21,7 +22,7 @@ beforeAll(async () => {
   // these tests check sync semantics; pacing (pull debounce, lazy journal pushes) is test/budget.test.ts's
   sync.syncTiming.pullMinMs = 0; sync.syncTiming.lazyPushMs = 0;
 });
-afterAll(() => { try { rmSync(W, { recursive: true, force: true }); } catch {} }); // Windows keeps the open worker.sqlite locked
+afterAll(() => { sync.setSyncData(DATA, HOME_DIR); try { rmSync(W, { recursive: true, force: true }); } catch {} }); // Windows keeps the open worker.sqlite locked
 
 test("push, pull, binary-safe, ignored paths", async () => {
   const bin = new Uint8Array(256).map((_, i) => i);
@@ -104,22 +105,22 @@ test("deletes propagate; reset discards local edits", async () => {
 
 test("worker API: 409 applies nothing, history, revert, pagination, size limit, path validation", async () => {
   const b64 = (s: string) => Buffer.from(s).toString("base64");
-  let r = await api("/api/files/commit", { msg: "x", changes: [{ path: "p/one.md", base_version: 0, content: b64("1") }] });
+  let r = await api("/api/files/commit", { msg: "x", changes: [{ path: "knowledge/one.md", base_version: 0, content: b64("1") }] });
   expect(r!.status).toBe(200);
   const v1 = r!.json.files[0].version;
-  r = await api("/api/files/commit", { msg: "x", changes: [{ path: "p/two.md", base_version: 0, content: b64("2") }, { path: "p/one.md", base_version: 0, content: b64("bad") }] });
-  expect(r!.status).toBe(409); expect(r!.json.conflicts).toEqual(["p/one.md"]);
-  expect((await api("/api/files/history?path=p/two.md"))!.json.history).toEqual([]); // atomic: two.md not written
-  r = await api("/api/files/commit", { msg: "edit", changes: [{ path: "p/one.md", base_version: v1, content: b64("1b") }] });
+  r = await api("/api/files/commit", { msg: "x", changes: [{ path: "knowledge/two.md", base_version: 0, content: b64("2") }, { path: "knowledge/one.md", base_version: 0, content: b64("bad") }] });
+  expect(r!.status).toBe(409); expect(r!.json.conflicts).toEqual(["knowledge/one.md"]);
+  expect((await api("/api/files/history?path=knowledge/two.md"))!.json.history).toEqual([]); // atomic: two.md not written
+  r = await api("/api/files/commit", { msg: "edit", changes: [{ path: "knowledge/one.md", base_version: v1, content: b64("1b") }] });
   expect(r!.status).toBe(200);
-  const h = (await api("/api/files/history?path=p/one.md&content=1"))!.json.history;
+  const h = (await api("/api/files/history?path=knowledge/one.md&content=1"))!.json.history;
   expect(h.map((x: any) => x.version)).toEqual([v1 + 1, v1]);
   expect(Buffer.from(h[1].content, "base64").toString()).toBe("1");
-  r = await api("/api/files/revert", { path: "p/one.md", version: v1 });
+  r = await api("/api/files/revert", { path: "knowledge/one.md", version: v1 });
   expect(r!.status).toBe(200); expect(r!.json.version).toBe(v1 + 2);
   const all: any[] = [];
   for (let since = 0, more = true; more;) { const p = (await t(`/api/files/changes?since=${since}&limit=2`))!.json; all.push(...p.files); since = p.rev; more = p.more; }
-  expect(Buffer.from(all.find((f) => f.path === "p/one.md").content, "base64").toString()).toBe("1");
+  expect(Buffer.from(all.find((f) => f.path === "knowledge/one.md").content, "base64").toString()).toBe("1");
   expect(new Set(all.map((f) => f.path)).size).toBe(all.length);
   r = await api("/api/files/commit", { msg: "big", changes: [{ path: "big.bin", base_version: 0, content: Buffer.alloc(1_500_001).toString("base64") }] });
   expect(r!.status).toBe(413);
@@ -165,14 +166,15 @@ test("history pruning caps versions per path and drops journals and heartbeats",
   expect(left()).toEqual(cut);
 });
 
-test("worker API: a journal keeps no history; its history view is the current version", async () => {
+test("worker API: a journal is private and machines get only its current version", async () => {
   const b64 = (s: string) => Buffer.from(s).toString("base64");
   let v = 0;
   for (const text of ["- a\n", "- a\n- b\n", "- a\n- b\n- c\n"]) {
     const r = await api("/api/files/commit", { msg: "beat", changes: [{ path: "journal/2026-01-01.md", base_version: v, content: b64(text) }] });
     expect(r!.status).toBe(200); v = r!.json.files[0].version;
   }
-  const h = (await api("/api/files/history?path=journal/2026-01-01.md&content=1"))!.json.history;
+  expect((await api("/api/files/history?path=journal/2026-01-01.md&content=1"))!.status).toBe(403);
+  const h = (await api("/api/files/changes"))!.json.files.filter((f: any) => f.path === "journal/2026-01-01.md");
   expect(h.map((x: any) => x.version)).toEqual([v]);
   expect(Buffer.from(h[0].content, "base64").toString()).toBe("- a\n- b\n- c\n");
 });
@@ -190,12 +192,12 @@ test("worker API: past the storage target reports/ keeps no second copy in histo
   const kept = () => sql.exec("SELECT path, version FROM history ORDER BY path, version").toArray().map((r) => `${r.path}@${r.version}`);
 
   await put("reports/T-1/a.md", 0, "one"); await put("tasks/done/T-1.md", 0, "one");
-  expect(kept()).toEqual(["reports/T-1/a.md@1", "tasks/done/T-1.md@1"]); // under the target: undo works everywhere
+  expect(kept()).toEqual(["reports/T-1/a.md@1", "tasks/done/T-1.md@1"]); // under the target both paths keep history
   sql.databaseSize = TARGET.storageBytes + 1;
   await put("reports/T-1/a.md", 1, "two"); await put("tasks/done/T-1.md", 1, "two");
   expect(kept()).toEqual(["reports/T-1/a.md@1", "tasks/done/T-1.md@1", "tasks/done/T-1.md@2"]);
   expect(await versions("reports/T-1/a.md")).toEqual([2, 1]); // the current version still leads the history view
-  expect(await versions("tasks/done/T-1.md")).toEqual([2, 1]);
+  expect(await call("/api/files/history?path=tasks/done/T-1.md")).toEqual({ error: "path not readable" });
 
   // the backlog goes in bounded batches, largest first; the files themselves stay
   for (let i = 0; i < REPORTS_PER_PRUNE; i++) sql.exec("INSERT INTO history (path, version, content, ts) VALUES (?, 1, ?, ?)", `reports/x/${i}`, Buffer.from("larger"), new Date().toISOString());
@@ -265,8 +267,8 @@ test("a replaced Worker (older copy, lower revs) is re-learned and our newer fil
   put("a", "tasks/inbox/T-0901.md", "new\n");
   expect(await sync.commitPush("a: beat 5")).toBe(true);
   const read = async (p: string) => {
-    const r = await old(`/api/files/history?path=${p}&limit=1&content=1`);
-    return Buffer.from(r!.json.history[0].content, "base64").toString();
+    const r = await old("/api/files/changes");
+    return Buffer.from(r!.json.files.find((f: any) => f.path === p).content, "base64").toString();
   };
   expect(await read("fleet/hosts/a.json")).toBe("{\"seen\":5}\n");
   expect(await read("tasks/inbox/T-0901.md")).toBe("new\n");

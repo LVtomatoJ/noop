@@ -197,7 +197,7 @@ export class Mcp {
   onEvent(ev: Ev) {
     for (const w of [...this.waiters]) w();
     const uris = ["noob://feed"];
-    for (const id of new Set([ev.ref, ...String(ev.text ?? "").matchAll(/\bT-[\w]*\d{4}\b/g)].map((x) => (Array.isArray(x) ? x[0] : x)).filter((x): x is string => typeof x === "string" && TASK_ID.test(x))))
+    for (const id of new Set([ev.ref, ...String(ev.text ?? "").matchAll(/\bT-[\w-]*\d{4}\b/g)].map((x) => (Array.isArray(x) ? x[0] : x)).filter((x): x is string => typeof x === "string" && TASK_ID.test(x))))
       uris.push(`noob://tasks/${id}`);
     if (ev.kind === "decision") uris.push("noob://decisions");
     this.broadcast({ level: ev.kind === "decision" ? "warning" : ev.kind === "system" ? "debug" : "info", data: ev }, uris, ev.kind === "decision" && this.listChanged());

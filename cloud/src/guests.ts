@@ -10,6 +10,7 @@
 //                 POST /api/guests/ack {ids}                            (the primary has consumed those results)
 // Guest token:    GET /api/guest/next → {task|null} · POST /api/guest/result {id, ok, text, patch?} · PUT /api/guest/heartbeat
 
+import { readObject } from "./request";
 import type { FilesSql } from "./files";
 import { L } from "./i18n";
 type SqlStorage = FilesSql;
@@ -115,7 +116,9 @@ export async function guestsAdmin(sql: SqlStorage, req: Request, url: URL, who: 
   if (p === "/api/guests/assign" && m === "POST") {
     const raw = await req.text();
     if (raw.length > MAX_TASK) return json({ error: "task too large" }, 413);
-    const { guest, task } = (JSON.parse(raw || "{}") ?? {}) as { guest?: unknown; task?: { id?: unknown; title?: unknown; body?: unknown; repo?: unknown } };
+    const body = await readObject(raw);
+    if (!body) return json({ error: "expected a JSON object" }, 400);
+    const { guest, task } = body as { guest?: unknown; task?: { id?: unknown; title?: unknown; body?: unknown; repo?: unknown } };
     const g = sql.exec("SELECT id FROM guests WHERE id = ? AND revoked = 0", String(guest ?? "")).toArray()[0];
     if (!g) return json({ error: "no such guest" }, 404);
     const id = String(task?.id ?? "");
