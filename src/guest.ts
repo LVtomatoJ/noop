@@ -189,6 +189,14 @@ function defaultCli() { return ["claude", "codex", "agy"].find((c) => Bun.which(
 // Per OS account, like the guest home: each person's guest starts at their own login and never needs admin rights.
 const GUEST_LABEL = "dev.noop.guest";
 
+/** Pass the Run key as an argument so Bun's shell keeps its backslashes. */
+export function guestRunCommand(vbs?: string): string[] {
+  const key = String.raw`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`;
+  return vbs
+    ? ["reg", "add", key, "/v", "NoopGuest", "/t", "REG_SZ", "/d", `wscript.exe "${vbs}"`, "/f"]
+    : ["reg", "delete", key, "/v", "NoopGuest", "/f"];
+}
+
 /** Run `noob guest run` in the background from now on and at every login of this account. */
 export async function installGuestService(cliFlag?: string) {
   if (!readGuestCfg()) { process.exitCode = 1; return void console.log("not joined: noob guest join <url> <code>"); }
@@ -233,7 +241,7 @@ export async function installGuestService(cliFlag?: string) {
     // cmd /c strips one outer pair of quotes, so the whole command line gets its own pair
     const cmd = `cmd /c ""${bun}" "${entry}" guest run --cli ${cli} >> "${log}" 2>&1"`;
     writeFileSync(vbs, `Set sh = CreateObject("WScript.Shell")\r\nsh.Environment("Process")("NOOB_GUEST_HOME") = ${vb(home)}\r\nsh.Run ${vb(cmd)}, 0, False\r\n`);
-    await $`reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v NoopGuest /t REG_SZ /d ${`wscript.exe "${vbs}"`} /f`.quiet().nothrow();
+    await $`${guestRunCommand(vbs)}`.quiet();
     await stopWindowsGuest();
     await $`wscript.exe ${vbs}`.nothrow();
     console.log(`✔ guest service installed: starts at every login of ${userInfo().username}\n  logs: ${log}`);
@@ -249,7 +257,7 @@ export async function uninstallGuestService() {
     await $`launchctl bootout gui/${process.getuid!()} ${plist}`.quiet().nothrow();
     rmSync(plist, { force: true });
   } else if (process.platform === "win32") {
-    await $`reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v NoopGuest /f`.quiet().nothrow();
+    await $`${guestRunCommand()}`.quiet().nothrow();
     await stopWindowsGuest();
   }
   console.log("✔ guest service removed");

@@ -370,8 +370,8 @@ export function accountEnv(a: Account): Record<string, string> {
     if (!a.default) env.AGY_ACCOUNT = a.name; // one of agy's signed-in accounts, by name
     return env;
   }
-  if (a.auth === "oauth") Object.assign(env, { NOOB_CLAUDE_AUTH: "oauth", ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_BASE_URL: "" });
-  if (a.auth === "api") Object.assign(env, claudeApiEnv(a.default ? undefined : a.dir), { NOOB_CLAUDE_AUTH: "api", CLAUDE_CODE_OAUTH_TOKEN: "" });
+  if (a.cli === "claude" && a.auth === "oauth") Object.assign(env, { NOOB_CLAUDE_AUTH: "oauth", ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_BASE_URL: "" });
+  if (a.cli === "claude" && a.auth === "api") Object.assign(env, claudeApiEnv(a.default ? undefined : a.dir), { NOOB_CLAUDE_AUTH: "api", CLAUDE_CODE_OAUTH_TOKEN: "" });
   // setup-token is saved in Noob's account state, including the default account.
   if (a.cli === "claude" && a.auth !== "api") {
     const tok = claudeOAuthToken(a);
@@ -645,8 +645,7 @@ export function loginSpawn(cli: string, cmd: string[], platform: string = proces
 
 // claudeAuthArgs only fits `claude -p`: `claude setup-token` rejects --settings and exits 1 before printing a link.
 export function loginArgv(a: Account): string[] {
-  const { cmd } = loginCommand(a);
-  return a.cli === "claude" ? cmd : [...cmd, ...claudeAuthArgs(accountEnv(a))];
+  return loginCommand(a).cmd;
 }
 
 export async function startLogin(a: Account, cfg: Cfg) {

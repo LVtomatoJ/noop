@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import type { FilesSql as SqlStorage } from "../cloud/src/files";
 import { guestApi, guestJoin, guestWho, guestsAdmin, initGuestSchema } from "../cloud/src/guests";
-import { guestCommand, safe } from "../src/guest";
+import { guestCommand, guestRunCommand, safe } from "../src/guest";
 
 // SqlStorage shim over bun:sqlite: exec(q, ...binds) → {toArray, one}, multi-statement DDL allowed
 function sql() {
@@ -75,6 +75,14 @@ test("oversized results are refused", async () => {
   await call(s, "/api/guests/assign", "machine", "POST", { guest: a.id, task: { id: "T-0002", title: "t", body: "b" } });
   await asGuest(s, a.token, "/api/guest/next");
   expect((await asGuest(s, a.token, "/api/guest/result", "POST", { id: "T-0002", text: "x".repeat(300 * 1024) })).status).toBe(413);
+});
+
+test("guest startup and removal pass the Windows Run key as one literal argument", async () => {
+  const key = String.raw`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`;
+  const vbs = String.raw`C:\Users\Guest One\guest.vbs`;
+  const args = (argv: string[]) => Bun.$`${process.execPath} -e 'console.log(JSON.stringify(process.argv.slice(1)))' ${argv}`.json();
+  expect(await args(guestRunCommand(vbs))).toEqual(["reg", "add", key, "/v", "NoopGuest", "/t", "REG_SZ", "/d", `wscript.exe "${vbs}"`, "/f"]);
+  expect(await args(guestRunCommand())).toEqual(["reg", "delete", key, "/v", "NoopGuest", "/f"]);
 });
 
 test("guest agent never loads the cloned repo's settings, hooks or MCP servers, and has no shell", () => {

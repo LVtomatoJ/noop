@@ -386,7 +386,7 @@ function connectLoop(host: string, token: string, onSpool: () => void, WS: typeo
               const cfg = loadConfig(), s = readState();
               const e = onDispatch(p.t, p.d, cfg, s);
               if (e) spool(e, s);
-              if (e || p.t === "READY" || p.t.startsWith("THREAD") || p.t === "GUILD_CREATE") writeState(s);
+              if (e || p.t === "READY" || p.t.startsWith("THREAD") || p.t === "GUILD_CREATE" || p.t === "GUILD_ROLE_CREATE" || p.t === "GUILD_ROLE_UPDATE") writeState(s);
               if (e && !e.bot) onSpool();
             }
           };

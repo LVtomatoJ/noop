@@ -420,9 +420,8 @@ export async function replyCmd(cfg: Cfg, r: ReplyReq, host: string): Promise<str
  *  way an agent starts a Slack conversation. Signed like a reply. */
 export async function sendCmd(cfg: Cfg, r: SendReq, host: string): Promise<string> {
   await sharedSecrets(cfg);
-  const s = readState();
   const today = new Date().toISOString().slice(0, 10);
-  const why = checkSend(r, s, cfg, today);
+  const why = checkSend(r, readState(), cfg, today);
   if (why) { journal(host, `🚫 Slack message to ${r.to} refused: ${why}`); throw new Error(`refused: ${why}`); }
   const id = contactId(cfg, r.to)!;
   const c = client(cfg);
@@ -430,6 +429,7 @@ export async function sendCmd(cfg: Cfg, r: SendReq, host: string): Promise<strin
   // a user ID as the channel posts in the owner's DM with that person, opening it if needed (chat:write is enough;
   // conversations.open would need im:write, which tokens made from older manifests lack)
   const ts = await c.send(id, replyBlocks(r.text, signature(cfg, self, process.env.NOOB_MODEL)));
+  const s = readState(); // the listener and other sends can write while Slack answers
   s.ours = [...(s.ours ?? []), ts].slice(-500);
   s.sent[today] = (s.sent[today] ?? 0) + 1;
   s.replies = { [today]: (s.replies?.[today] ?? 0) + 1 };

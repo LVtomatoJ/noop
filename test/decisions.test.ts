@@ -1,7 +1,7 @@
 // Judge shadow mode + learning loop: every routed decision records the judge's answer; owner answers score it.
-import { afterAll, beforeAll, expect, mock, test } from "bun:test";
+import { afterAll, beforeAll, expect, mock, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Result } from "../src/runner";
 import { choice } from "../src/waits";
@@ -99,6 +99,22 @@ test("choice() normalises option answers", () => {
   expect(choice(" a ")).toBe("A");
   expect(choice("1, 3")).toBe("1,3");
   expect(choice("Approve it")).toBe("approve it");
+});
+
+test("linkRefs expands a task repository even without a HOME variable", () => {
+  const file = core.P("tasks", "inbox", "T-ref-7812.md");
+  const home = process.env.HOME;
+  const git = spyOn(Bun, "spawnSync").mockReturnValue({ stdout: Buffer.from("https://github.com/example/project.git") } as ReturnType<typeof Bun.spawnSync>);
+  try {
+    delete process.env.HOME;
+    core.writeDoc(file, { id: "T-ref-7812", repo: "~" }, "");
+    expect(dec.linkRefs("PR #23", "T-ref-7812")).toBe("PR [#23](https://github.com/example/project/pull/23)");
+    expect(git.mock.calls[0][0]).toEqual(["git", "-C", homedir(), "remote", "get-url", "origin"]);
+  } finally {
+    git.mockRestore();
+    if (home !== undefined) process.env.HOME = home;
+    rmSync(file, { force: true });
+  }
 });
 
 test("linkRefs links PR references using the repositories the decision mentions", () => {
